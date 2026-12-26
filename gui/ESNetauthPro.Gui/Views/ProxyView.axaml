@@ -1,0 +1,441 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:models="clr-namespace:ESNetauthPro.Gui.Models"
+             x:Class="ESNetauthPro.Gui.Views.ProxyView">
+  <ScrollViewer HorizontalScrollBarVisibility="Disabled"
+                VerticalScrollBarVisibility="Auto">
+    <StackPanel Margin="24,20,24,24" Spacing="16">
+      <!-- Page Header -->
+      <StackPanel Spacing="4">
+        <TextBlock Text="代理与链路聚合" Classes="page-title" />
+        <TextBlock Text="独立控制链路聚合与网络代理开关、订阅/导入配置、统一节点切换与测速" Classes="muted" />
+      </StackPanel>
+
+      <!-- Feedback / Error Banner -->
+      <Border x:Name="FeedbackBanner" Classes="banner-error" IsVisible="False">
+        <TextBlock x:Name="FeedbackText" TextWrapping="Wrap" FontSize="13" />
+      </Border>
+
+      <!-- Card 1: Two Independent ToggleSwitches -->
+      <Border Classes="card">
+        <StackPanel Spacing="12">
+          <TextBlock Text="核心功能开关" Classes="card-title" />
+          <Grid ColumnDefinitions="*,*" ColumnSpacing="14">
+            <Border Grid.Column="0" Classes="subcard">
+              <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
+                <StackPanel Spacing="3" VerticalAlignment="Center">
+                  <TextBlock Text="链路聚合" FontSize="14.5" FontWeight="SemiBold" Foreground="#1F2328" />
+                  <TextBlock Text="同时使用有线与 Wi‑Fi 双路直连分流" Classes="muted" TextWrapping="Wrap" />
+                </StackPanel>
+                <ToggleSwitch x:Name="ToggleLinkAggregation"
+                              Grid.Column="1"
+                              VerticalAlignment="Center"
+                              IsCheckedChanged="OnLinkAggregationChanged" />
+              </Grid>
+            </Border>
+
+            <Border Grid.Column="1" Classes="subcard">
+              <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
+                <StackPanel Spacing="3" VerticalAlignment="Center">
+                  <TextBlock Text="网络代理" FontSize="14.5" FontWeight="SemiBold" Foreground="#1F2328" />
+                  <TextBlock Text="通过订阅或导入的代理节点转发流量" Classes="muted" TextWrapping="Wrap" />
+                </StackPanel>
+                <ToggleSwitch x:Name="ToggleNetworkProxy"
+                              Grid.Column="1"
+                              VerticalAlignment="Center"
+                              IsCheckedChanged="OnNetworkProxyChanged" />
+              </Grid>
+            </Border>
+          </Grid>
+        </StackPanel>
+      </Border>
+
+      <!-- Card 2: 内核状态与系统控制 -->
+      <Border Classes="card">
+        <StackPanel Spacing="14">
+          <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
+            <TextBlock Grid.Column="0" Text="内核状态与系统控制" Classes="card-title" VerticalAlignment="Center" />
+            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+              <Border x:Name="KernelRunningBadge" Background="#F3F4F6" CornerRadius="10" Padding="9,3">
+                <TextBlock x:Name="KernelRunningText" Text="未知" FontSize="12" FontWeight="SemiBold" Foreground="#6B7280" />
+              </Border>
+              <Border x:Name="ApiReadyBadge" Background="#F3F4F6" CornerRadius="10" Padding="9,3">
+                <TextBlock x:Name="ApiReadyText" Text="API 未知" FontSize="12" FontWeight="SemiBold" Foreground="#6B7280" />
+              </Border>
+            </StackPanel>
+          </Grid>
+
+          <!-- Kernel Status Metrics -->
+          <Grid ColumnDefinitions="*,*,*,*" ColumnSpacing="12">
+            <Border Grid.Column="0" Classes="subcard">
+              <StackPanel Spacing="3">
+                <TextBlock Text="运行状态" Classes="label" />
+                <TextBlock x:Name="KernelStateValue" Text="—" Classes="value" />
+              </StackPanel>
+            </Border>
+            <Border Grid.Column="1" Classes="subcard"
+                    ToolTip.Tip="代理内核以进程内 DLL 运行在 ESNetauth_Pro.exe 中，结束该 PID 会退出主程序">
+              <StackPanel Spacing="3">
+                <TextBlock Text="宿主 PID（进程内）" Classes="label" />
+                <TextBlock x:Name="KernelPidValue" Text="—" Classes="value" />
+              </StackPanel>
+            </Border>
+            <Border Grid.Column="2" Classes="subcard">
+              <StackPanel Spacing="3">
+                <TextBlock Text="当前模式" Classes="label" />
+                <TextBlock x:Name="KernelModeValue" Text="—" Classes="value" />
+              </StackPanel>
+            </Border>
+            <Border Grid.Column="3" Classes="subcard">
+              <StackPanel Spacing="3">
+                <TextBlock Text="代理 / API 端口" Classes="label" />
+                <TextBlock x:Name="KernelPortValue" Text="—" Classes="value" />
+              </StackPanel>
+            </Border>
+          </Grid>
+
+          <TextBlock x:Name="KernelLastErrorText"
+                     IsVisible="False"
+                     Foreground="#DC2626"
+                     FontSize="12.5"
+                     TextWrapping="Wrap" />
+
+          <TextBlock x:Name="KernelRulesWarningText"
+                     IsVisible="False"
+                     Foreground="#B45309"
+                     FontSize="12.5"
+                     TextWrapping="Wrap" />
+
+          <!-- System Proxy / TUN / Mode Controls -->
+          <WrapPanel Orientation="Horizontal" VerticalAlignment="Center">
+            <CheckBox x:Name="CheckSystemProxy"
+                      Content="系统代理"
+                      Margin="0,0,20,4"
+                      VerticalAlignment="Center"
+                      IsCheckedChanged="OnSystemProxyChanged" />
+
+            <StackPanel Orientation="Horizontal" Spacing="6" Margin="0,0,20,4" VerticalAlignment="Center">
+              <CheckBox x:Name="CheckTun"
+                        Content="TUN 模式"
+                        VerticalAlignment="Center"
+                        IsCheckedChanged="OnTunChanged" />
+              <TextBlock x:Name="TunAdminHint"
+                         Text="(需要管理员)"
+                         Classes="muted"
+                         VerticalAlignment="Center"
+                         IsVisible="False" />
+            </StackPanel>
+
+            <StackPanel Orientation="Horizontal" Spacing="8" Margin="0,0,16,4" VerticalAlignment="Center">
+              <TextBlock Text="分流模式" Classes="label" VerticalAlignment="Center" />
+              <ComboBox x:Name="ComboMode"
+                        Width="120"
+                        SelectedIndex="0"
+                        SelectionChanged="OnModeSelectionChanged">
+                <ComboBoxItem Content="rule" Tag="rule" />
+                <ComboBoxItem Content="global" Tag="global" />
+                <ComboBoxItem Content="direct" Tag="direct" />
+              </ComboBox>
+            </StackPanel>
+
+            <Button x:Name="BtnEditRulesFile"
+                    Content="编辑分流规则 (rules.txt)"
+                    Classes="outline"
+                    Margin="0,0,0,4"
+                    VerticalAlignment="Center"
+                    ToolTip.Tip="打开配置目录下的 rules.txt 自定义分流规则（保存后重新开关「链路聚合」或「网络代理」生效；使用订阅时也可点「刷新订阅」）"
+                    Click="OnEditRulesFileClick" />
+          </WrapPanel>
+        </StackPanel>
+      </Border>
+
+      <!-- Card 2.5: 不走代理的进程（直连） -->
+      <Border Classes="card">
+        <StackPanel Spacing="10">
+          <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
+            <StackPanel Grid.Column="0" Spacing="3" VerticalAlignment="Center">
+              <TextBlock Text="不走代理的进程（直连）" Classes="card-title" />
+              <TextBlock Text="仅在 rule 分流模式且开启「网络代理」时生效；每行一个进程名，支持 * 与 ? 通配，保存于 bypass_processes.txt"
+                         Classes="muted"
+                         TextWrapping="Wrap" />
+            </StackPanel>
+            <Button x:Name="BtnSaveBypassProcesses"
+                    Grid.Column="1"
+                    Content="保存"
+                    Classes="primary"
+                    VerticalAlignment="Center"
+                    Click="OnSaveBypassProcessesClick" />
+          </Grid>
+
+          <Border x:Name="BypassGlobalModeWarning"
+                  Background="#FEF3C7"
+                  BorderBrush="#F59E0B"
+                  BorderThickness="1"
+                  CornerRadius="8"
+                  Padding="10,7"
+                  IsVisible="False">
+            <TextBlock Text="当前为 global 全局模式：mihomo 会跳过所有 rules（含下方直连进程名单），白名单进程仍会走代理节点。请切换为 rule 模式以使直连名单生效。"
+                       Foreground="#92400E"
+                       FontSize="12.5"
+                       TextWrapping="Wrap" />
+          </Border>
+
+          <TextBox x:Name="TxtBypassProcesses"
+                   AcceptsReturn="True"
+                   TextWrapping="NoWrap"
+                   MinHeight="92"
+                   MaxHeight="170"
+                   FontFamily="Consolas, Cascadia Mono, Courier New, monospace"
+                   FontSize="12.5"
+                   ScrollViewer.VerticalScrollBarVisibility="Auto"
+                   ScrollViewer.HorizontalScrollBarVisibility="Auto"
+                   TextChanged="OnBypassProcessesTextChanged"
+                   PlaceholderText="每行一个进程名，支持 * 与 ? 通配（直接编辑 bypass_processes.txt 时可用 # 注释），例如：&#x0a;OneThingPcLite.exe&#x0a;plugin_*.exe" />
+
+          <TextBlock x:Name="BypassFeedbackText"
+                     IsVisible="False"
+                     FontSize="12.5"
+                     TextWrapping="Wrap" />
+
+          <TextBlock Text="提示：进程识别依赖系统权限（管理员 / TUN 模式已满足）；若目标进程以更高权限或服务运行、或短连接识别失败，将回落到后续规则。"
+                     Classes="muted"
+                     FontSize="12"
+                     TextWrapping="Wrap" />
+        </StackPanel>
+      </Border>
+
+      <!-- Card 3: 订阅、导入与流量/到期 -->
+      <Border Classes="card">
+        <StackPanel Spacing="14">
+          <Grid ColumnDefinitions="Auto,*" ColumnSpacing="12">
+            <TextBlock Grid.Column="0"
+                       Text="订阅与配置"
+                       Classes="card-title"
+                       VerticalAlignment="Center" />
+            <TextBlock x:Name="SourceSummaryText"
+                       Grid.Column="1"
+                       Text="来源：订阅 · 节点数：—"
+                       Classes="muted"
+                       VerticalAlignment="Center"
+                       HorizontalAlignment="Right"
+                       TextTrimming="CharacterEllipsis" />
+          </Grid>
+
+          <!-- Subscription URL Row -->
+          <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="8">
+            <TextBox x:Name="TxtSubscriptionUrl"
+                     Grid.Column="0"
+                     PlaceholderText="请输入 Clash 订阅地址 URL…" />
+            <Button x:Name="BtnSaveSubscribe"
+                    Grid.Column="1"
+                    Content="保存并更新"
+                    Classes="primary"
+                    Click="OnSaveSubscribeClick" />
+            <Button x:Name="BtnRefreshSub"
+                    Grid.Column="2"
+                    Content="刷新订阅"
+                    Classes="outline"
+                    Click="OnRefreshSubscribeClick" />
+          </Grid>
+
+          <!-- Import Row -->
+          <Grid ColumnDefinitions="Auto,*" ColumnSpacing="12">
+            <Button x:Name="BtnImportClash"
+                    Grid.Column="0"
+                    Content="导入 Clash 配置 (.yaml/.yml/.txt)"
+                    Classes="outline"
+                    Click="OnImportClashClick" />
+            <TextBlock x:Name="ImportStatusText"
+                       Grid.Column="1"
+                       Text="当前使用订阅节点（未导入本地配置）"
+                       Classes="muted"
+                       VerticalAlignment="Center"
+                       TextWrapping="Wrap" />
+          </Grid>
+
+          <!-- Traffic & Expiry -->
+          <Border Classes="subcard">
+            <StackPanel Spacing="8">
+              <Grid ColumnDefinitions="*,*,*,*" ColumnSpacing="12">
+                <StackPanel Grid.Column="0" Spacing="2">
+                  <TextBlock Text="上传流量" Classes="label" />
+                  <TextBlock x:Name="TrafficUploadText" Text="—" Classes="value" />
+                </StackPanel>
+                <StackPanel Grid.Column="1" Spacing="2">
+                  <TextBlock Text="下载流量" Classes="label" />
+                  <TextBlock x:Name="TrafficDownloadText" Text="—" Classes="value" />
+                </StackPanel>
+                <StackPanel Grid.Column="2" Spacing="2">
+                  <TextBlock Text="已用 / 总流量" Classes="label" />
+                  <TextBlock x:Name="TrafficTotalText" Text="—" Classes="value" />
+                </StackPanel>
+                <StackPanel Grid.Column="3" Spacing="2">
+                  <TextBlock Text="到期时间 / 更新" Classes="label" />
+                  <TextBlock x:Name="TrafficExpireText" Text="—" Classes="value" TextWrapping="Wrap" />
+                </StackPanel>
+              </Grid>
+              <ProgressBar x:Name="TrafficProgressBar"
+                           Minimum="0"
+                           Maximum="100"
+                           Value="0"
+                           Height="6"
+                           Foreground="#2563EB"
+                           Background="#E5E7EB" />
+            </StackPanel>
+          </Border>
+        </StackPanel>
+      </Border>
+
+      <!-- Card 4: 统一节点列表 -->
+      <Border Classes="card">
+        <StackPanel Spacing="12">
+          <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
+            <StackPanel Grid.Column="0" Spacing="3">
+              <Grid ColumnDefinitions="Auto,*" ColumnSpacing="10">
+                <TextBlock Grid.Column="0" Text="统一节点列表" Classes="card-title" VerticalAlignment="Center" />
+                <Border Grid.Column="1"
+                        Background="#EFF6FF"
+                        CornerRadius="10"
+                        Padding="9,2"
+                        HorizontalAlignment="Left"
+                        VerticalAlignment="Center">
+                  <TextBlock x:Name="CurrentNodeBadgeText"
+                             Text="当前：—"
+                             FontSize="12"
+                             FontWeight="Medium"
+                             Foreground="#2563EB"
+                             TextTrimming="CharacterEllipsis" />
+                </Border>
+              </Grid>
+              <TextBlock x:Name="NodesHintText"
+                         Text="点击任意节点即可切换 proxy-select 当前出口"
+                         Classes="muted" />
+            </StackPanel>
+
+            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+              <Button x:Name="BtnRefreshNodes"
+                      Content="刷新列表"
+                      Classes="outline"
+                      Click="OnRefreshNodesClick" />
+              <Button x:Name="BtnTestDelay"
+                      Content="测速所有节点"
+                      Classes="primary"
+                      Click="OnTestAllDelayClick" />
+            </StackPanel>
+          </Grid>
+
+          <Border BorderBrush="#E5E7EB"
+                  BorderThickness="1"
+                  CornerRadius="8"
+                  Background="#F9FAFB"
+                  Padding="8">
+            <Grid>
+              <TextBlock x:Name="EmptyNodesText"
+                         Text="暂无节点数据（请确认代理内核已就绪并完成订阅或导入）"
+                         Classes="muted"
+                         HorizontalAlignment="Center"
+                         VerticalAlignment="Center"
+                         Margin="0,24"
+                         IsVisible="True" />
+
+              <ScrollViewer MaxHeight="360"
+                            HorizontalScrollBarVisibility="Disabled"
+                            VerticalScrollBarVisibility="Auto">
+                <ItemsControl x:Name="NodesItemsControl">
+                  <ItemsControl.ItemTemplate>
+                    <DataTemplate x:DataType="models:ProxyNodeItem">
+                      <Button Click="OnNodeRowClick"
+                              Tag="{Binding Name}"
+                              Classes="node-btn"
+                              HorizontalAlignment="Stretch"
+                              HorizontalContentAlignment="Stretch"
+                              Margin="0,0,0,6">
+                        <Border Background="{Binding RowBackground}"
+                                BorderBrush="{Binding RowBorderBrush}"
+                                BorderThickness="1"
+                                CornerRadius="8"
+                                Padding="12,9">
+                          <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="10">
+                            <Border Grid.Column="0"
+                                    Width="8"
+                                    Height="8"
+                                    CornerRadius="4"
+                                    VerticalAlignment="Center"
+                                    Background="#2563EB"
+                                    IsVisible="{Binding ActiveBadgeVisible}" />
+
+                            <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
+                              <TextBlock Text="{Binding DisplayName}"
+                                         FontSize="13.5"
+                                         FontWeight="Medium"
+                                         Foreground="{Binding NameForeground}"
+                                         TextTrimming="CharacterEllipsis" />
+                              <TextBlock Text="{Binding Subtitle}"
+                                         FontSize="11.5"
+                                         Foreground="#6B7280"
+                                         IsVisible="{Binding HasSubtitle}" />
+                            </StackPanel>
+
+                            <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                              <Border Background="#DBEAFE"
+                                      CornerRadius="8"
+                                      Padding="7,2"
+                                      IsVisible="{Binding ActiveBadgeVisible}">
+                                <TextBlock Text="当前" FontSize="11" FontWeight="SemiBold" Foreground="#1D4ED8" />
+                              </Border>
+                              <TextBlock Text="{Binding DelayText}"
+                                         Foreground="{Binding DelayBrush}"
+                                         FontSize="13"
+                                         FontWeight="SemiBold"
+                                         MinWidth="58"
+                                         TextAlignment="Right"
+                                         VerticalAlignment="Center" />
+                            </StackPanel>
+                          </Grid>
+                        </Border>
+                      </Button>
+                    </DataTemplate>
+                  </ItemsControl.ItemTemplate>
+                </ItemsControl>
+              </ScrollViewer>
+            </Grid>
+          </Border>
+        </StackPanel>
+      </Border>
+
+      <!-- Card 5: 副会话 -->
+      <Border Classes="card">
+        <StackPanel Spacing="12">
+          <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
+            <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+              <TextBlock x:Name="SecondarySessionTitleText" Text="Wi‑Fi 副会话" Classes="card-title" VerticalAlignment="Center" />
+              <Border x:Name="WifiStateBadge" Background="#F3F4F6" CornerRadius="10" Padding="9,3">
+                <TextBlock x:Name="WifiStateText" Text="未知" FontSize="12" FontWeight="SemiBold" Foreground="#6B7280" />
+              </Border>
+              <TextBlock x:Name="WifiIpText" Text="" Classes="muted" VerticalAlignment="Center" />
+            </StackPanel>
+
+            <CheckBox x:Name="CheckWifiEnable"
+                      Grid.Column="1"
+                      Content="启用副会话"
+                      VerticalAlignment="Center"
+                      IsCheckedChanged="OnWifiEnableChanged" />
+          </Grid>
+
+          <TextBlock x:Name="WifiLastErrorText"
+                     IsVisible="False"
+                     Foreground="#DC2626"
+                     FontSize="12.5"
+                     TextWrapping="Wrap" />
+
+          <WrapPanel Orientation="Horizontal">
+            <Button x:Name="BtnWifiConnect" Content="连接" Classes="primary" Margin="0,0,8,0" Click="OnWifiConnectClick" />
+            <Button x:Name="BtnWifiDisconnect" Content="断开" Classes="outline" Margin="0,0,8,0" Click="OnWifiDisconnectClick" />
+            <Button x:Name="BtnWifiReauth" Content="重新认证" Classes="outline" Margin="0,0,8,0" Click="OnWifiReauthClick" />
+            <Button x:Name="BtnWifiForceLogout" Content="强制注销" Classes="danger" Click="OnWifiForceLogoutClick" />
+          </WrapPanel>
+        </StackPanel>
+      </Border>
+    </StackPanel>
+  </ScrollViewer>
+</UserControl>

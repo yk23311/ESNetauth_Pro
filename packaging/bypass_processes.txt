@@ -1,0 +1,17 @@
+# 不走代理的进程名单（直连，仅 rule 分流模式且开启「网络代理」时生效）
+# 每行一个进程名，支持 * 与 ? 通配符；允许空行与 # 注释行（UTF-8）
+# 放置在配置目录（config.json 同级）即可生效；也可在代理页直接编辑保存
+#
+# 网心云（OneThing / PCDN）常用直连进程模板：
+OneThingPcLite.exe
+guluplugin.exe
+copy-guluplugin.exe
+plugin_activate.exe
+plugin_controller.exe
+plugin_datacollect.exe
+natclient.exe
+plugin_proxy.exe
+plugin_storage.exe
+plugin_tunnel.exe
+supervisord.exe
+plugin_*.exe

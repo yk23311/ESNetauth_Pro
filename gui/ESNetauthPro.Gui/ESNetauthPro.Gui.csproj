@@ -1,0 +1,70 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <AssemblyName>ESNetauth_Pro</AssemblyName>
+    <RootNamespace>ESNetauthPro.Gui</RootNamespace>
+    <Version>2.2.0</Version>
+    <AssemblyVersion>2.2.0.0</AssemblyVersion>
+    <FileVersion>2.2.0.0</FileVersion>
+    <InformationalVersion>2.2.0</InformationalVersion>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AvaloniaUseCompiledBindingsByDefault>true</AvaloniaUseCompiledBindingsByDefault>
+    <NativeHostDllPath Condition="'$(NativeHostDllPath)' == ''">..\..\build\ESNetauthProHost.dll</NativeHostDllPath>
+    <MihomoDllPath Condition="'$(MihomoDllPath)' == ''">..\..\build\mihomo.dll</MihomoDllPath>
+    <RequireNativeHostDll Condition="'$(RequireNativeHostDll)' == ''">true</RequireNativeHostDll>
+    <RequireMihomoDll Condition="'$(RequireMihomoDll)' == ''">false</RequireMihomoDll>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Avalonia" Version="12.2.1" />
+    <PackageReference Include="Avalonia.Desktop" Version="12.2.1" />
+    <PackageReference Include="Avalonia.Themes.Fluent" Version="12.2.1" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="$(NativeHostDllPath)"
+          Condition="Exists('$(NativeHostDllPath)')"
+          Link="ESNetauthProHost.dll"
+          CopyToOutputDirectory="PreserveNewest"
+          ExcludeFromSingleFile="true" />
+    <None Include="$(MihomoDllPath)"
+          Condition="Exists('$(MihomoDllPath)')"
+          Link="mihomo.dll"
+          CopyToOutputDirectory="PreserveNewest"
+          ExcludeFromSingleFile="true" />
+    <Content Include="..\..\packaging\rules.txt"
+             Condition="Exists('..\..\packaging\rules.txt')"
+             Link="rules.txt"
+             CopyToOutputDirectory="PreserveNewest"
+             ExcludeFromSingleFile="true" />
+    <Content Include="..\..\packaging\.\rules.txt"
+             Condition="Exists('..\..\packaging\rules.txt')"
+             Link="rules.default.txt"
+             CopyToOutputDirectory="PreserveNewest"
+             ExcludeFromSingleFile="true" />
+    <Content Include="..\..\packaging\bypass_processes.txt"
+             Condition="Exists('..\..\packaging\bypass_processes.txt')"
+             Link="bypass_processes.txt"
+             CopyToOutputDirectory="PreserveNewest"
+             ExcludeFromSingleFile="true" />
+    <Content Include="..\..\packaging\.\bypass_processes.txt"
+             Condition="Exists('..\..\packaging\bypass_processes.txt')"
+             Link="bypass_processes.default.txt"
+             CopyToOutputDirectory="PreserveNewest"
+             ExcludeFromSingleFile="true" />
+  </ItemGroup>
+
+  <Target Name="CheckNativeHostDll" BeforeTargets="BeforeBuild">
+    <Error Condition="'$(RequireNativeHostDll)' == 'true' And !Exists('$(NativeHostDllPath)')"
+           Text="未找到原生核心宿主库 '$(NativeHostDllPath)'。请先运行 cmake --build build，或通过 -p:NativeHostDllPath=... 指定路径（仅编译 UI 可传 -p:RequireNativeHostDll=false）。" />
+    <Warning Condition="'$(RequireNativeHostDll)' != 'true' And !Exists('$(NativeHostDllPath)')"
+             Text="未找到原生核心宿主库 '$(NativeHostDllPath)'，输出目录将缺少 ESNetauthProHost.dll。" />
+    <Error Condition="'$(RequireMihomoDll)' == 'true' And !Exists('$(MihomoDllPath)')"
+           Text="未找到进程内代理内核 '$(MihomoDllPath)'。请先运行 tools/build_mihomo_dll.ps1，或通过 -p:MihomoDllPath=... 指定路径。" />
+    <Warning Condition="'$(RequireMihomoDll)' != 'true' And !Exists('$(MihomoDllPath)')"
+             Text="未找到进程内代理内核 '$(MihomoDllPath)'，输出目录将缺少 mihomo.dll（运行 tools/build_mihomo_dll.ps1 构建，发布构建可加 -p:RequireMihomoDll=true 强制校验）。" />
+  </Target>
+</Project>

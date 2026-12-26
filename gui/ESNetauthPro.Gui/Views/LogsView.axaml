@@ -1,0 +1,87 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:models="clr-namespace:ESNetauthPro.Gui.Models"
+             x:Class="ESNetauthPro.Gui.Views.LogsView">
+  <Grid RowDefinitions="Auto,Auto,*" Margin="24,20,24,24" RowSpacing="14">
+    <!-- Header -->
+    <Grid Grid.Row="0" ColumnDefinitions="*,Auto">
+      <StackPanel Spacing="4">
+        <TextBlock Text="日志" Classes="page-title" />
+        <TextBlock x:Name="LogsDirText" Text="查看核心服务运行日志" Classes="muted" />
+      </StackPanel>
+
+      <Button x:Name="BtnRefreshLogs"
+              Grid.Column="1"
+              Content="刷新"
+              Classes="primary"
+              VerticalAlignment="Center"
+              Click="OnRefreshClick" />
+    </Grid>
+
+    <!-- Feedback Banner -->
+    <Border x:Name="FeedbackBanner" Grid.Row="1" Classes="banner-error" IsVisible="False">
+      <TextBlock x:Name="FeedbackText" TextWrapping="Wrap" FontSize="13" Foreground="#B91C1C" />
+    </Border>
+
+    <!-- Main Split: File List + Log Content -->
+    <Grid Grid.Row="2" ColumnDefinitions="240,*" ColumnSpacing="14">
+      <!-- Left File List Card -->
+      <Border Grid.Column="0" Classes="card" Padding="12">
+        <Grid RowDefinitions="Auto,*" RowSpacing="10">
+          <TextBlock Grid.Row="0" Text="日志文件" Classes="card-title" Margin="4,0" />
+          <ListBox x:Name="LogFilesListBox"
+                   Grid.Row="1"
+                   Background="Transparent"
+                   BorderThickness="0"
+                   SelectionChanged="OnLogFileSelectionChanged">
+            <ListBox.ItemTemplate>
+              <DataTemplate x:DataType="models:LogFileDto">
+                <StackPanel Spacing="2" Margin="2,4">
+                  <TextBlock Text="{Binding Name}"
+                             FontSize="13"
+                             FontWeight="Medium"
+                             Foreground="#1F2328"
+                             TextTrimming="CharacterEllipsis" />
+                  <TextBlock Text="{Binding DisplaySubtitle}"
+                             FontSize="11.5"
+                             Foreground="#6B7280" />
+                </StackPanel>
+              </DataTemplate>
+            </ListBox.ItemTemplate>
+          </ListBox>
+        </Grid>
+      </Border>
+
+      <!-- Right Log Viewer Card -->
+      <Border Grid.Column="1" Classes="card" Padding="14">
+        <Grid RowDefinitions="Auto,*" RowSpacing="10">
+          <Grid Grid.Row="0" ColumnDefinitions="*,Auto">
+            <TextBlock x:Name="SelectedFileTitle"
+                       Text="请选择日志文件"
+                       Classes="card-title"
+                       VerticalAlignment="Center" />
+            <CheckBox x:Name="CheckWrapText"
+                      Grid.Column="1"
+                      Content="自动换行"
+                      IsChecked="False"
+                      VerticalAlignment="Center"
+                      IsCheckedChanged="OnWrapChanged" />
+          </Grid>
+
+          <TextBox x:Name="LogContentBox"
+                   Grid.Row="1"
+                   IsReadOnly="True"
+                   AcceptsReturn="True"
+                   TextWrapping="NoWrap"
+                   FontFamily="Consolas, Cascadia Mono, Courier New, monospace"
+                   FontSize="12.5"
+                   Background="#F9FAFB"
+                   BorderBrush="#E5E7EB"
+                   Padding="10"
+                   ScrollViewer.HorizontalScrollBarVisibility="Auto"
+                   ScrollViewer.VerticalScrollBarVisibility="Auto" />
+        </Grid>
+      </Border>
+    </Grid>
+  </Grid>
+</UserControl>

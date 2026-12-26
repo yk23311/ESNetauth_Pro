@@ -1,0 +1,348 @@
+﻿param(
+    [string]$Version = '',
+    [string]$OutputDir = '',
+    [string]$StagingDir = '',
+    [string]$IsccPath = '',
+    [string]$GeoIpPath = '',
+    [string]$Notes = 'v2.2.0: 新增 Inno Setup 安装包、GUI 内置安全更新程序（支持自动快速重启）与 UAC 管理员启动清单。',
+    [switch]$SyncLooseFiles,
+    [switch]$SkipZip,
+    [switch]$SkipInstaller
+)
+
+$ErrorActionPreference = 'Stop'
+
+$repoRoot = Split-Path -Parent $PSScriptRoot
+$cmakeFile = Join-Path $repoRoot 'CMakeLists.txt'
+
+if ([string]::IsNullOrWhiteSpace($Version)) {
+    if (Test-Path -LiteralPath $cmakeFile) {
+        $cmakeText = [IO.File]::ReadAllText($cmakeFile)
+        if ($cmakeText -match 'project\s*\(\s*ESNetauth_Pro\s+VERSION\s+([0-9]+\.[0-9]+\.[0-9]+)') {
+            $Version = $Matches[1]
+        }
+    }
+    if ([string]::IsNullOrWhiteSpace($Version)) {
+        $Version = '2.2.0'
+    }
+}
+
+if ([string]::IsNullOrWhiteSpace($OutputDir)) {
+    $OutputDir = Join-Path $repoRoot '可分发成品'
+} elseif (![IO.Path]::IsPathRooted($OutputDir)) {
+    $OutputDir = Join-Path $repoRoot $OutputDir
+}
+
+if ([string]::IsNullOrWhiteSpace($StagingDir)) {
+    $StagingDir = Join-Path $PSScriptRoot 'staging'
+} elseif (![IO.Path]::IsPathRooted($StagingDir)) {
+    $StagingDir = Join-Path $repoRoot $StagingDir
+}
+
+function Resolve-IsccPath {
+    param([string]$Requested)
+    if (![string]::IsNullOrWhiteSpace($Requested)) {
+        if (!(Test-Path -LiteralPath $Requested)) {
+            throw "指定的 ISCC.exe 不存在：$Requested"
+        }
+        return (Resolve-Path -LiteralPath $Requested).Path
+    }
+
+    $candidates = @(
+        (Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe'),
+        'C:\Program Files (x86)\Inno Setup 6\ISCC.exe',
+        'C:\Program Files\Inno Setup 6\ISCC.exe'
+    )
+    foreach ($c in $candidates) {
+        if ($c -and (Test-Path -LiteralPath $c)) {
+            return $c
+        }
+    }
+
+    $cmd = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+
+    throw '未找到 Inno Setup 编译器 ISCC.exe，请安装 Inno Setup 6 或通过 -IsccPath 指定路径。'
+}
+
+function Resolve-GeoIpPath {
+    param([string]$Requested)
+    if (![string]::IsNullOrWhiteSpace($Requested)) {
+        if (!(Test-Path -LiteralPath $Requested)) {
+            throw "指定的 geoip.metadb 不存在：$Requested"
+        }
+        return (Resolve-Path -LiteralPath $Requested).Path
+    }
+
+    $candidates = @(
+        (Join-Path $repoRoot 'packaging\geoip.metadb'),
+        (Join-Path $repoRoot '可分发成品\geoip.metadb'),
+        (Join-Path $repoRoot 'build\geoip.metadb')
+    )
+    foreach ($c in $candidates) {
+        if (Test-Path -LiteralPath $c) {
+            return $c
+        }
+    }
+
+    throw '未找到 geoip.metadb（已检查 packaging/、可分发成品/、build/），请通过 -GeoIpPath 指定路径。'
+}
+
+function Test-ExeHasRequireAdministratorManifest {
+    param([string]$ExePath)
+
+    if (-not ('ESNetauthPeManifestReader' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+
+public static class ESNetauthPeManifestReader
+{
+    private const uint LoadLibraryAsDatafile = 0x00000002;
+    private const uint LoadLibraryAsImageResource = 0x00000020;
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr LoadLibraryExW(string lpFileName, IntPtr hFile, uint dwFlags);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool FreeLibrary(IntPtr hModule);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr FindResourceW(IntPtr hModule, IntPtr lpName, IntPtr lpType);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr LoadResource(IntPtr hModule, IntPtr hResInfo);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr LockResource(IntPtr hResData);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern uint SizeofResource(IntPtr hModule, IntPtr hResInfo);
+
+    public static string ReadEmbeddedManifest(string exePath)
+    {
+        IntPtr hMod = LoadLibraryExW(exePath, IntPtr.Zero, LoadLibraryAsDatafile | LoadLibraryAsImageResource);
+        if (hMod == IntPtr.Zero) return null;
+        try
+        {
+            // RT_MANIFEST = 24, CREATEPROCESS_MANIFEST_RESOURCE_ID = 1
+            IntPtr hRes = FindResourceW(hMod, new IntPtr(1), new IntPtr(24));
+            if (hRes == IntPtr.Zero) return null;
+            uint size = SizeofResource(hMod, hRes);
+            if (size == 0) return null;
+            IntPtr hData = LoadResource(hMod, hRes);
+            if (hData == IntPtr.Zero) return null;
+            IntPtr pBytes = LockResource(hData);
+            if (pBytes == IntPtr.Zero) return null;
+            byte[] buf = new byte[size];
+            Marshal.Copy(pBytes, buf, 0, (int)size);
+            return Encoding.UTF8.GetString(buf);
+        }
+        finally
+        {
+            FreeLibrary(hMod);
+        }
+    }
+}
+'@
+    }
+
+    $manifestXml = [ESNetauthPeManifestReader]::ReadEmbeddedManifest($ExePath)
+    if ([string]::IsNullOrWhiteSpace($manifestXml)) {
+        return $false
+    }
+    return $manifestXml -match 'level\s*=\s*"requireAdministrator"'
+}
+
+function Write-Sha256File {
+    param(
+        [string]$FilePath,
+        [string]$OutShaFile
+    )
+    $hash = (Get-FileHash -LiteralPath $FilePath -Algorithm SHA256).Hash.ToLowerInvariant()
+    $name = Split-Path -Leaf $FilePath
+    [IO.File]::WriteAllText($OutShaFile, "$hash  $name`n", [Text.UTF8Encoding]::new($false))
+    return $hash
+}
+
+Write-Host "=== ESNetauth_Pro v$Version 打包与安装包构建 ===" -ForegroundColor Cyan
+
+$hostDll = Join-Path $repoRoot 'build\ESNetauthProHost.dll'
+$mihomoDll = Join-Path $repoRoot 'build\mihomo.dll'
+if (!(Test-Path -LiteralPath $hostDll)) {
+    throw "缺少 $hostDll，请先运行 cmake --build build"
+}
+if (!(Test-Path -LiteralPath $mihomoDll)) {
+    throw "缺少 $mihomoDll，请先运行 tools\build_mihomo_dll.ps1"
+}
+$resolvedGeoIp = Resolve-GeoIpPath -Requested $GeoIpPath
+$resolvedIscc = if (-not $SkipInstaller) { Resolve-IsccPath -Requested $IsccPath } else { '' }
+
+$csproj = Join-Path $repoRoot 'gui\ESNetauthPro.Gui\ESNetauthPro.Gui.csproj'
+$publishDir = Join-Path $PSScriptRoot 'staging_publish'
+
+# 1. Clean publish & staging directories
+foreach ($d in @($publishDir, $StagingDir)) {
+    if (Test-Path -LiteralPath $d) {
+        Remove-Item -LiteralPath $d -Recurse -Force
+    }
+    [void][IO.Directory]::CreateDirectory($d)
+}
+[void][IO.Directory]::CreateDirectory($OutputDir)
+
+# Compute 4-part numeric AssemblyVersion/FileVersion from SemVer string (supports prerelease like 2.3.0-rc.1)
+$numericCore = ($Version -replace '^[vV]', '') -replace '[-+].*$', ''
+$verParts = $numericCore.Split('.')
+$asmMajor = if ($verParts.Length -ge 1 -and $verParts[0] -match '^\d+$') { $verParts[0] } else { '2' }
+$asmMinor = if ($verParts.Length -ge 2 -and $verParts[1] -match '^\d+$') { $verParts[1] } else { '0' }
+$asmPatch = if ($verParts.Length -ge 3 -and $verParts[2] -match '^\d+$') { $verParts[2] } else { '0' }
+$asmRev   = if ($verParts.Length -ge 4 -and $verParts[3] -match '^\d+$') { $verParts[3] } else { '0' }
+$assemblyVersion = "$asmMajor.$asmMinor.$asmPatch.$asmRev"
+
+# 2. dotnet publish single-file self-contained
+try {
+    Write-Host "[1/5] dotnet publish single-file (win-x64, self-contained, Version=$Version)..." -ForegroundColor Yellow
+    & dotnet publish $csproj `
+        -c Release `
+        -r win-x64 `
+        --self-contained true `
+        -p:Version=$Version `
+        -p:InformationalVersion=$Version `
+        -p:AssemblyVersion=$assemblyVersion `
+        -p:FileVersion=$assemblyVersion `
+        -p:PublishSingleFile=true `
+        -p:IncludeNativeLibrariesForSelfExtract=true `
+        -p:DebugType=None `
+        -p:DebugSymbols=false `
+        -p:RequireNativeHostDll=true `
+        -p:RequireMihomoDll=true `
+        -o $publishDir
+    if ($LASTEXITCODE -ne 0) {
+        throw "dotnet publish 失败（exit code $LASTEXITCODE）"
+    }
+
+    $publishedExe = Join-Path $publishDir 'ESNetauth_Pro.exe'
+    if (!(Test-Path -LiteralPath $publishedExe)) {
+        throw "publish 输出缺少 ESNetauth_Pro.exe"
+    }
+    if (!(Test-ExeHasRequireAdministratorManifest -ExePath $publishedExe)) {
+        throw "校验失败：publish 后的 ESNetauth_Pro.exe 未包含 requireAdministrator UAC 清单！"
+    }
+    Write-Host "      已验证单文件 ESNetauth_Pro.exe 内嵌 requireAdministrator UAC 清单。" -ForegroundColor Green
+
+    # 3. Populate staging with exact 10 distributable files
+    Write-Host "[2/5] 组装 staging 目录：$StagingDir" -ForegroundColor Yellow
+    Copy-Item -LiteralPath $publishedExe -Destination (Join-Path $StagingDir 'ESNetauth_Pro.exe') -Force
+    Copy-Item -LiteralPath (Join-Path $publishDir 'ESNetauthProHost.dll') -Destination (Join-Path $StagingDir 'ESNetauthProHost.dll') -Force
+    Copy-Item -LiteralPath (Join-Path $publishDir 'mihomo.dll') -Destination (Join-Path $StagingDir 'mihomo.dll') -Force
+    Copy-Item -LiteralPath $resolvedGeoIp -Destination (Join-Path $StagingDir 'geoip.metadb') -Force
+} finally {
+    if (Test-Path -LiteralPath $publishDir) {
+        Remove-Item -LiteralPath $publishDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+$rulesSrc = Join-Path $repoRoot 'packaging\rules.txt'
+$bypassSrc = Join-Path $repoRoot 'packaging\bypass_processes.txt'
+$readmeSrc = Join-Path $repoRoot 'packaging\使用说明.txt'
+if (!(Test-Path -LiteralPath $rulesSrc)) { throw "缺少模板：$rulesSrc" }
+if (!(Test-Path -LiteralPath $bypassSrc)) { throw "缺少模板：$bypassSrc" }
+if (!(Test-Path -LiteralPath $readmeSrc)) { throw "缺少说明模板：$readmeSrc" }
+
+Copy-Item -LiteralPath $rulesSrc -Destination (Join-Path $StagingDir 'rules.txt') -Force
+Copy-Item -LiteralPath $rulesSrc -Destination (Join-Path $StagingDir 'rules.default.txt') -Force
+Copy-Item -LiteralPath $bypassSrc -Destination (Join-Path $StagingDir 'bypass_processes.txt') -Force
+Copy-Item -LiteralPath $bypassSrc -Destination (Join-Path $StagingDir 'bypass_processes.default.txt') -Force
+Copy-Item -LiteralPath $readmeSrc -Destination (Join-Path $StagingDir '使用说明.txt') -Force
+
+$sumTargets = @(
+    'ESNetauth_Pro.exe',
+    'ESNetauthProHost.dll',
+    'mihomo.dll',
+    'geoip.metadb',
+    'rules.txt',
+    'rules.default.txt',
+    'bypass_processes.txt',
+    'bypass_processes.default.txt'
+)
+$sumLines = New-Object System.Collections.Generic.List[string]
+foreach ($name in $sumTargets) {
+    $fp = Join-Path $StagingDir $name
+    $h = (Get-FileHash -LiteralPath $fp -Algorithm SHA256).Hash.ToLowerInvariant()
+    $sumLines.Add("$h  $name")
+}
+[IO.File]::WriteAllText(
+    (Join-Path $StagingDir 'SHA256SUMS.txt'),
+    ($sumLines -join "`n") + "`n",
+    [Text.UTF8Encoding]::new($false)
+)
+
+if ($SyncLooseFiles) {
+    Get-ChildItem -LiteralPath $StagingDir -File | ForEach-Object {
+        Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $OutputDir $_.Name) -Force
+    }
+}
+
+# 4. Build portable zip + .sha256 + update.json
+if (-not $SkipZip) {
+    Write-Host "[3/5] 生成绿色版压缩包与 update.json..." -ForegroundColor Yellow
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $zipName = "ESNetauth_Pro-v$Version-win-x64.zip"
+    $zipPath = Join-Path $OutputDir $zipName
+    if (Test-Path -LiteralPath $zipPath) {
+        Remove-Item -LiteralPath $zipPath -Force
+    }
+    [IO.Compression.ZipFile]::CreateFromDirectory(
+        $StagingDir,
+        $zipPath,
+        [IO.Compression.CompressionLevel]::Optimal,
+        $false
+    )
+
+    $zipSha = Write-Sha256File -FilePath $zipPath -OutShaFile "$zipPath.sha256"
+
+    $manifestObj = [ordered]@{
+        version = $Version
+        url     = $zipName
+        sha256  = $zipSha
+        notes   = $Notes
+        date    = (Get-Date -Format 'yyyy-MM-dd')
+    }
+    $manifestJson = ($manifestObj | ConvertTo-Json -Depth 4) + "`n"
+    [IO.File]::WriteAllText(
+        (Join-Path $OutputDir 'update.json'),
+        $manifestJson,
+        [Text.UTF8Encoding]::new($false)
+    )
+    Write-Host "      ZIP:         $zipPath ($zipSha)" -ForegroundColor Green
+    Write-Host "      update.json: $(Join-Path $OutputDir 'update.json')" -ForegroundColor Green
+} else {
+    Write-Host "[3/5] 跳过绿色版 zip 生成 (-SkipZip)" -ForegroundColor DarkGray
+}
+
+# 5. Build Inno Setup installer + .sha256
+if (-not $SkipInstaller) {
+    Write-Host "[4/5] 运行 Inno Setup 编译安装包 ($resolvedIscc)..." -ForegroundColor Yellow
+    $issFile = Join-Path $PSScriptRoot 'ESNetauth_Pro.iss'
+    & $resolvedIscc `
+        "/DAppVersion=$Version" `
+        "/DStagingDir=$StagingDir" `
+        "/DOutputDir=$OutputDir" `
+        $issFile
+    if ($LASTEXITCODE -ne 0) {
+        throw "ISCC 编译失败（exit code $LASTEXITCODE）"
+    }
+
+    $setupName = "ESNetauth_Pro-Setup-$Version-win-x64.exe"
+    $setupPath = Join-Path $OutputDir $setupName
+    if (!(Test-Path -LiteralPath $setupPath)) {
+        throw "未找到预期生成的安装包：$setupPath"
+    }
+
+    $setupSha = Write-Sha256File -FilePath $setupPath -OutShaFile "$setupPath.sha256"
+    Write-Host "[5/5] 完成！安装包：$setupPath" -ForegroundColor Green
+    Write-Host "      SHA-256: $setupSha" -ForegroundColor Green
+} else {
+    Write-Host "[4/5] 跳过 Inno Setup 编译 (-SkipInstaller)" -ForegroundColor DarkGray
+}

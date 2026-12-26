@@ -1,0 +1,33 @@
+# 自定义分流规则模板（mihomo rule 语法，UTF-8）
+# 放置在配置目录（与 config.json / proxy.json 同级）并命名为 rules.txt 即可生效。
+#
+# 语法：每行一条规则，支持空行与整行 # 注释
+#   TYPE,PAYLOAD,TARGET[,no-resolve]
+# 可用目标（TARGET）：
+#   DIRECT       - 本机直连（不绑定特定物理网卡；本机/私网/TUN 保留段必须使用 DIRECT）
+#   REJECT       - 拒绝连接（另支持 REJECT-DROP / PASS）
+#   proxy-select - 走当前选中的代理节点（仅开启「网络代理」时可用）
+#   proxy-auto   - 走自动测速最快代理节点（仅开启「网络代理」时可用）
+#   dual-direct  - 走双网卡轮询直连（仅开启「链路聚合」时可用）
+#   eth-direct   - 固定走以太网直连（以太网参与代理/聚合时可用）
+#   wifi-direct  - 固定走 Wi-Fi 直连（Wi-Fi 参与代理/聚合时可用）
+#
+# 生效顺序（从上到下优先匹配）：
+#   1. bypass_processes.txt 中的不走代理进程规则（仅开启「网络代理」时）
+#   2. 校园网认证门户 IP /32 直连规则（由配置自动生成）
+#   3. 本文件 rules.txt 中的自定义规则
+#   4. 订阅配置中的 rules（仅开启「网络代理」且存在订阅规则时；其目标会自动改写）
+#   5. 兜底 MATCH 规则（由程序自动追加在最后，无需在此处手动编写 MATCH）
+
+# 本机、局域网与保留网段直连（含 TUN / CGNAT 100.64.0.0/10）
+DOMAIN-SUFFIX,local,DIRECT
+IP-CIDR,127.0.0.0/8,DIRECT,no-resolve
+IP-CIDR,10.0.0.0/8,DIRECT,no-resolve
+IP-CIDR,172.16.0.0/12,DIRECT,no-resolve
+IP-CIDR,192.168.0.0/16,DIRECT,no-resolve
+IP-CIDR,100.64.0.0/10,DIRECT,no-resolve
+
+# 自定义分流示例（取消行首 # 即可启用）：
+# DOMAIN-SUFFIX,example.com,proxy-select
+# DOMAIN-SUFFIX,edu.cn,DIRECT
+# DOMAIN-KEYWORD,ads,REJECT

@@ -1,0 +1,54 @@
+# build trees and shipped binaries (published as GitHub releases instead)
+build/
+build-tests/
+out/
+dist/
+# python caches
+__pycache__/
+*.pyc
+
+# runtime artifacts and local secrets
+*.log
+config.json
+config.user.json
+session.json
+session.json.na-owner
+*.na-tmp-*
+*.user.json
+
+# Android (in progress)
+android/local.properties
+android/.gradle/
+android/build/
+android/app/build/
+android/.idea/
+android/*.iml
+
+# C# WPF GUI build outputs
+gui/**/bin/
+gui/**/obj/
+tests/**/bin/
+tests/**/obj/
+
+# distributable package (large, not tracked)
+可分发成品/
+installer/staging/
+installer/staging_publish/
+installer/out/
+
+run/
+
+# runtime configs / secrets (never commit)
+proxy.json
+wifi.json
+gui-settings.json
+sessions.json
+session-wifi.json
+proxy-nodes.yaml
+proxy-subscription.yaml
+proxy-mihomo.yaml
+cache.db
+update-trace.log
+update.json
+*.old-upd-*
+.esn-update-*/
