@@ -4,7 +4,8 @@
     [string]$StagingDir = '',
     [string]$IsccPath = '',
     [string]$GeoIpPath = '',
-    [string]$Notes = 'v3.0.1 统一 Windows 程序、任务栏、托盘和安装包的绿白标志，网卡设置与确认窗口沿用主窗口的标题栏及深浅主题。',
+    [string]$Notes = 'v3.0.2 内置 GitHub 更新源，保留自定义地址。支持多网卡、多账号和无需认证的线路并用，统一绿白图标和深浅色窗口。应用更新会短暂中断联网。',
+    [switch]$GitHubRelease,
     [switch]$SyncLooseFiles,
     [switch]$SkipZip,
     [switch]$SkipInstaller,
@@ -26,7 +27,7 @@ if ([string]::IsNullOrWhiteSpace($Version)) {
         }
     }
     if ([string]::IsNullOrWhiteSpace($Version)) {
-        $Version = '3.0.1'
+        $Version = '3.0.2'
     }
 }
 
@@ -217,7 +218,7 @@ Write-Host "geoip.metadb $resolvedGeoIp SHA-256 $geoIpHash"
 $resolvedIscc = if (-not $SkipInstaller) { Resolve-IsccPath -Requested $IsccPath } else { '' }
 
 $csproj = Join-Path $repoRoot 'gui\ESNetauthPro.Gui\ESNetauthPro.Gui.csproj'
-# Compute 4-part numeric AssemblyVersion/FileVersion from SemVer string (supports prerelease like 3.0.1-rc.1)
+# Compute 4-part numeric AssemblyVersion/FileVersion from SemVer string (supports prerelease like 3.0.2-rc.1)
 $numericCore = ($Version -replace '^[vV]', '') -replace '[-+].*$', ''
 $verParts = $numericCore.Split('.')
 $asmMajor = if ($verParts.Length -ge 1 -and $verParts[0] -match '^\d+$') { $verParts[0] } else { '3' }
@@ -348,6 +349,15 @@ try {
             sha256  = $zipSha
             notes   = $Notes
             date    = (Get-Date -Format 'yyyy-MM-dd')
+        }
+        if ($GitHubRelease) {
+            # A GitHub asset redirects to a temporary CDN URL. Pin the ZIP to its release tag.
+            [IO.File]::WriteAllText(
+                (Join-Path $OutputDir 'update-local.json'),
+                ($manifestObj | ConvertTo-Json -Depth 4) + "`n",
+                [Text.UTF8Encoding]::new($false)
+            )
+            $manifestObj.url = "https://github.com/yk23311/ESNetauth_Pro/releases/download/v$Version/$zipName"
         }
         $manifestJson = ($manifestObj | ConvertTo-Json -Depth 4) + "`n"
         [IO.File]::WriteAllText(

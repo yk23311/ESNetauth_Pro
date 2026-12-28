@@ -50,6 +50,7 @@ proxy-mihomo.yaml
 cache.db
 update-trace.log
 update.json
+update-local.json
 *.old-upd-*
 .esn-update-*/
 *.api-token

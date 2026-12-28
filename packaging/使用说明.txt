@@ -1,4 +1,4 @@
-ESNetauth_Pro v3.0.1　Windows x64
+ESNetauth_Pro v3.0.2　Windows x64
 
 启动
   双击 ESNetauth_Pro.exe，也可以从开始菜单或桌面快捷方式启动。支持 Windows 10 / 11 x64。
@@ -50,8 +50,11 @@ ESNetauth_Pro v3.0.1　Windows x64
   开机自启动通过 Windows 计划任务在登录时以最高权限运行，支持旧启动项迁移。
   关闭窗口时，选「隐藏到任务栏托盘」会保留后台连接，选「退出认证并关闭」会尝试
   恢复系统代理、关闭 TUN、停止内核并注销各网卡会话。请等待退出完成。
-  「设置 → 关于 → 软件更新」支持填写 HTTPS 更新源 URL（指向 update.json），
-  只有本机回环允许 HTTP 测试。也可点「从本地更新包…」选择与绿色 ZIP 同目录的 update.json。
+  在「设置 → 关于 → 软件更新」点击「检查更新」。GitHub 默认更新源为
+  https://github.com/yk23311/ESNetauth_Pro/releases/latest/download/update.json
+  旧版可复制以上地址并保存。已设置的自定义更新源会保留，清空后保存即可恢复默认源。
+  离线更新时，将发布页的 update-local.json 和同版本绿色 ZIP 放在同一目录，
+  点击「从本地更新包…」并选择 update-local.json。在线清单 update.json 会从 GitHub 下载 ZIP。
   只使用可信来源。程序校验 SHA-256，更新包没有代码签名。更新会短暂影响联网，
   待代理、认证和内核安全停止后，仅替换白名单程序文件，保留配置、规则和日志，再自动重启。
   若新版启动未确认，请保留 *.old-upd-* 备份并查看 update-trace.log。

@@ -1,4 +1,4 @@
-# 本机 HTTP API 契约 · Windows 3.0.1
+# 本机 HTTP API 契约 · Windows 3.0.2
 
 桌面 GUI 客户端调用以下 `/api/*` 接口（旧版 `portal/` WebUI 已移除）。
 
@@ -155,7 +155,7 @@ Windows 保存账号密码时使用当前用户的 DPAPI，首次加载旧配置
 
 ```json
 {
-  "version": "3.0.1",
+  "version": "3.0.2",
   "active_revision": 4,
   "apply_pending": false,
   "ip_changed": false,

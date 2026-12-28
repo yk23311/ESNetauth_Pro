@@ -1,6 +1,6 @@
 # ESNetauth_Pro
 
-**湖南电信校园网 Windows 客户端** · v3.0.1 · Windows 10/11 x64 · MIT
+**湖南电信校园网 Windows 客户端** · v3.0.2 · Windows 10/11 x64 · MIT
 
 每张网卡独立探测、认证和保持会话。多张以太网卡、Wi-Fi 网卡和无需认证的普通网络可以同时使用。内置 mihomo 支持按新连接加权分流、订阅节点、进程直连和 TUN。
 
@@ -30,12 +30,14 @@
 
 ## 下载与校验
 
-源码版本为 **3.0.1**。请使用同一构建中的 GUI、宿主 DLL 和 mihomo DLL。安装包和 ZIP 的实际 SHA-256 见各自随附的 `.sha256` 文件，ZIP 内的 `SHA256SUMS.txt` 列出各文件的校验值。旧版本的校验值不能用于新包。
+[下载 Windows 安装包](https://github.com/yk23311/ESNetauth_Pro/releases/download/v3.0.2/ESNetauth_Pro-Setup-3.0.2-win-x64.exe) · [下载绿色版 ZIP](https://github.com/yk23311/ESNetauth_Pro/releases/download/v3.0.2/ESNetauth_Pro-v3.0.2-win-x64.zip) · [最新发布与校验文件](https://github.com/yk23311/ESNetauth_Pro/releases/latest)
+
+源码版本为 **3.0.2**。请使用同一构建中的 GUI、宿主 DLL 和 mihomo DLL。安装包和 ZIP 的实际 SHA-256 见各自随附的 `.sha256` 文件，ZIP 内的 `SHA256SUMS.txt` 列出各文件的校验值。旧版本的校验值不能用于新包。
 
 ## 安装
 
 ### 安装版（推荐）
-1. 双击 `ESNetauth_Pro-Setup-3.0.1-win-x64.exe` → UAC 选「是」；
+1. 双击 `ESNetauth_Pro-Setup-3.0.2-win-x64.exe` → UAC 选「是」；
 2. 按向导装到 `Program Files\ESNetauth_Pro`（开始菜单 + 桌面快捷方式）；
 3. 安装完成 → 启动（还会弹一次 UAC）；
 4. 卸载：Windows 设置 → 应用，或安装目录的 `unins000.exe`。
@@ -45,7 +47,7 @@
 - 安装到 Program Files 属全局安装，需要管理员。
 
 ### 绿色版
-解压 `ESNetauth_Pro-v3.0.1-win-x64.zip` 到任意目录，运行 `ESNetauth_Pro.exe`（会弹 UAC）。
+解压 `ESNetauth_Pro-v3.0.2-win-x64.zip` 到任意目录，运行 `ESNetauth_Pro.exe`（会弹 UAC）。
 
 ### 升级与迁移
 
@@ -139,13 +141,23 @@ PROCESS-NAME,somegame.exe,dual-direct
 
 ## 内置更新程序
 
-在「设置 → 关于 → 软件更新」填写更新源 URL，点「保存更新源」和「检查更新」。也可点「从本地更新包…」选择本地 `update.json`，将清单与对应 ZIP 放在同一目录。确认版本后点「立即更新」，检查和下载阶段可点「取消」。
+在「设置 → 关于 → 软件更新」点击「检查更新」。v3.0.2 起预设 GitHub 更新源，仅在手动检查时访问。已有自定义地址会保留，清空再保存可恢复默认地址。
+
+旧版本可复制下方地址，粘贴到「更新源 URL」后点「保存更新源」和「检查更新」。
+
+```text
+https://github.com/yk23311/ESNetauth_Pro/releases/latest/download/update.json
+```
+
+**离线更新**请下载 [update-local.json](https://github.com/yk23311/ESNetauth_Pro/releases/download/v3.0.2/update-local.json) 和同一版本的绿色 ZIP，保持原文件名放在同一目录。点「从本地更新包…」，选择 `update-local.json`。在线清单 `update.json` 使用 GitHub 下载地址。
+
+确认版本后点「立即更新」。检查和下载阶段可以取消。应用更新会暂停认证和代理，请在允许短暂断网时操作。
 
 ### 更新清单 `update.json`
 ```json
 {
-  "version": "3.0.1",
-  "url": "ESNetauth_Pro-v3.0.1-win-x64.zip",
+  "version": "3.0.2",
+  "url": "https://github.com/yk23311/ESNetauth_Pro/releases/download/v3.0.2/ESNetauth_Pro-v3.0.2-win-x64.zip",
   "sha256": "<zip 的 sha256>",
   "notes": "更新说明",
   "date": "2026-12-28"
@@ -214,7 +226,9 @@ ctest --test-dir build-tests --output-on-failure --timeout 30
 powershell -NoProfile -ExecutionPolicy Bypass -File .\installer\build_installer.ps1
 ```
 
-自动完成：单文件 self-contained 发布（`PublishSingleFile`）→ UAC 清单校验 → 组装 staging → 生成 `ESNetauth_Pro-v3.0.1-win-x64.zip` / `update.json` → 用 Inno Setup 编译安装包。
+发布到 GitHub Releases 时追加 `-GitHubRelease`，随 ZIP 上传带固定版本下载地址的 `update.json` 和保留相对路径的 `update-local.json`。常规构建只生成使用相对路径的 `update.json`。
+
+自动完成：单文件 self-contained 发布（`PublishSingleFile`）→ UAC 清单校验 → 组装 staging → 生成 `ESNetauth_Pro-v3.0.2-win-x64.zip` / `update.json` → 用 Inno Setup 编译安装包。
 
 ### 目录结构
 

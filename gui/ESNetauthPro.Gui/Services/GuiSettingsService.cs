@@ -23,8 +23,15 @@ public sealed class GuiSettings
     [JsonPropertyName("start_minimized_to_tray")]
     public bool StartMinimizedToTray { get; set; }
 
+    public const string DefaultUpdateUrl = "https://github.com/yk23311/ESNetauth_Pro/releases/latest/download/update.json";
+    private string _updateUrl = DefaultUpdateUrl;
+
     [JsonPropertyName("update_url")]
-    public string UpdateUrl { get; set; } = string.Empty;
+    public string UpdateUrl
+    {
+        get => _updateUrl;
+        set => _updateUrl = string.IsNullOrWhiteSpace(value) ? DefaultUpdateUrl : value.Trim();
+    }
 
     public static string NormalizeCloseBehavior(string? value)
     {
@@ -82,7 +89,6 @@ public static class GuiSettingsService
                     if (parsed is not null)
                     {
                         parsed.CloseBehavior = GuiSettings.NormalizeCloseBehavior(parsed.CloseBehavior);
-                        parsed.UpdateUrl = parsed.UpdateUrl?.Trim() ?? string.Empty;
                         return parsed;
                     }
                 }
@@ -101,7 +107,7 @@ public static class GuiSettingsService
             DarkMode = settings.DarkMode,
             CloseBehavior = GuiSettings.NormalizeCloseBehavior(settings.CloseBehavior),
             StartMinimizedToTray = settings.StartMinimizedToTray,
-            UpdateUrl = settings.UpdateUrl?.Trim() ?? string.Empty
+            UpdateUrl = settings.UpdateUrl
         };
 
     public static bool Save(GuiSettings settings, out string? error)

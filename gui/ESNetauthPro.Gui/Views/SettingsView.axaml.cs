@@ -661,8 +661,9 @@ public partial class SettingsView : UserControl
         settings.UpdateUrl = rawUrl;
         if (GuiSettingsService.Save(settings, out var err))
         {
-            TxtUpdateUrl.Text = rawUrl;
-            SetUpdateStatus(string.IsNullOrWhiteSpace(rawUrl) ? "已清空更新源 URL" : "更新源 URL 已保存", isSuccess: true);
+            _lastSavedUpdateUrl = settings.UpdateUrl;
+            TxtUpdateUrl.Text = settings.UpdateUrl;
+            SetUpdateStatus(rawUrl.Length == 0 ? "已恢复 GitHub 默认更新源" : "更新源 URL 已保存", isSuccess: true);
         }
         else
         {
@@ -678,15 +679,8 @@ public partial class SettingsView : UserControl
         var source = (TxtUpdateUrl.Text ?? string.Empty).Trim();
         if (string.IsNullOrWhiteSpace(source))
         {
-            source = GuiSettingsService.Load().UpdateUrl.Trim();
-            if (!string.IsNullOrWhiteSpace(source))
-                TxtUpdateUrl.Text = source;
-        }
-
-        if (string.IsNullOrWhiteSpace(source))
-        {
-            SetUpdateStatus("请先填写更新源 URL（指向 update.json），或点击「从本地更新包…」选择本地清单。", isError: true);
-            return;
+            source = GuiSettingsService.Load().UpdateUrl;
+            TxtUpdateUrl.Text = source;
         }
 
         await RunCheckUpdateAsync(source);
@@ -708,13 +702,13 @@ public partial class SettingsView : UserControl
         {
             var files = await topLevel.StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
             {
-                Title = "选择更新清单 (update.json)",
+                Title = "选择更新清单 (update-local.json 或 update.json)",
                 AllowMultiple = false,
                 FileTypeFilter =
                 [
-                    new FilePickerFileType("更新清单 (update.json)")
+                    new FilePickerFileType("更新清单 (*.json)")
                     {
-                        Patterns = ["update.json", "*.json"]
+                        Patterns = ["*.json"]
                     },
                     FilePickerFileTypes.All
                 ]

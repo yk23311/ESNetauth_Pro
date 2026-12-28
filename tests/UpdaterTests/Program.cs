@@ -686,6 +686,35 @@ await RunTest("redirect_security_and_limits", async () =>
     }
 });
 
+await RunTest("github_release_manifest_after_asset_redirects", async () =>
+{
+    const string download = "https://github.com/yk23311/ESNetauth_Pro/releases/download/v3.0.2/";
+    var steps = new[] { GuiSettings.DefaultUpdateUrl, download + "update.json", "https://release-assets.githubusercontent.com/example/manifest?test=1" };
+    var index = 0;
+    using var client = new HttpClient(new StubRedirectHandler(request =>
+    {
+        Assert(request.RequestUri!.AbsoluteUri == steps[index++], "unexpected GitHub release redirect");
+        if (index < steps.Length)
+        {
+            var redirect = new HttpResponseMessage(HttpStatusCode.Found);
+            redirect.Headers.Location = new Uri(steps[index]);
+            return redirect;
+        }
+        return new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            RequestMessage = request,
+            Content = new StringContent(JsonSerializer.Serialize(new
+            {
+                version = "3.0.2", url = download + "ESNetauth_Pro-v3.0.2-win-x64.zip", sha256 = new string('a', 64)
+            }))
+        };
+    }));
+    var result = await UpdateService.CheckForUpdateAsync(GuiSettings.DefaultUpdateUrl, client, "3.0.1");
+    Assert(index == 3 && result.UpdateAvailable && result.Manifest.IsRemotePackage, "release available");
+    Assert(result.Manifest.ResolvedPackageSource == download + "ESNetauth_Pro-v3.0.2-win-x64.zip",
+        "absolute ZIP address must survive the final CDN redirect");
+});
+
 await RunTest("redirect_manifest_base_and_credentials", async () =>
 {
     var calls = 0;
@@ -1023,7 +1052,12 @@ await RunTest("unique_backup_collision_avoidance", () =>
 await RunTest("gui_settings_and_task_scheduler_xml", () =>
 {
     var def = new GuiSettings();
-    Assert(def.UpdateUrl == string.Empty, "default update_url is empty string");
+    Assert(def.UpdateUrl == "https://github.com/yk23311/ESNetauth_Pro/releases/latest/download/update.json", "official default update source");
+    foreach (var saved in new[] { "{}", "{\"update_url\":null}", "{\"update_url\":\"  \"}", "{\"update_url\":\"\"}" })
+        Assert(JsonSerializer.Deserialize<GuiSettings>(saved)?.UpdateUrl == def.UpdateUrl, "existing blank source uses default");
+    Assert(new GuiSettings { UpdateUrl = "  https://example.com/custom.json  " }.UpdateUrl == "https://example.com/custom.json",
+        "preserve custom update sources");
+    Assert(GuiSettingsService.Normalize(new GuiSettings { UpdateUrl = "" }).UpdateUrl == def.UpdateUrl, "reset to default");
     var json = JsonSerializer.Serialize(new GuiSettings { UpdateUrl = "https://example.com/update.json" });
     Assert(json.Contains("\"update_url\":\"https://example.com/update.json\""), "serialized as update_url");
     var parsed = JsonSerializer.Deserialize<GuiSettings>(json);

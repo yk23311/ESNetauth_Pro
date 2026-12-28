@@ -371,9 +371,9 @@
               <!-- Update URL input + Save -->
               <Grid ColumnDefinitions="*,Auto" ColumnSpacing="10">
                 <StackPanel Grid.Column="0" Spacing="5">
-                  <TextBlock Text="更新源 URL（指向 update.json 清单，留空则可使用本地更新包）" Classes="label" />
+                  <TextBlock Text="更新源 URL（清空后保存可恢复 GitHub 默认源）" Classes="label" />
                   <TextBox x:Name="TxtUpdateUrl" TextChanged="OnUpdateSourceChanged"
-                           PlaceholderText="https://example.com/releases/update.json" />
+                           PlaceholderText="输入 HTTPS 更新清单地址" />
                 </StackPanel>
                 <Button x:Name="BtnSaveUpdateUrl"
                         Grid.Column="1"
