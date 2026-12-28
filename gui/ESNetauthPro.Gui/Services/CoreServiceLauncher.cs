@@ -1,4 +1,3 @@
-using System.Text.Json;
 using ESNetauthPro.Gui.Models;
 
 namespace ESNetauthPro.Gui.Services;
@@ -58,10 +57,6 @@ public static class CoreServiceLauncher
             }
         }
 
-        var configuredPort = TryReadConfiguredWebPort(configPath);
-        if (configuredPort.HasValue)
-            api.SetPort(configuredPort.Value);
-
         if (!IsHostRunning)
         {
             ct.ThrowIfCancellationRequested();
@@ -100,11 +95,7 @@ public static class CoreServiceLauncher
             }
         }
 
-        var boundPort = NativeHost.Port;
-        if (boundPort is >= 1 and <= 65535)
-            api.SetPort(boundPort);
-
-        onProgress?.Invoke($"正在连接内置核心服务（127.0.0.1:{api.CurrentPort}）…");
+        onProgress?.Invoke("正在连接内置核心服务…");
 
         var deadline = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(15);
         while (DateTimeOffset.UtcNow < deadline)
@@ -134,7 +125,8 @@ public static class CoreServiceLauncher
         CancellationToken ct = default)
     {
         onProgress?.Invoke("正在停止内置核心服务…");
-        await StopAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+        if (!await StopAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false))
+            return new CoreLaunchResult(false, null, "尚未确认原核心服务已停止，请稍后重试。");
         return await EnsureRunningAsync(api, onProgress, ct).ConfigureAwait(false);
     }
 
@@ -171,8 +163,8 @@ public static class CoreServiceLauncher
         }
         catch
         {
-            // Ignore if native host DLL was never loaded
-            return true;
+            // The caller must distinguish stop failure from a successful shutdown.
+            return false;
         }
     }
 
@@ -202,33 +194,5 @@ public static class CoreServiceLauncher
     private static string ResolveConfigPath()
     {
         return Path.Combine(GetConfigDirectory(), ConfigFileName);
-    }
-
-    private static int? TryReadConfiguredWebPort(string configPath)
-    {
-        if (!File.Exists(configPath))
-            return null;
-
-        try
-        {
-            var json = File.ReadAllText(configPath);
-            using var doc = JsonDocument.Parse(json);
-            if (doc.RootElement.ValueKind != JsonValueKind.Object)
-                return null;
-
-            if (doc.RootElement.TryGetProperty("web_port", out var portEl) &&
-                portEl.ValueKind == JsonValueKind.Number &&
-                portEl.TryGetInt32(out var port) &&
-                port is >= 1 and <= 65535)
-            {
-                return port;
-            }
-        }
-        catch
-        {
-            // Ignore unreadable or corrupt config.json and fall back to default port.
-        }
-
-        return null;
     }
 }

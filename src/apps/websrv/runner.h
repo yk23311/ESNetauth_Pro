@@ -8,6 +8,8 @@
 typedef struct {
     const wchar_t* config_path;
     const wchar_t* probe_url;
+    /* Optional host-owned 65-byte output buffer, published at on_ready. */
+    char* api_token;
     /* Optional manual-reset Win32 HANDLE signaled when the runner should stop. */
     void* stop_event;
     /* Print startup banner, self-check, and bound address to stdout/console. */

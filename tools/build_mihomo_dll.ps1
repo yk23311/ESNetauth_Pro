@@ -70,19 +70,18 @@ if (-not (Test-Path (Join-Path $MihomoSrc 'go.mod'))) {
     throw "未找到 mihomo 源码目录 '$MihomoSrc'（缺少 go.mod）。请先 clone $Version 或通过 -MihomoSrc / `$env:MIHOMO_SRC 指定路径。"
 }
 
-# Verify git tag matches -Version when .git is present
-$gitCmd = Get-Command git.exe -ErrorAction SilentlyContinue
-if ($gitCmd -and (Test-Path (Join-Path $MihomoSrc '.git'))) {
-    $actualTag = (& $gitCmd.Source -C $MihomoSrc describe --tags --exact-match 2>$null)
-    if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($actualTag)) {
-        $actualTag = $actualTag.Trim()
-        if ($actualTag -ne $Version) {
-            Write-Warning "[build_mihomo_dll] mihomo 源码当前 tag 为 '$actualTag'，与参数 -Version '$Version' 不一致！"
-        }
-    } else {
-        Write-Warning "[build_mihomo_dll] 无法从 '$MihomoSrc' 确认精确 git tag（期望 '$Version'），将继续按 -Version 注入。"
-    }
+# A release must identify the exact, clean upstream tree, including its commit.
+$gitCmd = Get-Command git.exe -ErrorAction Stop
+$expectedCommit = 'af0c8cd6fe314e01cad8bb6bfbe3df717262a1a0'
+if ($Version -cne 'v1.19.35' -or !(Test-Path -LiteralPath (Join-Path $MihomoSrc '.git'))) {
+    throw '需要带 Git 元数据的 mihomo v1.19.35 源码。'
 }
+$actualTag = & $gitCmd.Source -C $MihomoSrc describe --tags --exact-match
+if ($LASTEXITCODE -ne 0 -or $actualTag -cne $Version) { throw "mihomo 标签不匹配，要求 $Version。" }
+$commit = & $gitCmd.Source -C $MihomoSrc rev-parse HEAD
+if ($LASTEXITCODE -ne 0 -or $commit -cne $expectedCommit) { throw "mihomo 提交不匹配，要求 $expectedCommit。" }
+$changes = & $gitCmd.Source -C $MihomoSrc status --porcelain --untracked-files=normal
+if ($LASTEXITCODE -ne 0 -or $changes) { throw '请使用未修改的 mihomo 源码构建。' }
 
 $wrapperSrc = Join-Path $repoRoot 'src\mihomo_dll\mihomo_dll.go'
 if (-not (Test-Path $wrapperSrc)) {
@@ -113,7 +112,7 @@ Write-Host "[build_mihomo_dll] OutDll: $OutDll"
 
 $stageName = "esnetauth_mihomo_dll_${PID}_" + ([guid]::NewGuid().ToString('N').Substring(0, 8))
 $stageDir = Join-Path $MihomoSrc ("cmd\" + $stageName)
-New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+New-Item -ItemType Directory -Path $stageDir -ErrorAction Stop | Out-Null
 try {
     Copy-Item -Force $wrapperSrc (Join-Path $stageDir 'main.go')
     Push-Location $MihomoSrc
@@ -132,16 +131,18 @@ try {
         Pop-Location
     }
 } finally {
-    if (Test-Path $stageDir) {
-        Remove-Item -Recurse -Force $stageDir -ErrorAction SilentlyContinue
-    }
+    # Remove only the wrapper we created. Never recursively clear caller data.
+    Remove-Item -LiteralPath (Join-Path $stageDir 'main.go') -Force -ErrorAction SilentlyContinue
+    [IO.Directory]::Delete($stageDir, $false)
 }
 
-# Remove generated cgo header next to DLL (we maintain src/mihomo_dll/mihomo_dll.h)
-$genHeader = [System.IO.Path]::ChangeExtension($OutDll, '.h')
-if (Test-Path $genHeader) {
-    Remove-Item -Force $genHeader
+$metadata = [ordered]@{
+    version = $Version
+    commit = $commit
+    wrapperSha256 = (Get-FileHash -LiteralPath $wrapperSrc -Algorithm SHA256).Hash.ToLowerInvariant()
+    sha256 = (Get-FileHash -LiteralPath $OutDll -Algorithm SHA256).Hash.ToLowerInvariant()
 }
+[IO.File]::WriteAllText("$OutDll.build.json", ($metadata | ConvertTo-Json), [Text.UTF8Encoding]::new($false))
 
 $info = Get-Item $OutDll
 Write-Host ("[build_mihomo_dll] 成功: {0} ({1:N0} bytes)" -f $info.FullName, $info.Length)

@@ -14,6 +14,9 @@ public sealed class GuiSettings
     public const string CloseTray = "tray";
     public const string CloseExit = "exit";
 
+    [JsonPropertyName("dark_mode")]
+    public bool DarkMode { get; set; }
+
     [JsonPropertyName("close_behavior")]
     public string CloseBehavior { get; set; } = CloseAsk;
 
@@ -93,16 +96,18 @@ public static class GuiSettingsService
         }
     }
 
-    public static bool Save(GuiSettings settings, out string? error)
-    {
-        error = null;
-        var normalized = new GuiSettings
+    internal static GuiSettings Normalize(GuiSettings settings) => new()
         {
+            DarkMode = settings.DarkMode,
             CloseBehavior = GuiSettings.NormalizeCloseBehavior(settings.CloseBehavior),
             StartMinimizedToTray = settings.StartMinimizedToTray,
             UpdateUrl = settings.UpdateUrl?.Trim() ?? string.Empty
         };
 
+    public static bool Save(GuiSettings settings, out string? error)
+    {
+        error = null;
+        var normalized = Normalize(settings);
         var json = JsonSerializer.Serialize(normalized, JsonOptions) + Environment.NewLine;
         var saved = false;
 

@@ -235,7 +235,8 @@ static void handle_command(na_engine_t* e, bool waiting_for_credentials)
             break;
         case NA_COMMAND_CONNECT:
         case NA_COMMAND_REAUTH:
-            if (waiting_for_credentials) break;
+            if (waiting_for_credentials || !e->flow.config || !e->flow.config->enabled) break;
+            e->ip_changed = false;
             if (cmd == NA_COMMAND_CONNECT && e->status == NA_ENGINE_ONLINE) break;
             e->recovering = false;
             if (e->session.ticket[0] != '\0') {
@@ -469,6 +470,11 @@ static void probe_and_login(na_engine_t* e)
         finish_recovery(e, NA_LOG_WARN, "自动恢复放弃，请检查配置");
         return;
     }
+    if (e->allow_login && !e->allow_login(e->allow_login_ctx, &portal)) {
+        e->status = auto_auth ? NA_ENGINE_PROBING : NA_ENGINE_MANUAL;
+        e->probe_due_ms = auto_auth ? after(e->flow.clock(e->flow.clock_ctx), NA_STATE_INTERVAL_MS) : UINT64_MAX;
+        return;
+    }
     if (!portal.from_redirect && !e->fallback_reported) {
         log_line(e, NA_LOG_WARN, "使用配置中的门户地址");
         e->fallback_reported = true;
@@ -564,7 +570,7 @@ static bool invalidate_if_ip_changed(na_engine_t* e, uint64_t now)
         strcmp(session_ip, current.ipv4) == 0) return false;
 
     char warning[160];
-    snprintf(warning, sizeof(warning), "会话 IP 变化：%s -> %s，判定会话失效（门户票据绑定旧 IP）",
+    snprintf(warning, sizeof(warning), "会话 IP 变化：%s -> %s，原票据已失效，请手动连接",
              session_ip, current.ipv4);
     /* Release the live ticket without changing its cleanup record on disk. */
     na_flow_session_release(&e->flow, &e->session);
@@ -578,6 +584,7 @@ static bool invalidate_if_ip_changed(na_engine_t* e, uint64_t now)
     e->probe_fail_streak = 0;
     e->probe_timeout_streak = 0;
     e->probe_after_ip_change = true;
+    e->ip_changed = true;
     e->status_due_ms = now;
     log_line(e, NA_LOG_WARN, warning);
     return true;

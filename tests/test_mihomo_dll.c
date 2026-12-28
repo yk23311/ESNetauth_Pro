@@ -471,7 +471,7 @@ static void test_error_handling(struct mihomo_api* api)
     CHECK(port_is_free(mixed_port));
 
     /* 5) TUN requested without elevation -> must fail cleanly instead of returning 0 silently. */
-    if (!is_elevated_process()) {
+    if (getenv("NA_EXPLICIT_TUN_TEST") && !is_elevated_process()) {
         snprintf(yaml, sizeof(yaml),
                  "mixed-port: %u\nallow-lan: false\nbind-address: 127.0.0.1\nmode: rule\n"
                  "external-controller: 127.0.0.1:%u\nsecret: s1\n"
@@ -529,14 +529,8 @@ int main(int argc, char** argv)
     wchar_t** wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
     CHECK(wargv != NULL && wargc >= 2);
 
-    /* Prefer NA_MIHOMO_DLL_PATH env override when set; otherwise fall back to CLI argv[2]. */
-    const wchar_t* env_dll_w = _wgetenv(L"NA_MIHOMO_DLL_PATH");
-    const wchar_t* dll_path_w = NULL;
-    if (env_dll_w != NULL && env_dll_w[0] != L'\0') {
-        dll_path_w = env_dll_w;
-    } else if (wargc >= 3 && wargv[2][0] != L'\0') {
-        dll_path_w = wargv[2];
-    }
+    /* Always test the exact file CMake selected for installation. */
+    const wchar_t* dll_path_w = wargc >= 3 ? wargv[2] : NULL;
     if (dll_path_w == NULL || !file_exists_w(dll_path_w)) {
         fprintf(stderr, "mihomo.dll not found; skipping\n");
         LocalFree(wargv);

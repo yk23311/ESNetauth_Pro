@@ -273,9 +273,10 @@ na_login_result_t na_flow_login(const na_flow_t* f, const na_portal_t* portal, n
 
     if (platform_uses_dynamic(f) && strcmp(f->config->province, "hunan") == 0) {
         staged.dynamic = fetch_module(f, &ticket_url, link, f->timeout_ms, staged.module_digest);
-        result.module_fallback = staged.dynamic == NULL;
+        result.module_fallback = staged.dynamic == NULL && !f->require_dynamic;
         if (staged.dynamic != NULL) strcpy(staged.module_query, query);
     }
+    if (f->require_dynamic && staged.dynamic == NULL) return result;
     na_http_response_t response = {0};
     na_exchange_t reply = exchange(f, NA_EP_TICKET, &ticket_url, link_values(link), link,
                                    f->timeout_ms, staged.dynamic, &response);

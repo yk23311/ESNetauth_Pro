@@ -195,12 +195,13 @@ static bool same_file(const BY_HANDLE_FILE_INFORMATION* a, const BY_HANDLE_FILE_
            a->nFileIndexHigh == b->nFileIndexHigh && a->nFileIndexLow == b->nFileIndexLow;
 }
 
+static HANDLE create_stage(const wchar_t* temp, bool private);
+
 bool na_pf_file_create(const char* path, const void* data, size_t len)
 {
     wchar_t* wide = na_win32_wide(path);
     if (wide == NULL) return false;
-    HANDLE file = CreateFileW(wide, GENERIC_WRITE | DELETE, 0, NULL, CREATE_NEW,
-                              FILE_ATTRIBUTE_NORMAL, NULL);
+    HANDLE file = create_stage(wide, true);
     free(wide);
     if (file == INVALID_HANDLE_VALUE) return false;
     const bool ok = write_all(file, data, len) && FlushFileBuffers(file);
@@ -288,30 +289,57 @@ static bool user_security(SECURITY_DESCRIPTOR* sd, ACL* acl, DWORD acl_size)
     return ok;
 }
 
+typedef union {
+    ACL acl;
+    BYTE bytes[sizeof(ACL) + sizeof(ACCESS_ALLOWED_ACE) + SECURITY_MAX_SID_SIZE];
+} user_acl_t;
+
+/* ReplaceFileW preserves the target DACL. Restrict it before committing or
+   creating its backup, and migrate pre-upgrade files at first load. */
+static bool restrict_handle(HANDLE file)
+{
+    BY_HANDLE_FILE_INFORMATION info;
+    user_acl_t acl;
+    SECURITY_DESCRIPTOR sd;
+    return GetFileInformationByHandle(file, &info) && info.nNumberOfLinks == 1 &&
+           !(info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) &&
+           user_security(&sd, &acl.acl, sizeof acl) &&
+           SetKernelObjectSecurity(file, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, &sd);
+}
+
+static HANDLE open_private(const wchar_t* path)
+{
+    return CreateFileW(path, GENERIC_READ | WRITE_DAC, FILE_SHARE_READ | FILE_SHARE_DELETE,
+                       NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+}
+
+bool na_pf_file_protect(const char* path)
+{
+    wchar_t* wide = na_win32_wide(path);
+    if (!wide) return false;
+    HANDLE file = open_private(wide);
+    free(wide);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    const bool ok = restrict_handle(file);
+    return CloseHandle(file) && ok;
+}
+
 static HANDLE create_stage(const wchar_t* temp, bool private)
 {
     SECURITY_DESCRIPTOR sd;
-    union {
-        ACL acl;
-        BYTE bytes[sizeof(ACL) + sizeof(ACCESS_ALLOWED_ACE) + SECURITY_MAX_SID_SIZE];
-    } dacl;
-    SECURITY_ATTRIBUTES security = {.nLength = sizeof(security), .lpSecurityDescriptor = &sd};
-    const bool secure = private && user_security(&sd, &dacl.acl, sizeof(dacl));
-    HANDLE file = CreateFileW(temp, GENERIC_WRITE, 0, secure ? &security : NULL,
-                              CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
-    const DWORD error = file == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
-    if (secure && (error == ERROR_INVALID_SECURITY_DESCR || error == ERROR_INVALID_PARAMETER ||
-                   error == ERROR_NOT_SUPPORTED || error == ERROR_ACCESS_DENIED)) {
-        file = CreateFileW(temp, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
-    } else if (secure && file != INVALID_HANDLE_VALUE) {
-        DWORD features;
-        if (GetVolumeInformationByHandleW(file, NULL, 0, NULL, NULL, &features, NULL, 0) &&
-            (features & FILE_PERSISTENT_ACLS) != 0) return file;
-    }
+    user_acl_t dacl;
+    SECURITY_ATTRIBUTES security = {.nLength = sizeof security, .lpSecurityDescriptor = &sd};
+    if (private && !user_security(&sd, &dacl.acl, sizeof dacl)) return INVALID_HANDLE_VALUE;
+    HANDLE file = CreateFileW(temp, GENERIC_WRITE | (private ? DELETE : 0), 0,
+                              private ? &security : NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
     if (private && file != INVALID_HANDLE_VALUE) {
-        static LONG reported;
-        if (InterlockedExchange(&reported, 1) == 0) {
-            fputs("Could not restrict session.json permissions to the current user; using inherited permissions.\n", stderr);
+        DWORD features;
+        if (!GetVolumeInformationByHandleW(file, NULL, 0, NULL, NULL, &features, NULL, 0) ||
+            !(features & FILE_PERSISTENT_ACLS)) {
+            FILE_DISPOSITION_INFO disposition = {.DeleteFile = TRUE};
+            SetFileInformationByHandle(file, FileDispositionInfo, &disposition, sizeof disposition);
+            CloseHandle(file);
+            return INVALID_HANDLE_VALUE;
         }
     }
     return file;
@@ -333,7 +361,7 @@ static bool restore_missing(const wchar_t* path, const wchar_t* backup, const wc
     /* Both filenames may still be locked. Restore from memory through a fresh sibling. */
     wchar_t* rescue = with_suffix(temp, L".restore");
     if (rescue == NULL) return false;
-    HANDLE file = create_stage(rescue, false);
+    HANDLE file = create_stage(rescue, true);
     bool restored = false;
     if (file != INVALID_HANDLE_VALUE) {
         const bool written = write_all(file, data, len) && FlushFileBuffers(file);
@@ -391,16 +419,18 @@ static na_pf_replace_t install_stage(const wchar_t* path, const wchar_t* temp, c
 {
     for (unsigned i = 0; i < REPLACE_ATTEMPTS; ++i) {
         DWORD error = ERROR_SUCCESS;
-        if (private) {
+        if (private && !compare) {
             if (MoveFileExW(temp, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return NA_PF_REPLACED;
             error = GetLastError();
         } else {
-            HANDLE current = compare ? open_read(path) : INVALID_HANDLE_VALUE;
+            HANDLE current = compare ? open_private(path) : INVALID_HANDLE_VALUE;
             if (compare && current == INVALID_HANDLE_VALUE) {
                 error = GetLastError();
                 if (error == ERROR_FILE_NOT_FOUND) return NA_PF_CHANGED;
             } else {
                 na_pf_replace_t result = compare ? compare_file(current, before, before_len) : NA_PF_REPLACED;
+                if (result == NA_PF_REPLACED && private && !restrict_handle(current))
+                    result = NA_PF_FILE_ERROR;
                 if (result == NA_PF_FILE_ERROR) error = GetLastError();
                 if (result == NA_PF_REPLACED) {
                     if (ReplaceFileW(path, temp, backup, 0, NULL, NULL)) {
@@ -509,7 +539,7 @@ bool na_pf_file_delete(const char* path)
 na_pf_replace_t na_pf_file_replace_if(const char* path, const void* data, size_t len,
                                       const void* before, size_t before_len)
 {
-    return replace_locked(path, data, len, false, true, before, before_len);
+    return replace_locked(path, data, len, true, true, before, before_len);
 }
 
 static bool ensure_directory(const wchar_t* path)

@@ -1,164 +1,103 @@
 <UserControl xmlns="https://github.com/avaloniaui"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:views="clr-namespace:ESNetauthPro.Gui.Views"
              x:Class="ESNetauthPro.Gui.Views.OverviewView">
-  <ScrollViewer HorizontalScrollBarVisibility="Disabled"
-                VerticalScrollBarVisibility="Auto">
-    <StackPanel Margin="24,20,24,24" Spacing="16">
-      <!-- Page Header -->
-      <Grid ColumnDefinitions="*,Auto">
-        <StackPanel Spacing="4">
-          <TextBlock Text="概览" Classes="page-title" />
-          <TextBlock Text="查看校园网有线与 Wi‑Fi 认证状态及核心服务运行信息" Classes="muted" />
-        </StackPanel>
-
-        <Border x:Name="ServiceStatusBadge"
-                Grid.Column="1"
-                VerticalAlignment="Center"
-                Background="#EFF6FF"
-                BorderBrush="#BFDBFE"
-                BorderThickness="1"
-                CornerRadius="16"
-                Padding="12,6">
-          <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-            <Ellipse x:Name="ServiceStatusDot" Width="8" Height="8" Fill="#D97706" VerticalAlignment="Center" />
-            <TextBlock x:Name="ServiceStatusText"
-                       Text="正在连接核心服务…"
-                       FontSize="12.5"
-                       FontWeight="Medium"
-                       Foreground="#1F2328" />
-          </StackPanel>
-        </Border>
-      </Grid>
-
-      <!-- Feedback / Error Banner -->
-      <Border x:Name="FeedbackBanner" Classes="banner-error" IsVisible="False">
-        <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
-          <TextBlock x:Name="FeedbackText"
-                     Grid.Column="0"
-                     TextWrapping="Wrap"
-                     VerticalAlignment="Center"
-                     FontSize="13"
-                     Foreground="#B91C1C" />
-          <Button x:Name="BtnRetryCore"
-                  Grid.Column="1"
-                  Content="重试启动核心服务"
-                  Classes="primary"
-                  IsVisible="False"
-                  VerticalAlignment="Center"
-                  Click="OnRetryCoreClick" />
+  <ScrollViewer HorizontalScrollBarVisibility="Disabled">
+    <StackPanel Margin="38,4,38,22">
+      <Border x:Name="ServiceBanner" Classes="banner-info" Margin="0,0,0,14">
+        <Grid ColumnDefinitions="*,Auto">
+          <TextBlock x:Name="ServiceStatusText" Text="正在连接核心…" VerticalAlignment="Center" TextWrapping="Wrap"/>
+          <Button x:Name="BtnRetryCore" Grid.Column="1" Content="重新启动" Classes="outline" IsVisible="False" Click="OnRetryCoreClick"/>
         </Grid>
       </Border>
-
-      <!-- Group: 认证与联网 -->
-      <Border Classes="card">
-        <StackPanel Spacing="14">
-          <StackPanel Orientation="Horizontal" Spacing="10">
-            <TextBlock Text="认证与联网" Classes="card-title" />
-            <TextBlock Text="主会话与副会话认证状态（可在设置中分配网卡与认证方式）" Classes="muted" VerticalAlignment="Center" />
-          </StackPanel>
-
-          <!-- Row 1: 主会话 -->
-          <Border Classes="subcard">
-            <Grid ColumnDefinitions="*,Auto" RowDefinitions="Auto,Auto" ColumnSpacing="16" RowSpacing="8">
-              <StackPanel Grid.Row="0" Grid.Column="0" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
-                <TextBlock x:Name="MainSessionTitleText" Text="以太网（主会话）" FontSize="14.5" FontWeight="SemiBold" Foreground="#1F2328" VerticalAlignment="Center" />
-                <Border Background="#EFF6FF" CornerRadius="10" Padding="8,2.5">
-                  <TextBlock x:Name="MainSessionAuthText" Text="Windows 端" FontSize="11.5" FontWeight="Medium" Foreground="#2563EB" />
-                </Border>
-                <Border x:Name="EthStateBadge" Background="#F3F4F6" CornerRadius="10" Padding="9,3">
-                  <TextBlock x:Name="EthStateText" Text="未知" FontSize="12" FontWeight="SemiBold" Foreground="#6B7280" />
-                </Border>
+      <Border x:Name="FeedbackBanner" IsVisible="False" Margin="0,0,0,14">
+        <Grid ColumnDefinitions="*,Auto">
+          <TextBlock x:Name="FeedbackText" TextWrapping="Wrap" VerticalAlignment="Center" FontSize="13"/>
+          <Button Grid.Column="1" Classes="plain" Content="×" ToolTip.Tip="关闭提示" Click="OnDismiss"/>
+        </Grid>
+      </Border>
+      <Border Background="{DynamicResource SideBrush}" CornerRadius="14" Padding="29,27">
+        <StackPanel Spacing="29">
+          <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="13">
+            <Border x:Name="StateIcon" Classes="state-icon" Width="28" Height="28" CornerRadius="14">
+              <Path x:Name="StatePath" Width="14" Height="14" VerticalAlignment="Center" Stroke="White" StrokeThickness="2.3"
+                    StrokeLineCap="Round" StrokeJoin="Round" Data="M1,7H13"/>
+            </Border>
+            <TextBlock x:Name="Summary" Grid.Column="1" FontSize="23" FontWeight="Bold" VerticalAlignment="Center" Text="正在获取网络状态"/>
+            <Button x:Name="QuickConnect" Grid.Column="2" Classes="primary" Click="OnQuickConnect" IsEnabled="False">
+              <StackPanel Orientation="Horizontal" Spacing="9">
+                <Path Classes="icon" Data="M3,11A9,9 0 0,1 19,6L21,8 M21,3V8H16 M21,13A9,9 0 0,1 5,18L3,16 M3,21V16H8"/>
+                <TextBlock x:Name="QuickText" Text="连接" Foreground="White" VerticalAlignment="Center"/>
               </StackPanel>
-
-              <TextBlock x:Name="EthDetailText"
-                         Grid.Row="1"
-                         Grid.Column="0"
-                         Text="等待状态刷新…"
-                         Classes="muted"
-                         TextWrapping="Wrap" />
-
-              <WrapPanel Grid.Row="0" Grid.RowSpan="2" Grid.Column="1" VerticalAlignment="Center" Orientation="Horizontal">
-                <Button x:Name="BtnEthConnect" Content="连接" Classes="primary" Margin="0,0,8,0" Click="OnEthConnectClick" />
-                <Button x:Name="BtnEthDisconnect" Content="断开" Classes="outline" Margin="0,0,8,0" Click="OnEthDisconnectClick" />
-                <Button x:Name="BtnEthReauth" Content="重新认证" Classes="outline" Margin="0,0,8,0" Click="OnEthReauthClick" />
-                <Button x:Name="BtnEthForceLogout" Content="强制注销" Classes="danger" Click="OnEthForceLogoutClick" />
-              </WrapPanel>
-            </Grid>
-          </Border>
-
-          <!-- Row 2: 副会话 -->
-          <Border Classes="subcard">
-            <Grid ColumnDefinitions="*,Auto" RowDefinitions="Auto,Auto" ColumnSpacing="16" RowSpacing="8">
-              <StackPanel Grid.Row="0" Grid.Column="0" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
-                <TextBlock x:Name="SecondarySessionTitleText" Text="Wi‑Fi（副会话）" FontSize="14.5" FontWeight="SemiBold" Foreground="#1F2328" VerticalAlignment="Center" />
-                <Border Background="#F3F4F6" CornerRadius="10" Padding="8,2.5">
-                  <TextBlock x:Name="SecondarySessionAuthText" Text="移动端" FontSize="11.5" FontWeight="Medium" Foreground="#4B5563" />
-                </Border>
-                <Border x:Name="WifiStateBadge" Background="#F3F4F6" CornerRadius="10" Padding="9,3">
-                  <TextBlock x:Name="WifiStateText" Text="未知" FontSize="12" FontWeight="SemiBold" Foreground="#6B7280" />
-                </Border>
-                <TextBlock x:Name="WifiIpText" Text="" Classes="muted" VerticalAlignment="Center" />
+            </Button>
+          </Grid>
+          <Grid ColumnDefinitions="*,*,*">
+            <StackPanel Spacing="6" Margin="0,0,10,0">
+              <TextBlock x:Name="AccountHeading" Text="认证账号" Classes="muted"/>
+              <Grid ColumnDefinitions="Auto,*" HorizontalAlignment="Left">
+                <TextBlock x:Name="AccountText" Classes="metric" MaxWidth="145" Text="—" VerticalAlignment="Center"/>
+                <Button x:Name="Reveal" Grid.Column="1" Classes="plain" Padding="8,0" MinHeight="22" ToolTip.Tip="显示或隐藏账号" Click="OnReveal">
+                  <Path Classes="icon" Width="15" Data="M1,12Q12,-4 23,12Q12,28 1,12Z M15,12a3,3 0 1,1 -6,0a3,3 0 1,1 6,0"/>
+                </Button>
+              </Grid>
+            </StackPanel>
+            <Border Grid.Column="1" BorderBrush="{DynamicResource BorderBrushLight}" BorderThickness="1,0,1,0" Padding="28,0">
+              <StackPanel Spacing="6">
+                <TextBlock Text="核心运行时长" Classes="muted"/>
+                <TextBlock x:Name="SysUptimeText" Text="—" Classes="metric"/>
               </StackPanel>
-
-              <TextBlock x:Name="WifiDetailText"
-                         Grid.Row="1"
-                         Grid.Column="0"
-                         Text="等待状态刷新…"
-                         Classes="muted"
-                         TextWrapping="Wrap" />
-
-              <WrapPanel Grid.Row="0" Grid.RowSpan="2" Grid.Column="1" VerticalAlignment="Center" Orientation="Horizontal">
-                <Button x:Name="BtnWifiConnect" Content="连接" Classes="primary" Margin="0,0,8,0" Click="OnWifiConnectClick" />
-                <Button x:Name="BtnWifiDisconnect" Content="断开" Classes="outline" Margin="0,0,8,0" Click="OnWifiDisconnectClick" />
-                <Button x:Name="BtnWifiReauth" Content="重新认证" Classes="outline" Margin="0,0,8,0" Click="OnWifiReauthClick" />
-                <Button x:Name="BtnWifiForceLogout" Content="强制注销" Classes="danger" Click="OnWifiForceLogoutClick" />
-              </WrapPanel>
-            </Grid>
-          </Border>
+            </Border>
+            <StackPanel Grid.Column="2" Spacing="6" Margin="28,0,0,0">
+              <TextBlock Text="认证门户" Classes="muted"/>
+              <TextBlock x:Name="SysPortalText" Text="—" Classes="metric"/>
+            </StackPanel>
+          </Grid>
         </StackPanel>
       </Border>
-
-      <!-- Card: 运行信息 -->
+      <TextBlock x:Name="IpChangedText" IsVisible="False" Text="本机 IP 已变化" Classes="warning" Margin="0,8,0,0"/>
+      <Grid ColumnDefinitions="*,Auto" Margin="0,24,0,10">
+        <TextBlock Text="网络接口" Classes="card-title" VerticalAlignment="Center"/>
+        <Button Grid.Column="1" Classes="plain" Click="OnAdapters" Padding="5,2">
+          <StackPanel Orientation="Horizontal" Spacing="8">
+            <Path Classes="icon" Width="15" Data="M2,5H7M12,5H22M9,2V8 M2,12H14M19,12H22M16,9V15 M2,19H7M12,19H22M9,16V22"/>
+            <TextBlock Text="网卡设置"/>
+          </StackPanel>
+        </Button>
+      </Grid>
+      <views:LinkList x:Name="Adapters"/>
+      <TextBlock Text="快捷开关" Classes="card-title" Margin="0,28,0,15"/>
       <Border Classes="card">
-        <StackPanel Spacing="14">
-          <TextBlock Text="运行信息" Classes="card-title" />
+        <StackPanel x:Name="QuickSwitches">
+          <Border Classes="section-row" BorderThickness="0">
+            <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="14" VerticalAlignment="Center">
+              <Path Classes="icon" Data="M3,11A9,9 0 0,1 19,6L21,8 M21,3V8H16 M21,13A9,9 0 0,1 5,18L3,16 M3,21V16H8"/>
+              <StackPanel Grid.Column="1" Spacing="4" VerticalAlignment="Center">
+                <TextBlock Text="自动认证与重连" />
 
-          <Grid ColumnDefinitions="*,*,*" RowDefinitions="Auto,Auto" ColumnSpacing="16" RowSpacing="14">
-            <Border Grid.Row="0" Grid.Column="0" Classes="subcard">
-              <StackPanel Spacing="4">
-                <TextBlock Text="核心版本" Classes="label" />
-                <TextBlock x:Name="SysVersionText" Text="—" Classes="value" />
               </StackPanel>
-            </Border>
+              <ToggleSwitch x:Name="AutoAuth" AutomationProperties.Name="自动认证与重连" Grid.Column="2" IsCheckedChanged="OnQuickSwitch" />
+            </Grid>
+          </Border>
+          <Border Classes="section-row">
+            <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="14" VerticalAlignment="Center">
+              <Path Classes="icon" Data="M22,12A10,10 0 1,1 2,12A10,10 0 1,1 22,12 M2,12H22 M12,2Q3,12 12,22Q21,12 12,2"/>
+              <StackPanel Grid.Column="1" Spacing="4" VerticalAlignment="Center">
+                <TextBlock Text="网络代理" />
 
-            <Border Grid.Row="0" Grid.Column="1" Classes="subcard">
-              <StackPanel Spacing="4">
-                <TextBlock Text="运行时长" Classes="label" />
-                <TextBlock x:Name="SysUptimeText" Text="—" Classes="value" />
               </StackPanel>
-            </Border>
+              <ToggleSwitch x:Name="NetworkProxy" AutomationProperties.Name="网络代理" Grid.Column="2" IsCheckedChanged="OnQuickSwitch" />
+            </Grid>
+          </Border>
+          <Border Classes="section-row">
+            <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="14" VerticalAlignment="Center">
+              <Path Classes="icon" Data="M2,7L12,2L22,7L12,12Z M2,12L12,17L22,12 M2,17L12,22L22,17"/>
+              <StackPanel Grid.Column="1" Spacing="4" VerticalAlignment="Center">
+                <TextBlock Text="链路聚合" />
 
-            <Border Grid.Row="0" Grid.Column="2" Classes="subcard">
-              <StackPanel Spacing="4">
-                <TextBlock Text="认证启用" Classes="label" />
-                <TextBlock x:Name="SysEnabledText" Text="—" Classes="value" />
               </StackPanel>
-            </Border>
-
-            <Border Grid.Row="1" Grid.Column="0" Grid.ColumnSpan="2" Classes="subcard">
-              <StackPanel Spacing="4">
-                <TextBlock Text="当前门户" Classes="label" />
-                <TextBlock x:Name="SysPortalText" Text="—" Classes="value" />
-              </StackPanel>
-            </Border>
-
-            <Border Grid.Row="1" Grid.Column="2" Classes="subcard">
-              <StackPanel Spacing="4">
-                <TextBlock Text="已配置账号数" Classes="label" />
-                <TextBlock x:Name="SysAccountsText" Text="—" Classes="value" />
-              </StackPanel>
-            </Border>
-          </Grid>
+              <ToggleSwitch x:Name="Aggregation" AutomationProperties.Name="链路聚合" Grid.Column="2" IsCheckedChanged="OnQuickSwitch" />
+            </Grid>
+          </Border>
         </StackPanel>
       </Border>
     </StackPanel>

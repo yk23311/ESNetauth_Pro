@@ -22,6 +22,7 @@
 
 | 符号 | 签名 | 说明 |
 | --- | --- | --- |
+| `mihomo_validate_provider` | `int mihomo_validate_provider(const char* provider)` | 使用上游 YAML 库、配置类型和结构解码器，检查非空节点、重复名称、类型和必填字段。成功返回 0，格式无效返回非 0。旧版 DLL 缺少此导出时拒绝覆盖订阅与节点 |
 | `mihomo_set_log_file` | `int mihomo_set_log_file(const char* log_path)` | 将 mihomo 的 `logrus` 输出重定向到指定文件（追加写入，超过 5 MB 自动轮转为 `.1`）；传 `NULL` 或 `""` 关闭并释放文件句柄 |
 | `mihomo_start` | `int mihomo_start(const char* home_dir, const char* config_path)` | 设置 HomeDir/ConfigPath，预检 `external-controller` 端口，先执行 `executor.ApplyConfig` 并校验 `mixed-port` 与 TUN（若启用）再启动 ExternalController，最后通过带 `Bearer <secret>` 的 `GET /version` 校验就绪后才置位运行标志；返回 `0` 成功，非 `0` 失败 |
 | `mihomo_stop` | `int mihomo_stop(void)` | 挂起 tunnel、关闭活跃连接、关闭全部入站/TUN/DNS/NTP 监听、关闭并释放代理/proxy-providers/rule-providers、关闭 ExternalController 并等待 TCP 端口释放，调用 `executor.Shutdown()` 后清空 `resolver` 全局引用；幂等可重复调用 |
@@ -80,14 +81,38 @@ dotnet build .\gui\ESNetauthPro.Gui\ESNetauthPro.Gui.csproj -c Release
   - **管理员（提权）模式下**：仅允许从主程序同目录加载，**拒绝**配置目录与环境变量（防止低权限可写目录或环境变量向高权限 TUN 进程注入任意 DLL）。
   - **非提权模式下**：回退查找配置目录（`<config_dir>\mihomo.dll`、`<config_dir>\mihomo\mihomo.dll`）及环境变量 `NA_MIHOMO_DLL_PATH`（严格校验 `.dll` 后缀；已移除旧版指向 `.exe` 的 `NA_MIHOMO_PATH` 回退）。
   - 加载时通过 `GetFullPathNameW` 规范化绝对路径，再调用 `LoadLibraryExW(full, NULL, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32)` 收紧依赖搜索路径；若缺少必要导出符号会先 `FreeLibrary` 防止句柄泄漏。
-- **延迟加载 & 不卸载 Go DLL**：仅在首次实际启动代理内核时加载；Go `-buildmode=c-shared` 运行时在 Windows 上不可安全 `FreeLibrary`，因此进程内缓存唯一句柄，进程退出时由系统回收，启停/重启均通过 `mihomo_start` / `mihomo_stop` 完成。
+- **延迟加载**。首次校验节点或启动代理时加载可用的 DLL。节点校验本身不启动监听、代理或健康检查。进程内缓存唯一句柄，退出时由系统回收。重复启停调用 `mihomo_start` 与 `mihomo_stop`。
 - **多次启停/重启与关闭清理**：
   - 上游 `executor.Shutdown()` 仅关闭 TUN 并持久化 fake-ip，不会关闭 `mixed-port`、DNS、NTP、`ExternalController` 监听，也不会重置 `listener.LastTunConf`（会导致下次启用相同 TUN 配置时被 `Equal(LastTunConf)` 跳过）。
-  - `mihomo_stop()` 显式调用各 listener 的 `ReCreate*(0/false)`、关闭活跃连接、`oldProxies`/`oldProviders`/`oldRuleProviders`、关闭 `ExternalController` 并等待 TCP 端口真正释放，随后调用 `executor.Shutdown()` 并清空 `resolver` 全局引用，确保连续 `start -> stop -> start` 复用相同端口（7899/9099）无 `EADDRINUSE` 竞态且不滞留旧 DNS/fake-ip 状态。
+  - `mihomo_stop()` 关闭各监听、活跃连接和提供者，停止控制器，调用 `executor.Shutdown()` 后清空解析器全局引用。控制器 TCP 端口在 1.5 秒内无法确认释放时，停止函数返回非零并保留地址与错误。再次停止或启动都会先复核该地址。仅凭 `mihomo_is_running() == 0` 无法确认清理完成，宿主必须检查停止返回值。
+  - 如果启动失败后清理也未能确认端口释放，`mihomo_start` 返回 2。宿主会保留待复核状态。离线回归用例 `TestControllerReleaseTimeout` 使用模拟探针测试端口未释放与随后恢复的情况，`TestProviderValidation` 测试离线节点校验。将包装源码和同目录的 `mihomo_dll_test.go` 一并复制到上游源码树的独立 `cmd` 子目录，在该目录运行 `go test -tags with_gvisor -run '^Test(ControllerReleaseTimeout|ProviderValidation)$'`。这两项用例无需打开端口。
   - 关停与重启不再依赖 WinHTTP `PATCH /configs {"tun":{"enable":false}}` + 300ms 睡眠，由 `mihomo_stop()` 同步完成 TUN 关闭，消除瞬时 HTTP 失败导致的 `tun_closed: false` 误报并缩短关停耗时。
 - **ExternalController 危险路由屏蔽**：`mihomo_dll.go` 通过 `route.Register` 在 `:9099` 上显式屏蔽 `POST /restart`、`/restart/*`、`/upgrade`、`/upgrade/*`（统一返回 HTTP `403`），避免第三方 Clash 面板误触发导致退出或覆盖宿主进程 `ESNetauth_Pro.exe`，同时保留 `PATCH /configs` 以支持模式切换。切勿将 `:9099` 与本机随机 `secret` 暴露给不可信面板或外部网络。
-- **`/api/proxy/status` 兼容性**：保持全部既有 JSON 字段；运行中时 `pid` 返回宿主进程 PID（`GetCurrentProcessId()`），停止时返回 `0`。GUI 界面已标注为「宿主 PID（进程内）」并附 Tooltip 提醒。
+- **状态兼容性**。`/api/proxy/status` 的 `pid` 在运行中返回宿主进程 PID，停止时返回 0。`subscription_url` 为空字符串，改用 `subscription_configured` 和 `subscription_host` 展示来源。
 - **日志重定向与轮转**：`proxy_start()` 前调用 `mihomo_set_log_file(p->log_path)` 将日志写入 `proxy-mihomo.log`（超过 5 MB 自动轮转为 `proxy-mihomo.log.1`），`proxy_terminate()` 后调用 `mihomo_set_log_file(NULL)` 释放文件句柄。
+
+## v3 多网卡聚合
+
+客户端按新建的出站连接分配线路。校园认证和普通上网线路可以混用，支持多张同类型网卡。已有连接保持原来的出口，某条线路断开时，使用它的连接可能需要应用自行重连。单条 TCP 连接无法叠加多张网卡的带宽。连接大小、连接复用和远端限速都会影响各卡的实际流量比例。
+
+### 线路与权重
+
+每次更新时，`na_links_routes` 只提供已启用、参与聚合且可用的网卡。自动模式按网卡报告的链路速率估算权重，手动模式读取每卡设置的 1 至 100。协商速率仅表示本地连接能力，实际互联网吞吐量可能更低。代理模块按最大公约数约分，按各线路在一轮中等分区间的中点交错排序，生成独立的 `type: direct` 节点。每个节点名称唯一，`interface-name` 绑定 Windows 网卡名称。例如三张卡权重为 30、10、20 时，每轮六个位置按 A、C、A、B、C、A 分配。单卡时仅生成一个位置。线路列表动态分配，每卡最多贡献 100 个位置。
+
+主配置 `proxy-mihomo.yaml` 继续使用 `dual-direct` 作为聚合组名，订阅节点的 `dialer-proxy` 与订阅中的直连分流均可使用该组。该组采用 `load-balance` 的 `round-robin` 策略，通过文件提供者 `na-links` 读取私有文件 `proxy-links.yaml`。线路可用性由网卡会话管理器负责，聚合组不再单独对每个轮询位置发起外网健康检查。订阅节点自身原有的健康检查保留。仅开启网络代理时，优先绑定已选且可用的主网卡。主卡尚未就绪时沿用旧版同类接口选择方式，主卡恢复后切换回选定接口。
+
+### 热更新与故障恢复
+
+- 线路数量减少时立即处理。新增线路和权重变化在 350 毫秒内合并，连续变化不会延长这段等待时间。生成内容相同则跳过写入和加载。
+- 宿主先用 DLL 的 `mihomo_validate_provider` 离线校验，再原子写入文件。首次启动和更新时均通过有令牌保护的本地控制器 `PUT /providers/proxies/na-links` 确认加载成功。成功热更新保留内核、已有连接和系统代理。热更新失败时尝试还原原文件，恢复系统代理并暂停内核，之后按最新线路重试。
+- 暂无可用线路时保留开关意图，先恢复原系统代理，再停止内核。若系统代理恢复写入失败且仍指向本机，暂时保留监听并重试恢复。任意合格线路恢复后自动启动，待模式和控制器就绪后再按用户设置启用系统代理。`/api/proxy/status` 的 `waiting_for_links` 表示正在等待线路，`aggregation_count` 表示内核当前使用的网卡数。
+- `eth-direct`、`wifi-direct` 仍可供原有规则和分类测速使用。它们筛选各自类型的可用网卡。明确指定的类型没有可用出口时，该目标拒绝连接。所有已配置认证门户的直连规则优先于用户规则和订阅规则，原有进程直连和 TUN 配置保持兼容。
+
+### 离线验证范围
+
+在独立构建目录运行 `ctest -R '^proxy.offline$' --output-on-failure`。该用例模拟网卡、代理控制器、注册表和 DLL，覆盖超过 64 张卡、权重比例、热插拔、无线路等待、启动及热更新失败回滚、精确主网卡绑定和规则兼容。TUN 只检查生成配置。该用例不会启动实际内核，也无法验证真实网卡的吞吐量或实际 TUN 路由。
+
+实现依据为本地 v1.19.35 源码中的 `adapter/provider/provider.go`（按名称去重与版本更新）、`adapter/outboundgroup/groupbase.go`（按提供者版本刷新）、`adapter/outboundgroup/loadbalance.go`（轮询）、`adapter/outbound/direct.go` 与 `component/dialer/bind_windows.go`（接口绑定），以及 `hub/route/provider.go`（提供者重载）。无需额外 Go 导出。
 
 ## 风险与注意事项
 

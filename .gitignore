@@ -52,3 +52,7 @@ update-trace.log
 update.json
 *.old-upd-*
 .esn-update-*/
+*.api-token
+links.jsonl
+session-link-*.json
+proxy-links.yaml

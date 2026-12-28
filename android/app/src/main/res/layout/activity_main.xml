@@ -464,6 +464,23 @@
                     android:layout_height="wrap_content" />
             </LinearLayout>
 
+            <Switch
+                android:id="@+id/swAutoAuth"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:checked="true"
+                android:text="@string/label_auto_auth"
+                android:textColor="@color/text_primary"
+                android:textSize="14sp" />
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginBottom="12dp"
+                android:text="@string/auto_auth_hint"
+                android:textColor="@color/text_secondary"
+                android:textSize="12sp" />
+
             <Button
                 android:id="@+id/btnSaveApply"
                 android:layout_width="match_parent"

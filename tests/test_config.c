@@ -61,6 +61,10 @@ static void config(void)
     CHECK(!cfg.enabled && cfg.auto_auth && cfg.username[0] == '\0' && cfg.password[0] == '\0' && cfg.mscgip[0] == '\0');
     CHECK(!strcmp(cfg.portal, "175.12.104.1") && cfg.portal_port == 10001);
     CHECK(!strcmp(cfg.province, "hunan") && cfg.log_lv == 4 && !strcmp(cfg.log_dir, "./"));
+    struct na_account account = cfg.accounts[0];
+    na_json_t* literal = na_json_parse("{\"portal\":\"2001:db8::1\"}", err, sizeof err);
+    CHECK(literal && !na_account_read_fields(&account, literal, err, sizeof err));
+    na_json_free(literal);
     check_uuid(cfg.client_id);
     struct na_config reloaded;
     CHECK(na_config_load(path, &reloaded, err, sizeof(err)) && !strcmp(reloaded.client_id, cfg.client_id));
@@ -266,6 +270,17 @@ static void session_acl(void)
     CHECK(na_pf_file_delete(path));
     CHECK(na_pf_file_create(path, "old", 3));
     CHECK(na_pf_file_replace_private(path, "private", 7));
+    check_user_acl();
+    CHECK(na_pf_file_delete(path));
+    CHECK(na_pf_file_create(path, "{}", 2));
+    check_user_acl();
+    CHECK(na_pf_file_delete(path));
+    CHECK(na_pf_file_replace(path, "{}", 2)); /* pre-upgrade inherited ACL */
+    CHECK(CreateHardLinkW(L"session-acl-other.json", L"session-acl.json", NULL));
+    CHECK(!na_pf_file_protect(path));
+    CHECK(na_pf_file_replace_if(path, "secret", 6, "{}", 2) == NA_PF_FILE_ERROR);
+    CHECK(na_pf_file_delete("session-acl-other.json"));
+    CHECK(na_pf_file_replace_if(path, "new", 3, "{}", 2) == NA_PF_REPLACED);
     check_user_acl();
     CHECK(na_pf_file_delete(path));
 }

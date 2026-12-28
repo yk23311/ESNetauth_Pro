@@ -22,6 +22,7 @@
     "\"province\":\"hunan\",\"time_windows\":[{\"start\":\"00:00\"}]}]}"
 
 struct fake {
+    na_http_server_t* cancel_during_term;
     uint64_t now;
     long code;
     unsigned rn;
@@ -32,7 +33,6 @@ struct fake {
     unsigned expected_term_index;
     long term_status;
     bool probe_timeout;
-    bool expect_unbound_term;
 };
 
 struct fixture {
@@ -431,16 +431,18 @@ static na_http_io_t fake_term(void* ctx, const na_http_request_t* q, na_http_res
 {
     struct fake* f = ctx;
     CHECK(strcmp(q->host, LOCAL) == 0 && q->port == 1234 && strcmp(q->target, "/term") == 0);
-    if (f->expect_unbound_term) {
-        CHECK(q->source_ipv4 == NULL && q->interface_index == 0);
-    } else {
-        CHECK(q->source_ipv4 != NULL && strcmp(q->source_ipv4, "192.0.2.42") == 0);
-        CHECK(q->interface_index == (f->expected_term_index ? f->expected_term_index : 42));
-    }
+    CHECK(q->source_ipv4 != NULL && strcmp(q->source_ipv4, "192.0.2.42") == 0);
+    CHECK(q->interface_index == (f->expected_term_index ? f->expected_term_index : 42));
     char* xml = na_hunan_decrypt_hex(q->body, NULL);
     CHECK(xml != NULL && strstr(xml, TICKET) != NULL);
     free(xml);
     ++f->terms;
+    if (f->cancel_during_term) {
+        struct response cancel;
+        p3_post(f->cancel_during_term, "/api/shutdown", "{\"cancel\":true}", &cancel);
+        CHECK(cancel.status == 202);
+        f->cancel_during_term = NULL;
+    }
     r->status = f->term_status;
     r->error_code_valid = r->status == 200;
     r->error_code = 0;
@@ -599,15 +601,12 @@ static void stale_session(void)
     f.fake.term_status = 200;
     na_web_tick(f.app);
     CHECK(f.fake.terms == 0 && !f.app->cleanup_pending && f.app->engine.restore_skip_reported);
-    f.fake.expect_unbound_term = true;
     p3_post(f.server, FORCE_LOGOUT, "{}", &r);
-    CHECK(r.status == 200 && f.fake.terms == 1 && !f.app->force_logout_pending && f.app->force_logout_ok);
-    na_json_t* body = json(&r);
-    CHECK(flag(body, "logged_out") && flag(body, "cleaned"));
-    na_json_free(body);
+    CHECK(r.status == 409 && f.fake.terms == 0 && !f.app->force_logout_pending && !f.app->force_logout_ok);
     char* raw;
     size_t len;
-    CHECK(!na_pf_file_read(f.app->session_path, 32768, &raw, &len));
+    CHECK(na_pf_file_read(f.app->session_path, 32768, &raw, &len));
+    free(raw);
 
     /* A record older than 24 h is discarded locally by cleanup without any portal request. */
     CHECK(na_session_store_write(f.app->session_path, &session, &f.app->active));
@@ -618,11 +617,10 @@ static void stale_session(void)
     strcpy(saved_at, "1}\n");
     CHECK(na_pf_file_replace_private(f.app->session_path, raw, strlen(raw)));
     free(raw);
-    f.fake.expect_unbound_term = false;
     f.fake.resolved_index = f.fake.expected_term_index = 84;
     f.app->cleanup_pending = true;
     na_web_tick(f.app);
-    CHECK(f.fake.terms == 1 && !f.app->cleanup_pending &&
+    CHECK(f.fake.terms == 0 && !f.app->cleanup_pending &&
           !na_pf_file_read(f.app->session_path, 32768, &raw, &len));
 
     /* A restorable record whose file delete is blocked still reports force_logout_store_delete_failed. */
@@ -633,9 +631,9 @@ static void stale_session(void)
     p3_post(f.server, FORCE_LOGOUT, "{}", &r);
     CHECK(r.status == 202);
     na_web_tick(f.app);
-    CHECK(f.fake.terms == 2);
+    CHECK(f.fake.terms == 1);
     p3_exchange(f.server, GET("/api/status/auth"), &r);
-    body = json(&r);
+    na_json_t* body = json(&r);
     CHECK(flag(body, "logout_confirmed") && flag(body, "force_logout_store_delete_failed") &&
           !flag(body, "force_logout_pending") && !flag(body, "force_logout_ok"));
     na_json_free(body);
@@ -874,7 +872,8 @@ static void wait_pump(void)
     struct stub_server* upstream = stub_start(&delayed, 1, &port);
     struct fixture f = {0};
     struct response r;
-    start(&f, "wait_pump", port, "{\"log_lv\":0,\"conn_timeout\":1}");
+    start(&f, "wait_pump", port,
+          "{\"enabled\":true,\"auto_auth\":false,\"username\":\"u\",\"password\":\"p\",\"log_lv\":0,\"conn_timeout\":1}");
     na_engine_command(&f.app->engine, NA_COMMAND_CONNECT);
 
     SOCKET client = p3_client(f.server);
@@ -946,7 +945,7 @@ static void end_to_end(void)
     uint16_t port;
     struct stub_server* campus = stub_start(script, sizeof(script) / sizeof(*script), &port);
     char cfg[256];
-    snprintf(cfg, sizeof(cfg), "{\"username\":\"loopback\",\"password\":\"fixture\",\"portal\":\"" LOCAL "\","
+    snprintf(cfg, sizeof(cfg), "{\"enabled\":true,\"username\":\"loopback\",\"password\":\"fixture\",\"portal\":\"" LOCAL "\","
              "\"portal_port\":%u,\"mscgip\":\"" LOCAL "\",\"log_lv\":0,\"conn_timeout\":1,\"op_timeout\":1}", (unsigned)port);
     struct fixture f = {0};
     struct response r;
@@ -1168,14 +1167,24 @@ struct api_fb_mock {
     long fallback_status;
     const char* fallback_location;
     unsigned fallback_calls;
+    uint64_t* now;
+    bool exhaust;
 };
+
+static uint64_t api_fb_clock(void* ctx)
+{
+    return *(((struct api_fb_mock*)ctx)->now);
+}
 
 static na_http_io_t api_fb_get_bound(void* ctx, const na_url_t* url, const char* source,
                                      unsigned index, uint32_t timeout, na_http_get_response_t* r)
 {
     CHECK(source != NULL && strcmp(source, LOCAL) == 0 && index == 77 && timeout > 0);
     struct api_fb_mock* m = ctx;
-    if (strcmp(url->host, "connect.rom.miui.com") == 0) return m->primary_io;
+    if (strcmp(url->host, "connect.rom.miui.com") == 0) {
+        if (m->exhaust) *m->now += timeout;
+        return m->primary_io;
+    }
     ++m->fallback_calls;
     if (m->fallback_io == NA_HTTP_RECEIVED) {
         r->status = m->fallback_status;
@@ -1192,6 +1201,8 @@ static void probe_fallback(struct fixture* f, struct response* r)
 
     struct api_fb_mock m = {.primary_io = NA_HTTP_TIMEOUT, .fallback_io = NA_HTTP_RECEIVED, .fallback_status = 200};
     na_transport_t fb_transport = f->transport;
+    m.now = &f->fake.now;
+    fb_transport.clock = api_fb_clock;
     fb_transport.ctx = &m;
     fb_transport.get = NULL;
     fb_transport.get_bound = api_fb_get_bound;
@@ -1246,6 +1257,15 @@ static void probe_fallback(struct fixture* f, struct response* r)
     /* 6. Stale after 2 * NA_STATE_INTERVAL_MS => probe 'stale'. */
     f->fake.now += 2u * NA_STATE_INTERVAL_MS;
     check_auth_probe(f, r, true, "down", "stale", true, 503);
+
+    /* 7. Primary consumes the full remainder before KEEP. No extra call is allowed. */
+    const unsigned calls = m.fallback_calls;
+    m.exhaust = true;
+    m.primary_io = NA_HTTP_TIMEOUT;
+    e->keep_due_ms = f->fake.now + 2000;
+    f->app->online_probe_due = f->fake.now;
+    na_web_tick(f->app);
+    CHECK(f->fake.now == e->keep_due_ms && m.fallback_calls == calls);
 }
 
 struct cleanup_fake {
@@ -1439,7 +1459,12 @@ static void cleanup_expired_24h(void)
     CHECK(f.fake.probes == 0 && f.fake.terms == 0 && m.term_calls == 0 && m.probe_calls == 0);
 
     CHECK(na_pf_file_read(log_path, 32768, &raw, &len));
-    CHECK(strstr(raw, "残留记录已过期，已清理（服务端应已注销）") != NULL);
+    CHECK(strstr(raw, "已清理过期的本地记录，门户状态未知") != NULL);
+    struct response r;
+    p3_exchange(f.server, GET("/api/status/auth"), &r);
+    na_json_t* status = json(&r);
+    CHECK(!strcmp(string(status, "logout_result"), "local_expired") && !flag(status, "logout_confirmed"));
+    na_json_free(status);
     free(raw);
     finish(&f);
     remove(log_path);
@@ -1525,7 +1550,7 @@ static void cleanup_term_timeout(void)
     CHECK(RemoveDirectoryW(L"p3-api-cleanup_term_timeout"));
 }
 
-/* 5. Force logout on unvalidatable record (mismatched IP/MAC or stale >24h) => HTTP 200 cleaned:true and file gone. */
+/* Never release or report an unverified session. */
 static void force_logout_unvalidatable(void)
 {
     const char* cfg_path = "p3-api-force_logout_unvalidatable/config.json";
@@ -1540,7 +1565,6 @@ static void force_logout_unvalidatable(void)
         "\"password\":\"fixture-pass\",\"portal\":\"" LOCAL "\",\"portal_port\":1234,\"op_timeout\":20}";
     write_leftover_record(cfg_path, cfg_json, store_path, false);
 
-    /* Case A: unresolved IP/MAC (resolved_index == 0), best-effort TERM times out => still 200 cleaned:true. */
     struct fixture f = {.fake.resolved_index = 0};
     start(&f, "force_logout_unvalidatable/config", 0, NULL);
     f.app->engine.pending = NA_COMMAND_NONE;
@@ -1550,31 +1574,38 @@ static void force_logout_unvalidatable(void)
 
     struct response r;
     p3_post(f.server, FORCE_LOGOUT, "{}", &r);
-    CHECK(r.status == 200);
-    na_json_t* body = json(&r);
-    CHECK(flag(body, "logged_out") && flag(body, "cleaned"));
-    na_json_free(body);
-    CHECK(m.term_calls == 1 && m.unbound_term_calls == 1 && m.last_term_timeout == 5000u);
-    CHECK(!f.app->force_logout_pending && f.app->force_logout_ok);
-    CHECK(f.app->engine.pending == NA_COMMAND_NONE && f.app->engine.status == NA_ENGINE_IDLE);
+    CHECK(r.status == 409 && m.term_calls == 0 && !f.app->force_logout_ok);
+    p3_exchange(f.server, GET("/api/status/auth"), &r);
+    na_json_t* result = json(&r);
+    CHECK(!strcmp(string(result, "logout_result"), "unverified"));
+    CHECK(!flag(result, "logout_attempted") && !flag(result, "logout_confirmed") && flag(result, "logout_pending"));
+    na_json_free(result);
+    CHECK(f.app->engine.term_status != NA_TERM_CONFIRMED);
     char* raw;
     size_t len;
-    CHECK(!na_pf_file_read(store_path, 32768, &raw, &len));
-    CHECK(na_pf_file_read(log_path, 32768, &raw, &len));
-    CHECK(strstr(raw, "本地残留记录已清理（服务端会话应已过期）") != NULL);
+    CHECK(na_pf_file_read(store_path, 32768, &raw, &len));
     free(raw);
+    p3_post(f.server, "/api/shutdown", "{}", &r);
+    na_web_tick(f.app);
+    CHECK(!f.app->shutdown_main_logout_ok && !f.app->shutdown_ok && m.term_calls == 0);
+    p3_post(f.server, "/api/shutdown", "{\"cancel\":true}", &r);
 
-    /* Case B: stale >24h record written on disk even with resolvable interface => 200 cleaned:true and file gone. */
+    /* Manual cleanup of an old ticket still requires the original adapter and confirmation. */
     f.fake.resolved_index = 84;
     write_leftover_record(cfg_path, cfg_json, store_path, true);
     p3_post(f.server, FORCE_LOGOUT, "{}", &r);
-    CHECK(r.status == 200);
-    body = json(&r);
-    CHECK(flag(body, "logged_out") && flag(body, "cleaned"));
-    na_json_free(body);
-    CHECK(m.term_calls == 2 && m.unbound_term_calls == 2);
-    CHECK(!f.app->force_logout_pending && f.app->engine.pending == NA_COMMAND_NONE &&
-          f.app->engine.status == NA_ENGINE_IDLE);
+    CHECK(r.status == 202 && f.app->force_logout_pending);
+    na_web_tick(f.app);
+    CHECK(m.term_calls == 1 && m.unbound_term_calls == 0 && !f.app->force_logout_ok);
+    CHECK(na_pf_file_read(store_path, 32768, &raw, &len));
+    free(raw);
+    m.term_io = NA_HTTP_RECEIVED;
+    m.term_status = 200;
+    m.term_code_valid = true;
+    m.term_code = 0;
+    f.fake.now += 2000;
+    na_web_tick(f.app);
+    CHECK(f.app->force_logout_ok && m.term_calls == 2 && m.unbound_term_calls == 0);
     CHECK(!na_pf_file_read(store_path, 32768, &raw, &len));
 
     /* Subsequent CONNECT is accepted and proceeds cleanly. */
@@ -1908,6 +1939,25 @@ static void shutdown_protection(void)
     CHECK(strcmp(string(root, "state"), "idle") == 0);
     na_json_free(root);
 
+    /* Simulate HTTP pumping by the transport during a slow TERM. */
+    f.app->active.enabled = true;
+    f.app->engine.session = sess;
+    f.fake.cancel_during_term = f.server;
+    p3_post(f.server, "/api/shutdown", "{\"exit\":true}", &r);
+    CHECK(r.status == 202);
+    na_web_tick(f.app);
+    CHECK(!f.fake.cancel_during_term && f.app->shutdown_state == NA_SHUTDOWN_NONE && !f.app->exit_requested);
+
+    /* Cancellation while the cleanup is queued must win over the original exit. */
+    p3_post(f.server, "/api/shutdown", "{\"exit\":true}", &r);
+    CHECK(r.status == 202);
+    p3_post(f.server, "/api/shutdown", "{\"cancel\":true}", &r);
+    CHECK(r.status == 200 || r.status == 202);
+    na_web_tick(f.app);
+    CHECK(f.app->shutdown_state == NA_SHUTDOWN_NONE && !f.app->exit_requested);
+    p3_post(f.server, "/api/connect", "{}", &r);
+    CHECK(r.status == 204);
+
     /* Full shutdown + exit confirmation sets exit_requested. */
     p3_post(f.server, "/api/shutdown", "{\"exit\":false}", &r);
     CHECK(r.status == 202);
@@ -2148,6 +2198,16 @@ static void wifi_gates(void)
     CHECK(r.status == 409 && strstr(r.body, "认证已停用") != NULL);
     CHECK(mock.probe_calls == 0 && mock.auth_calls == 0);
 
+    const char* invalid_switches[] = {"", "{}", "[]", "{", "{\"enabled\":\"false\"}", "{\"enabled\":0}"};
+    for (size_t i = 0; i < sizeof invalid_switches / sizeof *invalid_switches; ++i) {
+        p3_post(f.server, "/api/wifi/enable", invalid_switches[i], &r);
+        CHECK(r.status == 400);
+    }
+    p3_exchange(f.server, GET("/api/wifi/status"), &r);
+    root = json(&r);
+    CHECK(flag(root, "enabled"));
+    na_json_free(root);
+
     /* 2) Toggling /api/wifi/enable on while global enabled=false does NOT call wifi_begin. */
     p3_post(f.server, "/api/wifi/enable", "{\"enabled\":false}", &r);
     CHECK(r.status == 200);
@@ -2237,9 +2297,45 @@ static void wifi_gates(void)
     CHECK(flag(root, "online"));
     na_json_free(root);
 
+    /* Switch from A to B with an active secondary. Never attach A's ticket to B. */
+    const unsigned before_switch = mock.term_calls;
+    p3_post(f.server, "/api/v2/config",
+        "{\"api_version\":2,\"revision\":4,\"selected_account_id\":\"b\",\"config\":{"
+        "\"auto_auth\":false,\"accounts\":[{\"id\":\"a\"},{\"id\":\"b\",\"username\":\"user-b\","
+        "\"password\":\"test-only\",\"portal\":\"" LOCAL "\",\"portal_port\":1234}]}}", &r);
+    CHECK(r.status == 200);
+    mock.term_io = NA_HTTP_TIMEOUT;
+    post_empty(&f, "/api/applyConfigs", "{\"apply\":true}", &r);
+    na_web_tick(f.app);
+    CHECK(strcmp(f.app->active.selected_account_id, "a") == 0 && mock.term_calls > before_switch);
+    p3_exchange(f.server, GET("/api/wifi/status"), &r);
+    root = json(&r);
+    CHECK(flag(root, "online"));
+    na_json_free(root);
+    mock.term_io = NA_HTTP_RECEIVED;
+    const unsigned before_retry = mock.term_calls;
+    post_empty(&f, "/api/applyConfigs", "{\"apply\":true}", &r);
+    na_web_tick(f.app);
+    CHECK(strcmp(f.app->active.selected_account_id, "b") == 0 && mock.term_calls > before_retry);
+    CHECK(GetFileAttributesA("p3-wifi-gates-dir\\session-wifi.json") == INVALID_FILE_ATTRIBUTES);
+    p3_exchange(f.server, GET("/api/wifi/status"), &r);
+    root = json(&r);
+    CHECK(!flag(root, "online"));
+    na_json_free(root);
+    p3_post(f.server, "/api/wifi/command", "{\"command\":\"connect\"}", &r);
+    CHECK(r.status == 200);
+    na_web_tick(f.app);
+    const unsigned before_disable = mock.term_calls;
+
     /* 7) wifi_cleanup_step gate: if global enabled flips false before cleanup finishes, do NOT enqueue CONNECT. */
     p3_post(f.server, "/api/wifi/enable", "{\"enabled\":false}", &r);
     CHECK(r.status == 200);
+    CHECK(mock.term_calls == before_disable);
+    p3_post(f.server, "/api/wifi/enable", "{\"enabled\":true}", &r);
+    CHECK(r.status == 409);
+    na_web_tick(f.app);
+    CHECK(mock.term_calls == before_disable + 1);
+    f.app->active.auto_auth = true;
     struct na_config wifi_disk = f.app->active;
     strcpy(wifi_disk.client_id, "wifi-cid-test");
     const na_session_t leftover = leftover_session();
@@ -2662,7 +2758,7 @@ static void proxy_bypass_processes(void)
     disk_json_len = 0;
     CHECK(na_pf_file_read("p3-proxy-bp-dir\\proxy.json", 65536, &disk_json, &disk_json_len));
     CHECK(strstr(disk_json, "bypass_processes") == NULL);
-    CHECK(strstr(disk_json, "keep-secret") != NULL);
+    CHECK(strstr(disk_json, "keep-secret") == NULL && strstr(disk_json, "\"secret_dpapi\"") != NULL);
     CHECK(strstr(disk_json, "2026-12-25 12:00") != NULL);
     free(disk_json);
 
@@ -3153,14 +3249,16 @@ static void proxy_rules(void)
     CHECK(strstr(rules_pos, "  - 'PROCESS-NAME-REGEX,^worker_(a|b){1,2}\\.exe$,DIRECT'\n") != NULL);
     free(yaml);
 
-    /* 9) M4: subscription FINAL treated as MATCH (no duplicate MATCH), skips RULE-SET/SUB-RULE,
+    /* 9) FINAL becomes MATCH. Reject unsupported external rules before replacing a subscription,
      *    and preserves long compound rules with >24 commas without truncation. */
     CHECK(na_pf_file_replace("p3-proxy-rules-dir\\rules.txt", "", 0));
+    CHECK(!na_proxy_build_config_for_test(f.app->proxy, true, true, false, "Ethernet", "Wi-Fi",
+                                           "rules:\n  - RULE-SET,deny,REJECT\n", err, sizeof err));
+    CHECK(!na_proxy_build_config_for_test(f.app->proxy, true, true, false, "Ethernet", "Wi-Fi",
+                                           "rules:\n  - SUB-RULE,(DOMAIN,ignored.sub),sub1\n", err, sizeof err));
     char long_sub[4096];
     size_t spos = (size_t)snprintf(long_sub, sizeof long_sub,
                                    "rules:\n"
-                                   "  - RULE-SET,ignored-set,PROXY\n"
-                                   "  - SUB-RULE,(DOMAIN,ignored.sub),sub1\n"
                                    "  - OR,(");
     for (int i = 0; i < 30; ++i) {
         spos += (size_t)snprintf(long_sub + spos, sizeof long_sub - spos,

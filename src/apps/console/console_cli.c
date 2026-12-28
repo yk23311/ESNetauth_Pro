@@ -16,7 +16,6 @@
 #include <string.h>
 #include <wchar.h>
 
-#define OP_TIMEOUT_MS 5000u
 #define COMMAND_POLL_MS 100u
 
 static volatile LONG stop_requested;
@@ -62,7 +61,7 @@ static int probe_once(const struct na_config* cfg, const na_url_t* url)
     const bool bound = !na_win32_is_loopback_host(url->host) && na_win32_select_adapter(NULL, &link);
     na_portal_t portal;
     switch (na_portal_probe_bound(&na_default_transport, url, cfg, bound ? link.ipv4 : NULL,
-                                  bound ? link.interface_index : 0, OP_TIMEOUT_MS, &portal)) {
+                                  bound ? link.interface_index : 0, cfg->conn_timeout * 1000u, &portal)) {
         case NA_PORTAL_OPEN:
             if (portal.via_fallback) {
                 printf("Internet available (HTTP %ld via %s)\n", portal.status, portal.fallback_host);
@@ -189,6 +188,17 @@ static bool console_uses_dynamic(void)
     return na_platform_uses_dynamic();
 }
 
+static na_flow_t console_flow(struct na_config* cfg)
+{
+    return (na_flow_t){
+        .config = cfg, .select_link = select_link, .link_ctx = cfg, .transport = &na_default_transport,
+        .resolve_interface = na_win32_resolve_interface,
+        .clock = now_ms, .timeout_ms = cfg->op_timeout * 1000u,
+        .probe_timeout_ms = cfg->conn_timeout * 1000u,
+        .platform_uses_dynamic = console_uses_dynamic
+    };
+}
+
 static int run_client(struct na_config* cfg, const na_url_t* url, const wchar_t* config_path)
 {
     InterlockedExchange(&stop_requested, 0);
@@ -199,12 +209,7 @@ static int run_client(struct na_config* cfg, const na_url_t* url, const wchar_t*
         fputs("Could not create console shutdown event\n", stderr);
         return 1;
     }
-    const na_flow_t flow = {
-        .config = cfg, .select_link = select_link, .link_ctx = cfg, .transport = &na_default_transport,
-        .resolve_interface = na_win32_resolve_interface,
-        .clock = now_ms, .timeout_ms = OP_TIMEOUT_MS,
-        .platform_uses_dynamic = console_uses_dynamic
-    };
+    const na_flow_t flow = console_flow(cfg);
     na_engine_t engine;
     na_engine_init(&engine, &flow, url, run_log, cfg);
     if (!SetConsoleCtrlHandler(on_console_control, TRUE)) {
@@ -292,7 +297,8 @@ int na_console_main(int argc, wchar_t** argv)
         goto done;
     }
 
-    struct na_config cfg = {.portal = NA_DEFAULT_PORTAL, .portal_port = NA_DEFAULT_PORT};
+    struct na_config cfg;
+    na_config_defaults(&cfg);
     if (argc == 3 && _wcsicmp(argv[1], L"--check-config") == 0) {
         if (!load_config(argv[2], &cfg)) {
             rc = 1;

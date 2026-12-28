@@ -16,7 +16,9 @@
     <string name="label_province">省份</string>
     <string name="value_province_hunan">湖南 (hunan)</string>
     <string name="label_mac_prefer_local">优先使用本机 MAC（需要 root）</string>
-    <string name="label_enable_auth">启用认证（开机自启）</string>
+    <string name="label_enable_auth">启用认证</string>
+    <string name="label_auto_auth">自动认证与重连</string>
+    <string name="auto_auth_hint">Android 15 及以上开机后请打开应用启动认证。允许通知后可收到开机提醒。后台服务达到系统时限后会停止。</string>
     <string name="hint_username">请输入宽带/校园网账号</string>
     <string name="hint_password">请输入密码</string>
     <string name="btn_show_password">显示</string>

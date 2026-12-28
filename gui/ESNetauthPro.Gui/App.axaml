@@ -2,12 +2,61 @@
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              x:Class="ESNetauthPro.Gui.App"
              RequestedThemeVariant="Light">
+  <Application.Resources>
+    <ResourceDictionary>
+      <ResourceDictionary.ThemeDictionaries>
+        <ResourceDictionary x:Key="Light">
+          <SolidColorBrush x:Key="SwitchOff" Color="#C8CED8" />
+          <SolidColorBrush x:Key="AppBgBrush" Color="#FFFFFF" />
+          <SolidColorBrush x:Key="CardBgBrush" Color="#FFFFFF" />
+          <SolidColorBrush x:Key="SideBrush" Color="#F7F8FA" />
+          <SolidColorBrush x:Key="TextPrimaryBrush" Color="#171A23" />
+          <SolidColorBrush x:Key="TextSecondaryBrush" Color="#596171" />
+          <SolidColorBrush x:Key="FaintBrush" Color="#747E90" />
+          <SolidColorBrush x:Key="BorderBrushLight" Color="#E3E6EB" />
+          <SolidColorBrush x:Key="Hairline" Color="#EDF0F3" />
+          <SolidColorBrush x:Key="TileBrush" Color="#F4F6F8" />
+          <SolidColorBrush x:Key="BrandBrush" Color="#007B3E" />
+          <SolidColorBrush x:Key="PrimaryBrush" Color="#345EEE" />
+          <SolidColorBrush x:Key="PrimarySoftBrush" Color="#E8EDFE" />
+          <SolidColorBrush x:Key="SuccessBrush" Color="#0B875D" />
+          <SolidColorBrush x:Key="SuccessSoftBrush" Color="#E6F7F0" />
+          <SolidColorBrush x:Key="WarningBrush" Color="#AA620A" />
+          <SolidColorBrush x:Key="WarningSoftBrush" Color="#FFF5DD" />
+          <SolidColorBrush x:Key="DangerBrush" Color="#C4444E" />
+          <SolidColorBrush x:Key="DangerSoftBrush" Color="#FFF1F2" />
+          <SolidColorBrush x:Key="DangerBorderBrush" Color="#FECACA" />
+        </ResourceDictionary>
+        <ResourceDictionary x:Key="Dark">
+          <SolidColorBrush x:Key="SwitchOff" Color="#515662" />
+          <SolidColorBrush x:Key="AppBgBrush" Color="#16171A" />
+          <SolidColorBrush x:Key="CardBgBrush" Color="#1B1C20" />
+          <SolidColorBrush x:Key="SideBrush" Color="#121316" />
+          <SolidColorBrush x:Key="TextPrimaryBrush" Color="#F4F5FA" />
+          <SolidColorBrush x:Key="TextSecondaryBrush" Color="#A6ACBB" />
+          <SolidColorBrush x:Key="FaintBrush" Color="#959DB0" />
+          <SolidColorBrush x:Key="BorderBrushLight" Color="#313338" />
+          <SolidColorBrush x:Key="Hairline" Color="#2B2E35" />
+          <SolidColorBrush x:Key="TileBrush" Color="#24262D" />
+          <SolidColorBrush x:Key="BrandBrush" Color="#38D681" />
+          <SolidColorBrush x:Key="PrimaryBrush" Color="#8EABFF" />
+          <SolidColorBrush x:Key="PrimarySoftBrush" Color="#212E52" />
+          <SolidColorBrush x:Key="SuccessBrush" Color="#3CCD99" />
+          <SolidColorBrush x:Key="SuccessSoftBrush" Color="#16362E" />
+          <SolidColorBrush x:Key="WarningBrush" Color="#FFC674" />
+          <SolidColorBrush x:Key="WarningSoftBrush" Color="#392F1C" />
+          <SolidColorBrush x:Key="DangerBrush" Color="#FF8C93" />
+          <SolidColorBrush x:Key="DangerSoftBrush" Color="#462229" />
+          <SolidColorBrush x:Key="DangerBorderBrush" Color="#86333A" />
+        </ResourceDictionary>
+      </ResourceDictionary.ThemeDictionaries>
+    </ResourceDictionary>
+  </Application.Resources>
   <Application.Styles>
     <FluentTheme>
       <FluentTheme.Palettes>
-        <ColorPaletteResources x:Key="Light"
-                               Accent="#2563EB"
-                               RegionColor="#F5F7FB" />
+        <ColorPaletteResources x:Key="Light" Accent="#345EEE" RegionColor="#FFFFFF" />
+        <ColorPaletteResources x:Key="Dark" Accent="#8EABFF" RegionColor="#16171A" />
       </FluentTheme.Palettes>
     </FluentTheme>
     <StyleInclude Source="/Styles/AppStyles.axaml" />

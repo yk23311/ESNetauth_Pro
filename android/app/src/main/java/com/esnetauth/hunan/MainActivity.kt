@@ -49,6 +49,7 @@ class MainActivity : Activity() {
     private lateinit var tvProvince: TextView
     private lateinit var swMacPreferLocal: Switch
     private lateinit var swEnabled: Switch
+    private lateinit var swAutoAuth: Switch
     private lateinit var btnSaveApply: Button
 
     private lateinit var btnExportRoamLog: Button
@@ -62,6 +63,7 @@ class MainActivity : Activity() {
     private var lastDisplayedLog: String = ""
     private var lastDisplayedRoamStatus: String = ""
     private var lastShownEventSeq: Long = 0L
+    private var appliedConfigSeq: Long = 0L
 
     private val statusPollRunnable = object : Runnable {
         override fun run() {
@@ -97,13 +99,15 @@ class MainActivity : Activity() {
         setupListeners()
 
         RoamMonitor.ensureContext(this)
+        appliedConfigSeq = EngineRuntime.appliedConfigSeq
         currentConfig = ConfigStore.ensureInitialized(this)
         populateConfigFields(currentConfig)
         lastShownEventSeq = EngineRuntime.lastEventSeq
 
         requestRuntimePermissionsIfNeeded()
 
-        if (NativeClient.isLoaded() && currentConfig.enabled && !EngineRuntime.isServiceRunning) {
+        if (NativeClient.isLoaded() && currentConfig.enabled && currentConfig.autoAuth &&
+            !EngineRuntime.isServiceRunning && !EngineRuntime.isOperationInFlight) {
             ESNetauthService.dispatchAction(this, ESNetauthService.ACTION_START, "正在启动服务")
         }
 
@@ -180,6 +184,7 @@ class MainActivity : Activity() {
         tvProvince = findViewById(R.id.tvProvince)
         swMacPreferLocal = findViewById(R.id.swMacPreferLocal)
         swEnabled = findViewById(R.id.swEnabled)
+        swAutoAuth = findViewById(R.id.swAutoAuth)
         btnSaveApply = findViewById(R.id.btnSaveApply)
 
         btnExportRoamLog = findViewById(R.id.btnExportRoamLog)
@@ -258,6 +263,7 @@ class MainActivity : Activity() {
         tvProvince.setText(R.string.value_province_hunan)
         swMacPreferLocal.isChecked = config.macPreferLocal
         swEnabled.isChecked = config.enabled
+        swAutoAuth.isChecked = config.autoAuth
     }
 
     private fun saveAndApplyConfig() {
@@ -271,6 +277,7 @@ class MainActivity : Activity() {
 
         val updated = currentConfig.copy(
             enabled = swEnabled.isChecked,
+            autoAuth = swAutoAuth.isChecked,
             username = etUsername.text.toString().trim(),
             password = etPassword.text.toString(),
             portal = portal,
@@ -280,28 +287,21 @@ class MainActivity : Activity() {
             logDir = ConfigStore.logsDir(this).absolutePath,
         )
 
-        val saveResult = ConfigStore.save(this, updated)
-        if (saveResult.isFailure) {
-            val err = saveResult.exceptionOrNull()?.message ?: "写入失败"
-            Toast.makeText(this, "保存配置失败：$err", Toast.LENGTH_LONG).show()
-            return
-        }
-
-        currentConfig = saveResult.getOrThrow()
-        if (!currentConfig.macPreferLocal) {
-            EngineRuntime.clearRootMissingHint()
-        }
-
-        if (!NativeClient.isLoaded()) {
-            Toast.makeText(this, "配置已写入 config.json（原生库未加载，无法应用到引擎）", Toast.LENGTH_LONG).show()
-            renderStatusAndButtons()
-            return
-        }
-
-        if (EngineRuntime.isServiceRunning || currentConfig.enabled) {
-            ESNetauthService.dispatchAction(this, ESNetauthService.ACTION_RELOAD, "正在应用配置并重建引擎...")
+        if (!checkNativeAvailable()) return
+        if (EngineRuntime.isServiceRunning || (updated.enabled && updated.autoAuth)) {
+            ESNetauthService.dispatchAction(
+                this, ESNetauthService.ACTION_RELOAD, "正在校验并应用配置…", updated
+            )
         } else {
-            Toast.makeText(this, "配置已保存，启动服务或连接时生效", Toast.LENGTH_SHORT).show()
+            ConfigStore.save(this, updated).fold(
+                onSuccess = {
+                    EngineRuntime.markConfigApplied()
+                    Toast.makeText(this, "配置已保存，启动服务或连接时生效", Toast.LENGTH_SHORT).show()
+                },
+                onFailure = {
+                    Toast.makeText(this, "原配置已保留：${it.message ?: "写入失败"}", Toast.LENGTH_LONG).show()
+                },
+            )
         }
         renderStatusAndButtons()
     }
@@ -316,6 +316,12 @@ class MainActivity : Activity() {
     }
 
     private fun renderStatusAndButtons() {
+        if (appliedConfigSeq != EngineRuntime.appliedConfigSeq) {
+            appliedConfigSeq = EngineRuntime.appliedConfigSeq
+            currentConfig = ConfigStore.load(this)
+            populateConfigFields(currentConfig)
+            if (!currentConfig.macPreferLocal) EngineRuntime.clearRootMissingHint()
+        }
         val nativeError = EngineRuntime.nativeError
         if (nativeError != null) {
             cardNativeError.visibility = View.VISIBLE
@@ -359,7 +365,7 @@ class MainActivity : Activity() {
         val inFlight = EngineRuntime.isOperationInFlight || status.forceLogoutPending
         val nativeReady = NativeClient.isLoaded()
 
-        btnConnect.isEnabled = nativeReady && !inFlight
+        btnConnect.isEnabled = nativeReady && !inFlight && currentConfig.enabled
         btnDisconnect.isEnabled = nativeReady && !inFlight && serviceRunning
         btnForceLogout.isEnabled = nativeReady && !inFlight
         btnStartService.isEnabled = nativeReady && !inFlight && !serviceRunning

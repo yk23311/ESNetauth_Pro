@@ -43,6 +43,7 @@ typedef struct {
     const na_dynamic_ops_t* dynamic_ops; /* NULL uses the production implementation. */
     bool (*local_wall_time)(void* clock_ctx, struct tm* out); /* Android supplies its runtime's local time. */
     bool (*platform_uses_dynamic)(void); /* Optional test predicate for the build platform. */
+    bool require_dynamic; /* A reserved mobile slot must never fall back to the static channel. */
 } na_flow_t;
 
 typedef struct {

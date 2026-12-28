@@ -26,6 +26,7 @@ struct na_wifi {
     bool manual_offline; /* disconnect / force_logout 后，链路抖动不自动重登 */
     bool cleanup_pending;
     bool force_logout_pending;
+    bool stop_pending;
     uint64_t next_check_ms;
     char session_path[1100];
     char settings_path[1100];
@@ -170,8 +171,13 @@ static void wifi_cleanup_step(struct na_wifi* w)
         time_t wall = 0;
         if (na_session_store_inspect(w->session_path, &info) && info.has_saved_at &&
             na_pf_wall_time(&wall) && wall >= 0 && na_session_is_expired(info.saved_at, (uint64_t)wall)) {
-            (void)na_session_store_delete(w->session_path);
-            wifi_log(app, NA_LOG_INFO, "残留副会话记录已过期，已清理");
+            if (!na_session_store_delete(w->session_path)) {
+                snprintf(w->last_error, sizeof w->last_error, "无法清理过期的本地副会话记录");
+                wifi_log(app, NA_LOG_WARN, w->last_error);
+                return;
+            }
+            w->engine.term_status = NA_TERM_LOCAL_EXPIRED;
+            wifi_log(app, NA_LOG_INFO, "已清理过期的本地副会话记录，门户状态未知");
         } else {
             na_session_t restored;
             ready = na_engine_restore_session(&w->engine, false, &restored) &&
@@ -206,8 +212,13 @@ static void wifi_begin(struct na_wifi* w, bool sync_cleanup)
         time_t wall = 0;
         if (na_session_store_inspect(w->session_path, &info) && info.has_saved_at &&
             na_pf_wall_time(&wall) && wall >= 0 && na_session_is_expired(info.saved_at, (uint64_t)wall)) {
-            (void)na_session_store_delete(w->session_path);
-            wifi_log(app, NA_LOG_INFO, "残留副会话记录已过期，已清理");
+            if (!na_session_store_delete(w->session_path)) {
+                snprintf(w->last_error, sizeof w->last_error, "无法清理过期的本地副会话记录");
+                wifi_log(app, NA_LOG_WARN, w->last_error);
+                return;
+            }
+            w->engine.term_status = NA_TERM_LOCAL_EXPIRED;
+            wifi_log(app, NA_LOG_INFO, "已清理过期的本地副会话记录，门户状态未知");
             na_engine_command(&w->engine, NA_COMMAND_CONNECT);
         } else {
             w->cleanup_pending = true;
@@ -280,13 +291,6 @@ static void wifi_logout_current_best_effort(struct na_wifi* w, bool stop_on_fail
     if (!w->inited) {
         uint64_t size = 0, modified = 0;
         if (!na_pf_file_info(w->session_path, &size, &modified)) return;
-        na_session_inspect_t info;
-        time_t wall = 0;
-        if (na_session_store_inspect(w->session_path, &info) && info.has_saved_at &&
-            na_pf_wall_time(&wall) && wall >= 0 && na_session_is_expired(info.saved_at, (uint64_t)wall)) {
-            (void)na_session_store_delete(w->session_path);
-            return;
-        }
         wifi_setup_engine(w);
     }
 
@@ -319,32 +323,49 @@ static void wifi_logout_current_best_effort(struct na_wifi* w, bool stop_on_fail
 
     uint64_t size = 0, modified = 0;
     if (na_pf_file_info(w->session_path, &size, &modified)) {
-        na_session_inspect_t info;
-        time_t wall = 0;
-        if (na_session_store_inspect(w->session_path, &info) && info.has_saved_at &&
-            na_pf_wall_time(&wall) && wall >= 0 && na_session_is_expired(info.saved_at, (uint64_t)wall)) {
-            (void)na_session_store_delete(w->session_path);
-        } else {
-            na_session_t restored;
-            if (na_engine_restore_session(e, false, &restored)) {
-                const na_exchange_t reply = na_engine_force_logout(e, &restored);
-                const bool ok = na_exchange_term_confirmed(reply) && !e->logout_store_delete_failed;
-                if (!ok) {
-                    if (logout_ok != NULL) *logout_ok = false;
-                    if (err != NULL && errcap > 0) snprintf(err, errcap, "副会话残留注销未确认");
-                    if (!stop_on_failure) {
-                        e->pending = NA_COMMAND_NONE;
-                        if (e->status != NA_ENGINE_STOPPED) e->status = NA_ENGINE_MANUAL;
-                        return;
-                    }
-                }
-            }
+        na_session_t restored;
+        if (!na_engine_restore_session(e, true, &restored) ||
+            !na_exchange_term_confirmed(na_engine_force_logout(e, &restored)) ||
+            e->logout_store_delete_failed) {
+            if (logout_ok) *logout_ok = false;
+            if (err && errcap) snprintf(err, errcap, "副会话残留注销未确认，已保留记录");
+            e->pending = NA_COMMAND_NONE;
+            e->status = stop_on_failure ? NA_ENGINE_STOPPED : NA_ENGINE_MANUAL;
+            w->inited = !stop_on_failure;
+            return;
         }
     }
     na_engine_command(e, NA_COMMAND_STOP);
     na_engine_step(e);
     na_flow_session_release(&e->flow, &e->session);
     w->inited = false;
+}
+
+bool na_wifi_prepare_config(na_web_t* app, bool* was_online)
+{
+    struct na_wifi* w = app->wifi;
+    *was_online = false;
+    if (!w) return true;
+    const struct na_config *old = &app->active, *next = &app->staged;
+    if (next->enabled && !strcmp(old->selected_account_id, next->selected_account_id) &&
+        !strcmp(old->username, next->username) && !strcmp(old->password, next->password) &&
+        !strcmp(old->portal, next->portal) && old->portal_port == next->portal_port &&
+        !strcmp(old->province, next->province) && !strcmp(old->mscgip, next->mscgip) &&
+        !strcmp(old->client_id, next->client_id)) return true;
+    if (w->force_logout_pending || w->stop_pending) return false;
+    *was_online = w->inited && w->engine.status == NA_ENGINE_ONLINE;
+    bool ok;
+    /* The old cfg must remain in place until clear_record checks its owner. */
+    wifi_logout_current_best_effort(w, false, &ok, w->last_error, sizeof w->last_error);
+    if (!ok && *was_online && w->engine.session.ticket[0]) w->engine.status = NA_ENGINE_ONLINE;
+    return ok;
+}
+
+void na_wifi_resume_config(na_web_t* app)
+{
+    struct na_wifi* w = app->wifi;
+    if (w && !w->inited && w->enabled && !w->manual_offline && app->active.enabled)
+        wifi_begin(w, false);
 }
 
 void na_wifi_reinit_for_session_change(na_web_t* app, bool* logout_ok, char* err, size_t errcap)
@@ -426,6 +447,11 @@ void na_wifi_tick(na_web_t* app)
 {
     struct na_wifi* w = app->wifi;
     if (w == NULL || app->shutdown_state != NA_SHUTDOWN_NONE) return;
+    if (w->stop_pending) {
+        wifi_stop(w);
+        w->stop_pending = false;
+        return;
+    }
     const uint64_t now = (uint64_t)GetTickCount64();
     if (now >= w->next_check_ms) {
         w->next_check_ms = now + 1000;
@@ -491,7 +517,8 @@ static char* wifi_status_json(struct na_wifi* w)
     na_link_t link;
     const bool has_link = wifi_link_now(w->app, &link);
     na_json_writer_t jw = {0};
-    na_json_write(&jw, "{\"enabled\":%s,\"link_up\":%s,\"inited\":%s,\"online\":%s,",
+    na_json_write(&jw, "{\"stop_pending\":%s,", w->stop_pending ? "true" : "false");
+    na_json_write(&jw, "\"enabled\":%s,\"link_up\":%s,\"inited\":%s,\"online\":%s,",
                   w->enabled ? "true" : "false", w->link_up ? "true" : "false", w->inited ? "true" : "false",
                   (w->link_up && w->inited && w->engine.status == NA_ENGINE_ONLINE) ? "true" : "false");
     na_json_write(&jw, "\"nic\":\"%s\",\"auth\":\"%s\",",
@@ -519,12 +546,18 @@ void na_wifi_api_enable(const na_http_request_in_t* req, na_http_reply_t* res, v
 {
     na_web_t* app = (na_web_t*)ctx;
     if (!na_web_guard(app, req, res, true)) return;
-    if (app->shutdown_state != NA_SHUTDOWN_NONE || app->session_reinit_pending) {
+    if (app->shutdown_state != NA_SHUTDOWN_NONE || app->session_reinit_pending ||
+        app->apply_pending || app->wifi->stop_pending) {
         na_web_error_detail(res, 409, "正在执行退出清理或会话切换，请稍后重试");
         return;
     }
     struct na_wifi* w = app->wifi;
     na_json_t* body = na_web_parse_body(req);
+    if (!na_json_is_object(body) || !na_json_is_bool(na_json_get(body, "enabled"))) {
+        na_json_free(body);
+        na_web_error_detail(res, 400, "enabled 必须为布尔值");
+        return;
+    }
     const bool enabled = na_json_bool(na_json_get(body, "enabled"), false);
     na_json_free(body);
     if (enabled == w->enabled) { na_web_json(res, 200, wifi_status_json(w)); return; }
@@ -542,7 +575,7 @@ void na_wifi_api_enable(const na_http_request_in_t* req, na_http_reply_t* res, v
         }
     } else {
         w->last_error[0] = '\0';
-        wifi_stop(w);
+        w->stop_pending = w->inited;
     }
     na_web_json(res, 200, wifi_status_json(w));
 }
@@ -551,7 +584,8 @@ void na_wifi_api_command(const na_http_request_in_t* req, na_http_reply_t* res, 
 {
     na_web_t* app = (na_web_t*)ctx;
     if (!na_web_guard(app, req, res, true)) return;
-    if (app->shutdown_state != NA_SHUTDOWN_NONE || app->session_reinit_pending) {
+    if (app->shutdown_state != NA_SHUTDOWN_NONE || app->session_reinit_pending ||
+        app->apply_pending || app->wifi->stop_pending) {
         na_web_error_detail(res, 409, "正在执行退出清理或会话切换，请稍后重试");
         return;
     }

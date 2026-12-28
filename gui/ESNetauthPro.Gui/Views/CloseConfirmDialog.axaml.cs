@@ -1,6 +1,5 @@
 using Avalonia.Controls;
 using Avalonia.Interactivity;
-using ESNetauthPro.Gui.Services;
 
 namespace ESNetauthPro.Gui.Views;
 
@@ -13,14 +12,13 @@ public enum CloseConfirmAction
 
 public sealed record CloseConfirmDecision(CloseConfirmAction Action, bool RememberChoice);
 
-public partial class CloseConfirmDialog : Window
+public partial class CloseConfirmDialog : DialogWindow
 {
     private CloseConfirmDecision _decision = new(CloseConfirmAction.Cancel, false);
 
     public CloseConfirmDialog()
     {
         InitializeComponent();
-        Icon = AppIconFactory.CreateIcon();
     }
 
     public async Task<CloseConfirmDecision> ShowDialogAsync(Window owner)

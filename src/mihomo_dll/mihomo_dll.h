@@ -22,11 +22,15 @@ extern "C" {
  */
 typedef int (__cdecl *mihomo_set_log_file_fn)(const char* log_path);
 
+/* Required to commit subscription updates. Only parses the in-memory provider. */
+typedef int (__cdecl *mihomo_validate_provider_fn)(const char* provider);
+
 /* Starts the in-process mihomo core using home_dir and config_path (UTF-8).
  * If home_dir is NULL or empty, defaults to the directory containing config_path.
  * Validates mixed-port, TUN (when enabled), and ExternalController /version readiness.
  * Supports repeated start -> stop -> start cycles.
- * Returns 0 on success, non-zero on error.
+ * Returns 0 on success, 1 on failure or 2 if failed startup also requires
+ * another mihomo_stop call to confirm controller release.
  */
 typedef int (__cdecl *mihomo_start_fn)(const char* home_dir, const char* config_path);
 

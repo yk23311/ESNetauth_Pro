@@ -14,6 +14,7 @@ data class StatusSnapshot(
     val message: String = "",
     val logoutPending: Boolean = false,
     val forceLogoutPending: Boolean = false,
+    val linkRefreshRequired: Boolean = false,
 ) {
     fun authDisplayText(serviceRunning: Boolean): String {
         if (!serviceRunning && state.isEmpty()) return "服务未运行"
@@ -118,6 +119,7 @@ data class StatusSnapshot(
                     message = obj.optStr("message"),
                     logoutPending = obj.optBoolean("logoutPending", false),
                     forceLogoutPending = obj.optBoolean("forceLogoutPending", false),
+                    linkRefreshRequired = obj.optBoolean("linkRefreshRequired", false),
                 )
             } catch (_: Exception) {
                 EMPTY

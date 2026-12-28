@@ -52,6 +52,9 @@ ESNETAUTH_HOST_API int ESNETAUTH_HOST_CALL esnetauth_host_exit_requested(void);
 /* Returns the currently bound HTTP API port (0 if not running). */
 ESNETAUTH_HOST_API int ESNETAUTH_HOST_CALL esnetauth_host_port(void);
 
+/* Thread-local instance credential. Empty when stopped. Do not persist or log it. */
+ESNETAUTH_HOST_API const char* ESNETAUTH_HOST_CALL esnetauth_host_token(void);
+
 /* Copies the last UTF-8 error message into buf (NUL-terminated, UTF-8 boundary safe)
  * under internal synchronization. Returns the full length in bytes (excluding NUL),
  * or 0 if no error. If buf is NULL or cap is 0, only returns the length.

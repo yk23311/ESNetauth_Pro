@@ -83,6 +83,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -91,6 +92,8 @@ import (
 
 	"github.com/metacubex/chi"
 	mhttp "github.com/metacubex/http"
+	"github.com/metacubex/mihomo/adapter/outbound"
+	"github.com/metacubex/mihomo/common/structure"
 	"github.com/metacubex/mihomo/component/resolver"
 	Cconst "github.com/metacubex/mihomo/constant"
 	P "github.com/metacubex/mihomo/constant/provider"
@@ -105,6 +108,7 @@ import (
 	"github.com/metacubex/mihomo/tunnel/statistic"
 
 	"github.com/sirupsen/logrus"
+	"go.yaml.in/yaml/v3"
 )
 
 const maxLogFileBytes int64 = 5 * 1024 * 1024
@@ -204,6 +208,7 @@ var (
 	runningFlag          atomic.Bool
 	lastErrorStr         string
 	activeControllerAddr string
+	pendingCloseAddr     string
 	controllerActive     bool
 	logSink              = &syncLogWriter{}
 )
@@ -333,27 +338,46 @@ func waitControllerReady(addr string, secret string, timeout time.Duration) erro
 	}
 }
 
-func waitTCPClosed(addr string, timeout time.Duration) {
+// Kept separate for the offline shutdown-timeout test.
+var releaseProbe = func(addr string) error {
+	l, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
+	return l.Close()
+}
+
+func waitTCPClosed(addr string, timeout time.Duration) error {
 	if addr == "" {
-		return
+		return nil
 	}
 	deadline := time.Now().Add(timeout)
 	for {
-		l, err := net.Listen("tcp", addr)
+		err := releaseProbe(addr)
 		if err == nil {
-			_ = l.Close()
 			// Allow route.start goroutine to finish setting httpServer = nil and exiting.
 			time.Sleep(10 * time.Millisecond)
-			return
+			return nil
 		}
 		if time.Now().After(deadline) {
-			return
+			return fmt.Errorf("controller %s shutdown not confirmed: %w", addr, err)
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
 }
 
-func stopLocked() {
+// Keep the address until port release has actually been observed. A subsequent
+// stop can confirm release without running the upstream teardown twice.
+func confirmControllerClosed() error {
+	if err := waitTCPClosed(pendingCloseAddr, 1500*time.Millisecond); err != nil {
+		setLastError(err.Error())
+		return err
+	}
+	pendingCloseAddr = ""
+	return nil
+}
+
+func stopLocked() error {
 	// 1) Suspend tunnel so no new connections are routed.
 	tunnel.OnSuspend()
 
@@ -410,9 +434,7 @@ func stopLocked() {
 	controllerActive = false
 	if wasControllerActive || prevAddr != "" {
 		route.ReCreateServer(&route.Config{})
-		if prevAddr != "" {
-			waitTCPClosed(prevAddr, 1500*time.Millisecond)
-		}
+		pendingCloseAddr = prevAddr
 	}
 
 	// 7) Run upstream shutdown (TUN cleanup, fake-ip pool persist, shutdown log),
@@ -429,6 +451,7 @@ func stopLocked() {
 	runtime.GC()
 
 	runningFlag.Store(false)
+	return confirmControllerClosed()
 }
 
 //export mihomo_set_log_file
@@ -451,6 +474,114 @@ func mihomo_set_log_file(logPath *C.char) (rc C.int) {
 	return 0
 }
 
+// Use the same option types and decoder as mihomo v1.19.35 adapter.ParseProxy.
+// Stop before calling any outbound constructor (some can start background
+// tasks or access files). Newly added provider types require review here.
+func providerOptions(kind string) any {
+	switch kind {
+	case "ss":
+		return new(outbound.ShadowSocksOption)
+	case "ssr":
+		return new(outbound.ShadowSocksROption)
+	case "socks5":
+		return new(outbound.Socks5Option)
+	case "http":
+		return new(outbound.HttpOption)
+	case "vmess":
+		return new(outbound.VmessOption)
+	case "vless":
+		return new(outbound.VlessOption)
+	case "snell":
+		return new(outbound.SnellOption)
+	case "trojan":
+		return new(outbound.TrojanOption)
+	case "hysteria":
+		return new(outbound.HysteriaOption)
+	case "hysteria2":
+		return new(outbound.Hysteria2Option)
+	case "wireguard":
+		return new(outbound.WireGuardOption)
+	case "tuic":
+		return new(outbound.TuicOption)
+	case "shadowquic":
+		return new(outbound.ShadowQuicOption)
+	case "gost-relay":
+		return new(outbound.GostRelayOption)
+	case "direct":
+		return new(outbound.DirectOption)
+	case "dns":
+		return new(outbound.DnsOption)
+	case "reject":
+		return new(outbound.RejectOption)
+	case "rematch":
+		return new(outbound.RematchOption)
+	case "ssh":
+		return new(outbound.SshOption)
+	case "mieru":
+		return new(outbound.MieruOption)
+	case "anytls":
+		return new(outbound.AnyTLSOption)
+	case "sudoku":
+		return new(outbound.SudokuOption)
+	case "masque":
+		return new(outbound.MasqueOption)
+	case "trusttunnel":
+		return new(outbound.TrustTunnelOption)
+	case "openvpn":
+		return new(outbound.OpenVPNOption)
+	default:
+		return nil // optional upstream builds (tailscale, zerotier, easytier) are not enabled
+	}
+}
+
+func validateProvider(raw []byte) bool {
+	var doc struct{ Proxies []map[string]any }
+	if err := yaml.Unmarshal(raw, &doc); err != nil || len(doc.Proxies) == 0 {
+		return false
+	}
+	decoder := structure.NewDecoder(structure.Option{
+		TagName: "proxy", WeaklyTypedInput: true, KeyReplacer: structure.DefaultKeyReplacer,
+	})
+	seen := make(map[string]bool, len(doc.Proxies))
+	for _, node := range doc.Proxies {
+		name, _ := node["name"].(string)
+		kind, _ := node["type"].(string)
+		options := providerOptions(kind)
+		if options == nil || strings.TrimSpace(name) == "" || seen[name] || decoder.Decode(node, options) != nil {
+			return false
+		}
+		seen[name] = true
+		if port, ok := node["port"]; ok {
+			if n, err := strconv.Atoi(fmt.Sprint(port)); err != nil || n < 1 || n > 65535 {
+				return false
+			}
+		}
+		if server, ok := node["server"]; ok {
+			if s, valid := server.(string); !valid || strings.TrimSpace(s) == "" {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// Validate the same standalone provider that the core will read, without
+// constructing outbound connections, listeners, or health checks. Never
+// include parser output in lastErrorStr: it may contain subscription secrets.
+//
+//export mihomo_validate_provider
+func mihomo_validate_provider(provider *C.char) (rc C.int) {
+	defer func() {
+		if recover() != nil {
+			rc = 1
+		}
+	}()
+	if provider == nil || !validateProvider([]byte(C.GoString(provider))) {
+		return 1
+	}
+	return 0
+}
+
 //export mihomo_start
 func mihomo_start(homeDir *C.char, configPath *C.char) (rc C.int) {
 	stateMu.Lock()
@@ -462,10 +593,16 @@ func mihomo_start(homeDir *C.char, configPath *C.char) (rc C.int) {
 			stopLocked()
 			rc = 1
 		}
+		if rc != 0 && pendingCloseAddr != "" {
+			rc = 2 // failed startup also needs another stop confirmation
+		}
 	}()
 
 	if runningFlag.Load() {
 		setLastError("mihomo core is already running")
+		return 1
+	}
+	if confirmControllerClosed() != nil {
 		return 1
 	}
 
@@ -617,10 +754,16 @@ func mihomo_stop() (rc C.int) {
 	}()
 
 	if !runningFlag.Load() && !controllerActive && activeControllerAddr == "" {
+		if confirmControllerClosed() != nil {
+			return 1
+		}
+		setLastError("")
 		return 0
 	}
 
-	stopLocked()
+	if stopLocked() != nil {
+		return 1
+	}
 	setLastError("")
 	return 0
 }

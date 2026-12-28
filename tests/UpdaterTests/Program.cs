@@ -8,6 +8,16 @@ using System.Text;
 using System.Text.Json;
 using ESNetauthPro.Gui.Services;
 
+// Run this test apphost as a dummy replacement. This exercises the real
+// acknowledgement protocol without cmd.exe, path quoting or code-page changes.
+if (args.Any(x => x.StartsWith("--update-ready=", StringComparison.Ordinal)))
+{
+    if (File.Exists("simulate-init-failure")) return 12;
+    if (!UpdateService.SignalReady(args)) return 13;
+    File.WriteAllText("fallback_launched.txt", "ok");
+    return 0;
+}
+var dummyExe = Path.Combine(AppContext.BaseDirectory, "UpdaterTests.exe");
 var passed = 0;
 var failed = 0;
 
@@ -361,6 +371,8 @@ await RunTest("apply_whitelist_and_secure_workdir", async () =>
             ["bypass_processes.default.txt"] = "new-default-bypass",
             ["使用说明.txt"] = "new-readme",
             ["SHA256SUMS.txt"] = "new-sums",
+            ["LICENSE"] = "license",
+            ["THIRD-PARTY-NOTICES.txt"] = "notices",
             // Must be ignored by updater even if present in zip:
             ["rules.txt"] = "OVERWRITTEN_BAD",
             ["bypass_processes.txt"] = "OVERWRITTEN_BAD",
@@ -403,6 +415,9 @@ await RunTest("apply_whitelist_and_secure_workdir", async () =>
             Assert(File.ReadAllText(Path.Combine(destDir, "rules.default.txt")) == "new-default-rules", "rules.default replaced");
             Assert(File.ReadAllText(Path.Combine(destDir, "使用说明.txt")) == "new-readme", "readme replaced");
 
+            Assert(File.ReadAllText(Path.Combine(destDir, "LICENSE")) == "license", "license installed");
+            Assert(File.ReadAllText(Path.Combine(destDir, "THIRD-PARTY-NOTICES.txt")) == "notices", "notices installed");
+
             // User data untouched
             Assert(File.ReadAllText(Path.Combine(destDir, "config.json")) == "{\"user\":\"keep\"}", "config.json preserved");
             Assert(File.ReadAllText(Path.Combine(destDir, "proxy.json")) == "{\"sub\":\"keep\"}", "proxy.json preserved");
@@ -426,10 +441,12 @@ await RunTest("apply_whitelist_and_secure_workdir", async () =>
             Assert(File.Exists(applyResult.RestartParamsPath), "restart params json written");
             Assert(!Directory.Exists(Path.Combine(applyResult.TempWorkDir, "staging")), "staging dir cleaned up immediately after apply");
 
-            // CleanupOldUpdateBackups removes all .old-upd-* and stale .esn-update-*
-            UpdateService.CleanupOldUpdateBackups(destDir, staleWorkDirMinAge: TimeSpan.Zero);
+            // Startup cleanup cannot assume a previous upgrade succeeded.
+            var unrelated = Directory.CreateDirectory(Path.Combine(destDir, ".esn-update-user"));
+            UpdateService.CleanupStaleWorkDirectories(destDir, staleWorkDirMinAge: TimeSpan.Zero);
             foreach (var bp in applyResult.BackupPaths)
-                Assert(!File.Exists(bp), $"backup cleaned up: {bp}");
+                Assert(File.Exists(bp), $"unconfirmed backup retained: {bp}");
+            Assert(Directory.Exists(unrelated.FullName), "unrelated directory preserved");
             Assert(!Directory.Exists(applyResult.TempWorkDir), "stale workDir cleaned up");
         }
         finally
@@ -669,6 +686,37 @@ await RunTest("redirect_security_and_limits", async () =>
     }
 });
 
+await RunTest("redirect_manifest_base_and_credentials", async () =>
+{
+    var calls = 0;
+    using var client = new HttpClient(new StubRedirectHandler(request =>
+    {
+        calls++;
+        if (request.RequestUri!.AbsolutePath == "/releases/latest.json")
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                RequestMessage = request,
+                Content = new StringContent(JsonSerializer.Serialize(new
+                {
+                    version = "2.3.0", url = "package.zip", sha256 = new string('a', 64)
+                }))
+            };
+        var redirect = new HttpResponseMessage(HttpStatusCode.Found);
+        redirect.Headers.Location = new Uri("https://updates.example.com/releases/latest.json");
+        return redirect;
+    }));
+    var result = await UpdateService.CheckForUpdateAsync("https://example.com/check", client, "2.2.0");
+    Assert(result.Manifest.ResolvedPackageSource == "https://updates.example.com/releases/package.zip",
+        "relative package uses final manifest origin and directory");
+    client.DefaultRequestHeaders.Add("X-ESNetauth-Token", "synthetic");
+    await AssertThrowsAsync<InvalidOperationException>(
+        () => UpdateService.CheckForUpdateAsync("https://example.com/check", client, "2.2.0"),
+        "credential-bearing request must not be forwarded");
+    Assert(calls == 3, "no redirect hop with credentials");
+    AssertThrows<FormatException>(() => UpdateService.ValidateRemoteUrl(new Uri("https://user@example.com/")),
+        "reject userinfo in update URLs");
+});
+
 // 11. Stream per-read timeout, manifest size cap, download size cap, and cancellation cleanup
 await RunTest("stream_timeout_size_cap_and_cancel", async () =>
 {
@@ -852,7 +900,7 @@ await RunTest("restart_script_static_json_and_ps51_execution", async () =>
             }
 
             // 2) Execute restart.ps1 for real against mismatched StartTime (PID reuse): must finish quickly (<5s),
-            //    delete backupFile & workDir, and NEVER execute injected smart-quote payload!
+            //    the missing replacement must keep the backup. Never execute user-supplied data.
             var sw = Stopwatch.StartNew();
             var runPsi = new ProcessStartInfo
             {
@@ -870,12 +918,13 @@ await RunTest("restart_script_static_json_and_ps51_execution", async () =>
             {
                 await runProc.WaitForExitAsync();
                 sw.Stop();
-                Assert(runProc.ExitCode == 0, $"restart.ps1 PID-reuse case exited with {runProc.ExitCode}");
+                Assert(runProc.ExitCode == 4, $"restart.ps1 PID-reuse case exited with {runProc.ExitCode}");
                 Assert(sw.Elapsed < TimeSpan.FromSeconds(6), $"PID-reuse should exit immediately, took {sw.Elapsed}");
             }
             Assert(!File.Exists(markerFile), "smart-quote injection must NEVER execute");
-            Assert(!File.Exists(backupFile), "backupFile cleaned up by restart.ps1");
-            Assert(!Directory.Exists(workDir), "workDir cleaned up by restart.ps1");
+            Assert(File.Exists(backupFile), "backup preserved when new executable is missing");
+            Assert(File.ReadAllText(Path.Combine(appDir, "update-trace.log")).Contains("[Restart]"), "restart failure logged");
+            UpdateService.CleanupWorkDirectory(workDir);
 
             // 3) Timeout refusal test: wait for OUR REAL PID + REAL StartTime with 1s timeout;
             //    also populate a nested staging/ folder with a read-only file inside hidden workDir2;
@@ -887,16 +936,14 @@ await RunTest("restart_script_static_json_and_ps51_execution", async () =>
             File.WriteAllText(roFile, "dummy-payload");
             File.SetAttributes(roFile, FileAttributes.ReadOnly);
 
-            var launchedFlag = Path.Combine(appDir, "should_not_launch.txt");
-            var targetCmd = Path.Combine(appDir, "dummy_launch.cmd");
-            File.WriteAllText(targetCmd, $"@echo launched > \"{launchedFlag}\"\r\n");
+            var launchedFlag = Path.Combine(appDir, "fallback_launched.txt");
             using var curProc = Process.GetCurrentProcess();
             var (scriptPath2, _) = UpdateService.WriteRestartHelperFiles(
                 workDir: workDir2,
                 currentPid: curProc.Id,
                 startTimeUtcTicks: curProc.StartTime.ToUniversalTime().Ticks,
                 processName: curProc.ProcessName,
-                targetExePath: targetCmd,
+                targetExePath: dummyExe,
                 workingDirectory: appDir,
                 backupFiles: [],
                 timeoutSeconds: 1,
@@ -921,6 +968,25 @@ await RunTest("restart_script_static_json_and_ps51_execution", async () =>
             }
             Assert(!File.Exists(launchedFlag), "must NOT silently launch target when old process did not exit");
             Assert(!Directory.Exists(workDir2), "workDir2 (with hidden/nested/readonly files) cleaned up even on timeout");
+
+            // Process creation alone is insufficient. The same executable first
+            // exits before initialization and then sends the ready acknowledgement.
+            var failureFlag = Path.Combine(appDir, "simulate-init-failure");
+            foreach (var fail in new[] { true, false })
+            {
+                if (fail) File.WriteAllText(failureFlag, "fail");
+                else File.Delete(failureFlag);
+                var wd = UpdateService.CreateSecureWorkDirectory(appDir);
+                var (script, _) = UpdateService.WriteRestartHelperFiles(
+                    wd, curProc.Id, 1000L, "OtherProcess", dummyExe, appDir, [backupFile], 5, false);
+                runPsi.ArgumentList[^1] = script;
+                using var helper = Process.Start(runPsi)!;
+                await helper.WaitForExitAsync();
+                Assert(helper.ExitCode == (fail ? 4 : 0), $"restart confirmation result: {helper.ExitCode}");
+                Assert(File.Exists(backupFile) == fail, "delete backup only on ready acknowledgement");
+                Assert(File.Exists(launchedFlag) == !fail, "child acknowledged only after successful initialization");
+                UpdateService.CleanupWorkDirectory(wd);
+            }
         }
     }
     finally { Directory.Delete(dir, true); }
@@ -1026,7 +1092,7 @@ await RunTest("post_apply_failure_preserves_files_and_fallback", () =>
     var dir = MakeTempDir();
     try
     {
-        // Case A: pre-write succeeds, post-apply WriteRestartHelperFiles throws empty-message FileNotFoundException
+        // Case A: post-apply WriteRestartHelperFiles throws empty-message FileNotFoundException
         var destA = Path.Combine(dir, "appA");
         var workA = Path.Combine(destA, ".esn-update-caseA");
         var stageA = Path.Combine(workA, "staging");
@@ -1037,22 +1103,18 @@ await RunTest("post_apply_failure_preserves_files_and_fallback", () =>
         File.WriteAllText(Path.Combine(stageA, "ESNetauth_Pro.exe"), "new-exe-A");
         File.WriteAllText(Path.Combine(stageA, "ESNetauthProHost.dll"), "new-dll-A");
 
-        var callCountA = 0;
         var preparedA = new PreparedUpdate("2.3.0", destA, workA, stageA);
         var resA = UpdateService.ApplyPreparedUpdate(
             preparedA,
             writeRestartHelperOverride: (wd, pid, ticks, name, exe, runDir, backups, timeout, dialog) =>
             {
-                callCountA++;
-                if (callCountA == 1)
-                    return UpdateService.WriteRestartHelperFiles(wd, pid, ticks, name, exe, runDir, backups, timeout, dialog);
                 throw new FileNotFoundException(string.Empty, "SimulatedLazyAssembly");
             });
 
         Assert(File.ReadAllText(Path.Combine(destA, "ESNetauth_Pro.exe")) == "new-exe-A", "Case A: new exe preserved");
         Assert(File.ReadAllText(Path.Combine(destA, "ESNetauthProHost.dll")) == "new-dll-A", "Case A: new dll preserved");
         Assert(resA.ReplacedFiles.Count == 2, "Case A: 2 replaced files reported");
-        Assert(resA.HasRestartHelperFiles, "Case A: reused pre-written restart helper files");
+        Assert(!resA.HasRestartHelperFiles, "Case A: no stale restart helper files");
         Assert(!string.IsNullOrWhiteSpace(resA.PostApplyWarning) &&
                resA.PostApplyWarning.Contains("FileNotFoundException", StringComparison.Ordinal),
             $"Case A: warning includes exception type: {resA.PostApplyWarning}");
@@ -1060,7 +1122,7 @@ await RunTest("post_apply_failure_preserves_files_and_fallback", () =>
         Assert(traceA.Contains("[WriteRestartHelperFiles]", StringComparison.Ordinal), "Case A: trace records failing step");
         Assert(traceA.Contains("SimulatedLazyAssembly", StringComparison.Ordinal), "Case A: trace records FileName");
 
-        // Case B: both pre-write and post-write fail -> replaced files still preserved, HasRestartHelperFiles == false
+        // Case B: restart helper write fails -> replaced files still preserved, HasRestartHelperFiles == false
         var destB = Path.Combine(dir, "appB");
         var workB = Path.Combine(destB, ".esn-update-caseB");
         var stageB = Path.Combine(workB, "staging");
@@ -1132,29 +1194,78 @@ await RunTest("fallback_restart_helper_ps51_and_execution", async () =>
             Directory.CreateDirectory(appDir);
             var cleanupDir = UpdateService.CreateSecureWorkDirectory(appDir);
             var marker = Path.Combine(appDir, "fallback_launched.txt");
-            var targetCmd = Path.Combine(appDir, "launch_target.cmd");
-            File.WriteAllText(targetCmd, $"@echo ok > \"{marker}\"\r\n");
+            var backup = Path.Combine(appDir, "app.exe.old-upd-verified");
+            var other = Path.Combine(appDir, "app.exe.old-upd-previous");
+            File.WriteAllText(backup, "old");
+            File.WriteAllText(other, "unconfirmed");
 
             UpdateService.LaunchFallbackRestartHelper(
                 waitPid: Environment.ProcessId,
                 startTimeUtcTicks: 1000L, // mismatched -> does not wait
                 processName: "DifferentProcess",
-                targetExePath: targetCmd,
+                targetExePath: dummyExe,
                 workingDirectory: appDir,
                 cleanupDir: cleanupDir,
                 timeoutSeconds: 10,
-                showDialogOnTimeout: false);
+                showDialogOnTimeout: false,
+                backupFiles: [backup]);
 
-            var deadline = DateTime.UtcNow.AddSeconds(8);
+            var deadline = DateTime.UtcNow.AddSeconds(15);
             while (DateTime.UtcNow < deadline && (!File.Exists(marker) || Directory.Exists(cleanupDir)))
             {
                 await Task.Delay(150);
             }
             Assert(File.Exists(marker), "fallback helper launched target");
             Assert(!Directory.Exists(cleanupDir), "fallback helper cleaned up workDir");
+            Assert(!File.Exists(backup) && File.Exists(other), "only confirmed backup removed");
         }
     }
     finally { Directory.Delete(dir, true); }
+});
+
+await RunTest("host_api_requires_binding_on_every_request", async () =>
+{
+    var binding = (Port: 0, Token: "");
+    int calls = 0, observedPort = 0;
+    using var client = new HttpClient(new HostApiHandler(new StubRedirectHandler(request =>
+    {
+        var uri = request.RequestUri!;
+        Assert(uri.Host == "127.0.0.1" && uri.Port == binding.Port, "only use current host");
+        Assert(uri.PathAndQuery == "/api/status/sys?q=1", "preserve api path and query");
+        Assert(request.Headers.GetValues("X-ESNetauth-Token").Single() == binding.Token, "use current token");
+        calls++;
+        return new HttpResponseMessage(HttpStatusCode.OK);
+    }), () => binding, p => observedPort = p));
+    foreach (var next in new[] { (0, ""), (5001, "one"), (5002, "two"), (5002, ""), (0, "expired") })
+    {
+        binding = next;
+        try
+        {
+            using var result = await client.GetAsync("http://127.0.0.1:8080/api/status/sys?q=1");
+            Assert(observedPort == binding.Port, "port reported to GUI");
+        }
+        catch (InvalidOperationException) when (binding.Port == 0 || binding.Token == "") { }
+    }
+    Assert(calls == 2, "no requests before host starts or after it stops");
+});
+
+await RunTest("proxy_poll_retries_only_status_until_deadline", async () =>
+{
+    using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+    int reads = 0;
+    var result = await ProxyJobPoller.WaitAsync(9, _ => ++reads switch
+    {
+        1 => throw new TaskCanceledException("single status GET timed out"),
+        2 => Task.FromResult("""{"job_id":9,"pending":true}"""),
+        _ => Task.FromResult("""{"job_id":9,"pending":false,"error":"","result":{"node":19}}""")
+    }, deadline.Token);
+    Assert(reads == 3 && result == """{"node":19}""", "return only completed matching result");
+    await AssertThrowsAsync<InvalidOperationException>(() => ProxyJobPoller.WaitAsync(9,
+        _ => Task.FromResult("""{"job_id":10,"pending":true}"""), deadline.Token),
+        "never consume another job");
+    deadline.Cancel();
+    await AssertThrowsAsync<OperationCanceledException>(() => ProxyJobPoller.WaitAsync(9,
+        _ => throw new Exception("cancelled poll should not run"), deadline.Token), "stop on overall cancellation");
 });
 
 Console.WriteLine($"UpdaterTests finished: {passed} passed, {failed} failed.");

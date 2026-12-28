@@ -1,9 +1,9 @@
 using System.Collections.ObjectModel;
 using System.Net.Http;
 using System.Text;
+using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Interactivity;
-using Avalonia.Media;
 using Avalonia.Platform.Storage;
 using Avalonia.Threading;
 using ESNetauthPro.Gui.Models;
@@ -20,13 +20,6 @@ public partial class SettingsView : UserControl
     private const int MaxPortalBytes = 255;
     private const int MaxMscgipBytes = 63;
     private const int MaxLogDirBytes = 1023;
-
-    private static readonly IBrush GreenFg = new SolidColorBrush(Color.Parse("#16A34A"));
-    private static readonly IBrush AmberFg = new SolidColorBrush(Color.Parse("#D97706"));
-    private static readonly IBrush RedFg = new SolidColorBrush(Color.Parse("#DC2626"));
-    private static readonly IBrush PrimaryFg = new SolidColorBrush(Color.Parse("#2563EB"));
-    private static readonly IBrush SuccessTextFg = new SolidColorBrush(Color.Parse("#15803D"));
-    private static readonly IBrush ErrorTextFg = new SolidColorBrush(Color.Parse("#B91C1C"));
 
     private sealed record AccountSnapshot(
         string Id,
@@ -57,6 +50,8 @@ public partial class SettingsView : UserControl
     private CancellationToken _appCt;
 
     private UpdateManifest? _pendingUpdateManifest;
+    private string? _checkedUpdateUrl;
+    private bool _hostAvailable;
     private CancellationTokenSource? _updateOpCts;
     private bool _isUpdating;
     private bool _updateAppliedPendingExit;
@@ -72,21 +67,107 @@ public partial class SettingsView : UserControl
     private bool _isRefreshing;
     private bool _isSaving;
     private bool _isSyncingEditor;
-    private bool _isSyncingSessions;
-    private bool _isApplyingSessions;
     private bool _isSyncingDesktopPrefs;
-    private string? _lastChangedAuthNic;
-    private string _pendingSwapNotice = string.Empty;
+    private string? _lastSavedUpdateUrl;
+    private bool _syncingLinks;
+    private bool _savingLinks;
+    private LinksSnapshot? _links;
+    private ConfigV2ResponseDto? _config;
+    public event Action<ConfigV2ResponseDto>? ConfigLoaded;
+
+    private void OnTab(object? sender, RoutedEventArgs e)
+    {
+        if (sender is Button { Tag: string tag } && int.TryParse(tag, out var index)) SelectPage(index);
+    }
+
+    private void SelectPage(int index)
+    {
+        Button[] tabs = [Tab0, Tab1, Tab2, Tab3];
+        Control[] pages = [Page0, Page1, Page2, Page3];
+        for (var i = 0; i < tabs.Length; i++)
+        {
+            tabs[i].Classes.Set("active", i == index);
+            pages[i].IsVisible = i == index;
+        }
+        SaveActions.IsVisible = index is 0 or 2;
+        PageScroll.Offset = default;
+        FeedbackBanner.IsVisible = false;
+    }
+
+    public void OpenAdapters() => SelectPage(1);
+
+    public void UpdateLinks(LinksSnapshot? links)
+    {
+        _links = links;
+        _syncingLinks = true;
+        try
+        {
+            Virtual.IsChecked = links?.ShowVirtual == true;
+            WeightMode.SelectedIndex = links?.WeightMode == "manual" ? 1 : 0;
+            Adapters.Update(links, _config);
+            UpdateEditorAvailability();
+        }
+        finally { _syncingLinks = false; }
+    }
+
+    private async Task SaveOptionsAsync(LinkPatch patch)
+    {
+        _savingLinks = true;
+        UpdateEditorAvailability();
+        try { await Adapters.SaveAsync(patch); }
+        finally { _savingLinks = false; UpdateLinks(_links); }
+    }
+
+    private async void OnVirtual(object? sender, RoutedEventArgs e)
+    {
+        if (_syncingLinks || _savingLinks || _links is null) return;
+        await SaveOptionsAsync(new LinkPatch { Revision = _links.Revision, ShowVirtual = Virtual.IsChecked == true });
+    }
+
+    private async void OnWeightMode(object? sender, SelectionChangedEventArgs e)
+    {
+        if (_syncingLinks || _savingLinks || _links is null || WeightMode.SelectedIndex < 0) return;
+        await SaveOptionsAsync(new LinkPatch { Revision = _links.Revision, WeightMode = WeightMode.SelectedIndex == 1 ? "manual" : "auto" });
+    }
+
+    public async Task ChangeAutoAuthAsync(bool enabled)
+    {
+        if (!_hostAvailable || _api is null || _config is null || _isRefreshing || _isSaving)
+            throw new InvalidOperationException("请等待账号设置加载完成。");
+        if (_isDirty || ComputeIsDirty())
+            throw new InvalidOperationException("请先在设置中保存或重新加载未提交的修改。");
+        _isSaving = true;
+        UpdateEditorAvailability();
+        try
+        {
+            var saved = await _api.PatchAutoAuthAsync(_revision, _selectedAccountId, enabled, _appCt);
+            TryApplyConfigToUi(saved);
+            await _api.ApplyConfigsAsync(_appCt);
+            var deadline = DateTimeOffset.UtcNow.AddSeconds(Math.Clamp((double)_loadedOpTimeout + 5, 10, 45));
+            while (DateTimeOffset.UtcNow < deadline)
+            {
+                var sys = await _api.GetSysStatusAsync(TimeSpan.FromSeconds(3), _appCt);
+                if (sys.ActiveRevision == saved.Revision && !sys.RestartPending) return;
+                if (!sys.ApplyPending) break;
+                await Task.Delay(300, _appCt);
+            }
+            throw new InvalidOperationException("自动认证设置已保存，尚未确认生效。请在设置中检查并重新应用。");
+        }
+        finally
+        {
+            _isSaving = false;
+            UpdateEditorAvailability();
+        }
+    }
 
     public SettingsView()
     {
         InitializeComponent();
         _isInitialized = true;
         AccountsItemsControl.ItemsSource = _accounts;
-        UpdateSessionSummaryPill();
         UpdateAutoAuthVisualState();
         UpdateCurrentVersionText.Text = $"当前版本：v{UpdateService.GetCurrentAppVersion()}";
-        LoadDesktopPreferencesToUi();
+        UpdateEditorAvailability();
         GuiSettingsService.SettingsChanged += OnExternalGuiSettingsChanged;
         DetachedFromVisualTree += (_, _) => GuiSettingsService.SettingsChanged -= OnExternalGuiSettingsChanged;
     }
@@ -103,6 +184,24 @@ public partial class SettingsView : UserControl
         _markUserMutation = markUserMutation;
         _appCt = appCt;
         _requestUpdateRestartAsync = requestUpdateRestartAsync;
+        Adapters.Initialize(api, refreshStatusRequested, markUserMutation, appCt, ShowFeedback);
+        LoadDesktopPreferencesToUi();
+    }
+
+    public void SetHostAvailable(bool available)
+    {
+        _hostAvailable = available;
+        UpdateEditorAvailability();
+    }
+
+    private void UpdateEditorAvailability()
+    {
+        var available = _hostAvailable && !_isRefreshing && !_isSaving;
+        BtnReloadConfig.IsEnabled = available;
+        AdapterOptions.IsEnabled = available && !_savingLinks && _links?.Pending == false;
+        Adapters.IsEnabled = available;
+        ServiceEditor.IsEnabled = available && _hasLoadedConfig;
+        GlobalEditor.IsEnabled = AccountsEditor.IsEnabled = BtnSaveApply.IsEnabled = available && _hasLoadedConfig;
     }
 
     public Task RefreshIfNeededAsync()
@@ -114,11 +213,11 @@ public partial class SettingsView : UserControl
 
     public async Task RefreshAsync()
     {
-        if (_api is null || _isRefreshing || _isSaving || _isApplyingSessions || _appCt.IsCancellationRequested)
+        if (!_hostAvailable || _api is null || _isRefreshing || _isSaving || _appCt.IsCancellationRequested)
             return;
 
         _isRefreshing = true;
-        BtnReloadConfig.IsEnabled = false;
+        UpdateEditorAvailability();
         try
         {
             var (cfg, _) = await _api.GetConfigV2Async(_appCt);
@@ -127,21 +226,6 @@ public partial class SettingsView : UserControl
 
             if (!TryApplyConfigToUi(cfg))
                 return;
-
-            try
-            {
-                var sessions = await _api.GetSessionsConfigAsync(_appCt);
-                if (!_appCt.IsCancellationRequested)
-                    ApplySessionsConfigToUi(sessions);
-            }
-            catch (OperationCanceledException) when (_appCt.IsCancellationRequested)
-            {
-                return;
-            }
-            catch
-            {
-                // Keep existing sessions UI state if endpoint temporarily unavailable
-            }
 
             LoadDesktopPreferencesToUi();
             ShowFeedback(string.Empty, false);
@@ -163,7 +247,7 @@ public partial class SettingsView : UserControl
         finally
         {
             _isRefreshing = false;
-            BtnReloadConfig.IsEnabled = !_isSaving && !_isApplyingSessions;
+            UpdateEditorAvailability();
         }
     }
 
@@ -226,6 +310,7 @@ public partial class SettingsView : UserControl
         _isSyncingEditor = true;
         try
         {
+            _config = resp;
             _hasLoadedConfig = true;
             _revision = resp.Revision;
             ConfigRevisionText.Text = $"修订号 #{_revision}";
@@ -291,6 +376,9 @@ public partial class SettingsView : UserControl
                     a.PortalPortText,
                     a.Mscgip)).ToList());
             SetDirty(false);
+            EditPanel.IsVisible = !dtoList.Any(x => x.Username.Length > 0);
+            Adapters.Update(_links, resp);
+            ConfigLoaded?.Invoke(resp);
         }
         finally
         {
@@ -307,6 +395,8 @@ public partial class SettingsView : UserControl
         try
         {
             SetEditingAccountCore(account);
+            EditPanel.IsVisible = true;
+            Avalonia.Threading.Dispatcher.UIThread.Post(() => EditPanel.BringIntoView());
         }
         finally
         {
@@ -338,25 +428,27 @@ public partial class SettingsView : UserControl
         BtnSetSelectedAccount.Content = account.IsSelectedForAuth ? "已是当前账号" : "设为当前账号";
         BtnDeleteAccount.IsEnabled = _accounts.Count > 1;
 
+        foreach (var style in new[] { "problem", "good", "warning", "info" })
+            AccPasswordStatusText.Classes.Set(style, false);
         if (account.ClearPassword)
         {
             AccPasswordStatusText.Text = "保存时将清除原密码";
-            AccPasswordStatusText.Foreground = RedFg;
+            AccPasswordStatusText.Classes.Set("problem", true);
         }
         else if (!string.IsNullOrEmpty(account.NewPassword))
         {
             AccPasswordStatusText.Text = "保存时将更新为新密码";
-            AccPasswordStatusText.Foreground = PrimaryFg;
+            AccPasswordStatusText.Classes.Set("info", true);
         }
         else if (account.PasswordSet)
         {
             AccPasswordStatusText.Text = "已设置密码（留空保持不变）";
-            AccPasswordStatusText.Foreground = GreenFg;
+            AccPasswordStatusText.Classes.Set("good", true);
         }
         else
         {
             AccPasswordStatusText.Text = "未设置密码";
-            AccPasswordStatusText.Foreground = AmberFg;
+            AccPasswordStatusText.Classes.Set("warning", true);
         }
     }
 
@@ -369,10 +461,17 @@ public partial class SettingsView : UserControl
             return;
         }
 
-        SelectedAccountPillText.Text = string.IsNullOrWhiteSpace(selected.Username)
-            ? $"当前认证账号：{selected.Id}"
-            : $"当前认证账号：{selected.Username} ({selected.Id})";
+        SelectedAccountPillText.Text = $"默认账号  {LinkPresentation.Mask(selected.Username)}";
+        PortalInfo.Text = $"{selected.Portal} · 端口 {selected.PortalPortText}";
     }
+
+    private void OnEditDefault(object? sender, RoutedEventArgs e)
+    {
+        var account = _accounts.FirstOrDefault(x => x.Id == _selectedAccountId);
+        if (account is not null) SetEditingAccount(account);
+    }
+
+    private void OnHideEdit(object? sender, RoutedEventArgs e) => EditPanel.IsVisible = false;
 
     private void SetSelectedAccountForAuth(string accountId)
     {
@@ -402,7 +501,6 @@ public partial class SettingsView : UserControl
 
         FeedbackBanner.Classes.Set("banner-error", isError);
         FeedbackBanner.Classes.Set("banner-success", !isError);
-        FeedbackText.Foreground = isError ? ErrorTextFg : SuccessTextFg;
         FeedbackText.Text = message;
         FeedbackBanner.IsVisible = true;
     }
@@ -430,7 +528,7 @@ public partial class SettingsView : UserControl
 
     private void OnExternalGuiSettingsChanged(GuiSettings updated)
     {
-        Dispatcher.UIThread.Post(() => ApplyGuiSettingsToUi(updated));
+        Dispatcher.UIThread.Post(() => ApplyGuiSettingsToUi(updated, checkStartup: false));
     }
 
     private void LoadDesktopPreferencesToUi()
@@ -439,7 +537,7 @@ public partial class SettingsView : UserControl
         ApplyGuiSettingsToUi(settings);
     }
 
-    private void ApplyGuiSettingsToUi(GuiSettings settings)
+    private void ApplyGuiSettingsToUi(GuiSettings settings, bool checkStartup = true)
     {
         if (!_isInitialized || CheckAutoStart is null || CheckStartMinimized is null || ComboCloseBehavior is null)
             return;
@@ -447,7 +545,7 @@ public partial class SettingsView : UserControl
         _isSyncingDesktopPrefs = true;
         try
         {
-            CheckAutoStart.IsChecked = GuiSettingsService.IsAutoStartEnabled();
+            if (checkStartup) CheckAutoStart.IsChecked = GuiSettingsService.IsAutoStartEnabled();
             CheckStartMinimized.IsChecked = settings.StartMinimizedToTray;
             ComboCloseBehavior.SelectedIndex = GuiSettings.NormalizeCloseBehavior(settings.CloseBehavior) switch
             {
@@ -455,10 +553,11 @@ public partial class SettingsView : UserControl
                 GuiSettings.CloseExit => 2,
                 _ => 0
             };
-            if (TxtUpdateUrl is not null && !TxtUpdateUrl.IsFocused)
-            {
+            // An appearance or tray preference change must not discard a pending update URL.
+            if (!_isUpdating && TxtUpdateUrl is not null && !TxtUpdateUrl.IsFocused &&
+                (_lastSavedUpdateUrl is null || TxtUpdateUrl.Text == _lastSavedUpdateUrl))
                 TxtUpdateUrl.Text = settings.UpdateUrl;
-            }
+            _lastSavedUpdateUrl = settings.UpdateUrl;
         }
         finally
         {
@@ -514,9 +613,9 @@ public partial class SettingsView : UserControl
         }
 
         UpdateStatusText.Text = message;
-        UpdateStatusText.Foreground = isError
-            ? ErrorTextFg
-            : (isSuccess ? SuccessTextFg : PrimaryFg);
+        UpdateStatusText.Classes.Set("problem", isError);
+        UpdateStatusText.Classes.Set("good", !isError && isSuccess);
+        UpdateStatusText.Classes.Set("info", !isError && !isSuccess);
     }
 
     private void ShowUpdateManifestDetails(UpdateCheckResult result)
@@ -535,11 +634,28 @@ public partial class SettingsView : UserControl
         UpdateInfoSubcard.IsVisible = true;
     }
 
+    private void OnUpdateSourceChanged(object? sender, TextChangedEventArgs e)
+    {
+        if (!_isInitialized || _pendingUpdateManifest is null || _isUpdating) return;
+        if (!string.Equals(_checkedUpdateUrl, TxtUpdateUrl.Text?.Trim(), StringComparison.Ordinal))
+            InvalidateUpdateCheck();
+    }
+
+    private void InvalidateUpdateCheck()
+    {
+        _pendingUpdateManifest = null;
+        _checkedUpdateUrl = null;
+        BtnApplyUpdate.IsEnabled = false;
+        UpdateInfoSubcard.IsVisible = false;
+        SetUpdateStatus("更新源已变更，请重新检查更新。");
+    }
+
     private void OnSaveUpdateUrlClick(object? sender, RoutedEventArgs e)
     {
         if (_isUpdating)
             return;
 
+        InvalidateUpdateCheck();
         var rawUrl = (TxtUpdateUrl.Text ?? string.Empty).Trim();
         var settings = GuiSettingsService.Load();
         settings.UpdateUrl = rawUrl;
@@ -629,6 +745,7 @@ public partial class SettingsView : UserControl
     private async Task RunCheckUpdateAsync(string manifestSource)
     {
         _pendingUpdateManifest = null;
+        _checkedUpdateUrl = TxtUpdateUrl.Text?.Trim();
         UpdateInfoSubcard.IsVisible = false;
         using var opCts = CancellationTokenSource.CreateLinkedTokenSource(_appCt);
         _updateOpCts = opCts;
@@ -641,6 +758,11 @@ public partial class SettingsView : UserControl
             if (_appCt.IsCancellationRequested)
                 return;
 
+            if (!string.Equals(_checkedUpdateUrl, TxtUpdateUrl.Text?.Trim(), StringComparison.Ordinal))
+            {
+                InvalidateUpdateCheck();
+                return;
+            }
             ShowUpdateManifestDetails(result);
 
             if (result.UpdateAvailable)
@@ -686,7 +808,14 @@ public partial class SettingsView : UserControl
         if (_isUpdating || _pendingUpdateManifest is null || _appCt.IsCancellationRequested)
             return;
 
+        if (!string.Equals(_checkedUpdateUrl, TxtUpdateUrl.Text?.Trim(), StringComparison.Ordinal))
+        {
+            InvalidateUpdateCheck();
+            return;
+        }
+
         var manifest = _pendingUpdateManifest;
+        if (!await Confirm.AskAsync(this, "安装更新", $"将停止代理并注销各网卡会话，更新至 v{manifest.Version} 后重启程序。", "继续更新")) return;
         var destDir = AppContext.BaseDirectory;
         if (string.IsNullOrWhiteSpace(destDir) || !Directory.Exists(destDir))
         {
@@ -721,10 +850,10 @@ public partial class SettingsView : UserControl
                 ct: opCts.Token);
 
             progressStopped = true;
-            if (_appCt.IsCancellationRequested)
+            if (opCts.IsCancellationRequested)
             {
                 UpdateService.CleanupWorkDirectory(prepared.WorkDir);
-                return;
+                opCts.Token.ThrowIfCancellationRequested();
             }
 
             // Phase 2: Disable cancel; stop proxy/mihomo/host cleanly FIRST, then replace files & launch restart helper
@@ -758,10 +887,8 @@ public partial class SettingsView : UserControl
             }
             else
             {
-                var applyResult = await Task.Run(() => UpdateService.ApplyPreparedUpdate(prepared));
-                _updateAppliedPendingExit = true;
-                _pendingUpdateManifest = null;
-                UpdateService.LaunchRestartHelperForResult(applyResult);
+                UpdateService.CleanupWorkDirectory(prepared.WorkDir);
+                throw new InvalidOperationException("无法确认核心退出，已中止更新。");
             }
         }
         catch (OperationCanceledException) when (_appCt.IsCancellationRequested)
@@ -791,7 +918,7 @@ public partial class SettingsView : UserControl
 
     private void OnAutoStartChanged(object? sender, RoutedEventArgs e)
     {
-        if (!_isInitialized || _isSyncingDesktopPrefs || CheckAutoStart is null)
+        if (_api is null || !_isInitialized || _isSyncingDesktopPrefs || CheckAutoStart is null)
             return;
 
         var enable = CheckAutoStart.IsChecked == true;
@@ -827,7 +954,7 @@ public partial class SettingsView : UserControl
 
     private void OnStartMinimizedChanged(object? sender, RoutedEventArgs e)
     {
-        if (!_isInitialized || _isSyncingDesktopPrefs || CheckStartMinimized is null)
+        if (_api is null || !_isInitialized || _isSyncingDesktopPrefs || CheckStartMinimized is null)
             return;
 
         var settings = GuiSettingsService.Load();
@@ -840,7 +967,7 @@ public partial class SettingsView : UserControl
 
     private void OnCloseBehaviorChanged(object? sender, SelectionChangedEventArgs e)
     {
-        if (!_isInitialized || _isSyncingDesktopPrefs || ComboCloseBehavior is null)
+        if (_api is null || !_isInitialized || _isSyncingDesktopPrefs || ComboCloseBehavior is null)
             return;
         if (ComboCloseBehavior.SelectedItem is not ComboBoxItem { Tag: string mode })
             return;
@@ -863,245 +990,9 @@ public partial class SettingsView : UserControl
         }
     }
 
-    private void ApplySessionsConfigToUi(SessionsConfigDto cfg)
-    {
-        _isSyncingSessions = true;
-        try
-        {
-            var mainIsWifi = string.Equals(cfg.MainNic, "wifi", StringComparison.OrdinalIgnoreCase);
-            var ethIsMobile = string.Equals(cfg.Auth?.Ethernet, "mobile", StringComparison.OrdinalIgnoreCase);
-            var wifiIsMobile = string.Equals(cfg.Auth?.Wifi, "mobile", StringComparison.OrdinalIgnoreCase);
-
-            ComboMainNic.SelectedIndex = mainIsWifi ? 1 : 0;
-            ComboAuthEth.SelectedIndex = ethIsMobile ? 1 : 0;
-            ComboAuthWifi.SelectedIndex = wifiIsMobile ? 1 : 0;
-            _lastChangedAuthNic = null;
-            _pendingSwapNotice = string.Empty;
-            ShowSessionSwapNotice(string.Empty);
-            UpdateSessionSummaryPill();
-        }
-        finally
-        {
-            _isSyncingSessions = false;
-        }
-    }
-
-    private void UpdateSessionSummaryPill()
-    {
-        if (!_isInitialized ||
-            ComboMainNic is null ||
-            ComboAuthEth is null ||
-            ComboAuthWifi is null ||
-            SessionSummaryPillText is null)
-            return;
-
-        var mainIsWifi = ComboMainNic.SelectedIndex == 1;
-        var ethAuth = ComboAuthEth.SelectedIndex == 1 ? "移动端" : "Windows 端";
-        var wifiAuth = ComboAuthWifi.SelectedIndex == 1 ? "移动端" : "Windows 端";
-        SessionSummaryPillText.Text = mainIsWifi
-            ? $"主会话：Wi‑Fi ({wifiAuth}) · 副会话：以太网 ({ethAuth})"
-            : $"主会话：以太网 ({ethAuth}) · 副会话：Wi‑Fi ({wifiAuth})";
-    }
-
-    private void ShowSessionSwapNotice(string message)
-    {
-        if (!_isInitialized || SessionSwapBanner is null || SessionSwapText is null)
-            return;
-
-        if (string.IsNullOrWhiteSpace(message))
-        {
-            SessionSwapBanner.IsVisible = false;
-            return;
-        }
-
-        SessionSwapText.Text = message;
-        SessionSwapBanner.IsVisible = true;
-    }
-
-    private void OnSessionMainNicChanged(object? sender, SelectionChangedEventArgs e)
-    {
-        if (!_isInitialized || _isSyncingSessions)
-            return;
-        UpdateSessionSummaryPill();
-    }
-
-    private void OnSessionAuthEthChanged(object? sender, SelectionChangedEventArgs e)
-    {
-        if (!_isInitialized || _isSyncingSessions || ComboAuthEth is null || ComboAuthWifi is null)
-            return;
-
-        _lastChangedAuthNic = "ethernet";
-        if (ComboAuthEth.SelectedIndex == ComboAuthWifi.SelectedIndex)
-        {
-            _isSyncingSessions = true;
-            try
-            {
-                ComboAuthWifi.SelectedIndex = ComboAuthEth.SelectedIndex == 0 ? 1 : 0;
-            }
-            finally
-            {
-                _isSyncingSessions = false;
-            }
-
-            var ethName = ComboAuthEth.SelectedIndex == 1 ? "移动端" : "Windows 端";
-            var wifiName = ComboAuthWifi.SelectedIndex == 1 ? "移动端" : "Windows 端";
-            _pendingSwapNotice = $"已自动交换认证方式：以太网 → {ethName}，Wi‑Fi → {wifiName}";
-            ShowSessionSwapNotice($"{_pendingSwapNotice}（点击“应用会话分配”生效）");
-        }
-        else
-        {
-            _pendingSwapNotice = string.Empty;
-            ShowSessionSwapNotice(string.Empty);
-        }
-
-        UpdateSessionSummaryPill();
-    }
-
-    private void OnSessionAuthWifiChanged(object? sender, SelectionChangedEventArgs e)
-    {
-        if (!_isInitialized || _isSyncingSessions || ComboAuthEth is null || ComboAuthWifi is null)
-            return;
-
-        _lastChangedAuthNic = "wifi";
-        if (ComboAuthWifi.SelectedIndex == ComboAuthEth.SelectedIndex)
-        {
-            _isSyncingSessions = true;
-            try
-            {
-                ComboAuthEth.SelectedIndex = ComboAuthWifi.SelectedIndex == 0 ? 1 : 0;
-            }
-            finally
-            {
-                _isSyncingSessions = false;
-            }
-
-            var ethName = ComboAuthEth.SelectedIndex == 1 ? "移动端" : "Windows 端";
-            var wifiName = ComboAuthWifi.SelectedIndex == 1 ? "移动端" : "Windows 端";
-            _pendingSwapNotice = $"已自动交换认证方式：以太网 → {ethName}，Wi‑Fi → {wifiName}";
-            ShowSessionSwapNotice($"{_pendingSwapNotice}（点击“应用会话分配”生效）");
-        }
-        else
-        {
-            _pendingSwapNotice = string.Empty;
-            ShowSessionSwapNotice(string.Empty);
-        }
-
-        UpdateSessionSummaryPill();
-    }
-
-    private async void OnApplySessionsClick(object? sender, RoutedEventArgs e)
-    {
-        if (_api is null || _isApplyingSessions || _appCt.IsCancellationRequested)
-            return;
-
-        var mainNic = ComboMainNic.SelectedIndex == 1 ? "wifi" : "ethernet";
-        var authEth = ComboAuthEth.SelectedIndex == 1 ? "mobile" : "windows";
-        var authWifi = ComboAuthWifi.SelectedIndex == 1 ? "mobile" : "windows";
-        var localSwap = _pendingSwapNotice;
-        var changedNic = _lastChangedAuthNic;
-
-        _isApplyingSessions = true;
-        BtnApplySessions.IsEnabled = false;
-        BtnReloadConfig.IsEnabled = false;
-        ComboMainNic.IsEnabled = false;
-        ComboAuthEth.IsEnabled = false;
-        ComboAuthWifi.IsEnabled = false;
-        BtnApplySessions.Content = "应用中…";
-        try
-        {
-            ShowFeedback(string.Empty, false);
-            _markUserMutation?.Invoke();
-
-            var resp = await _api.UpdateSessionsConfigAsync(
-                mainNic: mainNic,
-                authEthernet: authEth,
-                authWifi: authWifi,
-                changedNic: changedNic,
-                ct: _appCt);
-
-            ApplySessionsConfigToUi(resp);
-
-            var effectiveSwapMessage = resp.Swapped && !string.IsNullOrWhiteSpace(resp.SwapMessage)
-                ? resp.SwapMessage
-                : localSwap;
-
-            if (!string.IsNullOrWhiteSpace(effectiveSwapMessage))
-                ShowSessionSwapNotice(effectiveSwapMessage);
-            else
-                ShowSessionSwapNotice(string.Empty);
-
-            if (!resp.Changed)
-            {
-                ShowFeedback("会话分配未发生变化", false);
-                return;
-            }
-
-            BtnApplySessions.Content = "正在注销并重连…";
-            var finalState = resp;
-            var deadline = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(25);
-            while (finalState.ReinitPending && DateTimeOffset.UtcNow < deadline)
-            {
-                await Task.Delay(300, _appCt);
-                try
-                {
-                    finalState = await _api.GetSessionsConfigAsync(_appCt);
-                }
-                catch (OperationCanceledException) when (_appCt.IsCancellationRequested)
-                {
-                    throw;
-                }
-                catch
-                {
-                    // Transient timeout/connection drop while mihomo restarts; keep polling until deadline
-                }
-            }
-
-            ApplySessionsConfigToUi(finalState);
-            if (!string.IsNullOrWhiteSpace(effectiveSwapMessage))
-                ShowSessionSwapNotice(effectiveSwapMessage);
-            _markUserMutation?.Invoke();
-
-            if (!string.IsNullOrWhiteSpace(finalState.LastError))
-            {
-                ShowFeedback($"会话分配已保存，但重新初始化/认证存在提示：{finalState.LastError}", true);
-            }
-            else if (finalState.ReinitPending)
-            {
-                ShowFeedback("会话分配已保存，核心仍在完成重新认证，请稍后查看概览状态或日志。", true);
-            }
-            else
-            {
-                var summary = !string.IsNullOrWhiteSpace(effectiveSwapMessage)
-                    ? $"{effectiveSwapMessage}；已注销旧会话并触发重新认证"
-                    : "会话分配已生效，已注销旧会话并触发重新认证";
-                ShowFeedback(summary, false);
-            }
-
-            if (_refreshStatusRequested is not null)
-                await _refreshStatusRequested();
-        }
-        catch (OperationCanceledException) when (_appCt.IsCancellationRequested)
-        {
-            return;
-        }
-        catch (Exception ex)
-        {
-            ShowFeedback($"应用会话分配失败：{ex.Message}", true);
-        }
-        finally
-        {
-            _isApplyingSessions = false;
-            BtnApplySessions.Content = "应用会话分配";
-            BtnApplySessions.IsEnabled = true;
-            ComboMainNic.IsEnabled = true;
-            ComboAuthEth.IsEnabled = true;
-            ComboAuthWifi.IsEnabled = true;
-            BtnReloadConfig.IsEnabled = !_isRefreshing && !_isSaving;
-        }
-    }
-
     private async void OnReloadClick(object? sender, RoutedEventArgs e)
     {
+        if (_isDirty && !await Confirm.AskAsync(this, "重新加载设置", "未保存的修改将丢失。", "重新加载")) return;
         ShowFeedback(string.Empty, false);
         await RefreshAsync();
     }
@@ -1164,9 +1055,10 @@ public partial class SettingsView : UserControl
         SetSelectedAccountForAuth(_editingAccount.Id);
     }
 
-    private void OnDeleteAccountClick(object? sender, RoutedEventArgs e)
+    private async void OnDeleteAccountClick(object? sender, RoutedEventArgs e)
     {
-        if (_editingAccount is null)
+        var target = sender is Button { Tag: string id } ? _accounts.FirstOrDefault(a => a.Id == id) : _editingAccount;
+        if (target is null)
             return;
 
         if (_accounts.Count <= 1)
@@ -1175,15 +1067,22 @@ public partial class SettingsView : UserControl
             return;
         }
 
-        var idx = _accounts.IndexOf(_editingAccount);
-        var removedId = _editingAccount.Id;
-        _accounts.Remove(_editingAccount);
+        if (!await Confirm.AskAsync(this, "删除认证账号",
+            $"确定删除 {target.DisplayTitle}？保存后相关网卡需重新选择账号。", "删除")) return;
+        var idx = _accounts.IndexOf(target);
+        if (idx < 0) return;
+        var removedId = target.Id;
+        _accounts.Remove(target);
 
         if (string.Equals(_selectedAccountId, removedId, StringComparison.Ordinal))
             SetSelectedAccountForAuth(_accounts[0].Id);
 
         var nextIdx = Math.Clamp(idx, 0, _accounts.Count - 1);
-        SetEditingAccount(_accounts[nextIdx]);
+        if (target == _editingAccount)
+        {
+            SetEditingAccount(_accounts[nextIdx]);
+            EditPanel.IsVisible = false;
+        }
         UpdateSelectedAccountPill();
         MarkDirty();
         ShowFeedback(string.Empty, false);
@@ -1267,19 +1166,11 @@ public partial class SettingsView : UserControl
         if (string.IsNullOrEmpty(host) || ExceedsUtf8Bytes(host, MaxPortalBytes))
             return false;
 
-        var colons = 0;
-        foreach (var ch in host)
-        {
-            if (ch == ':') colons++;
-            var allowed = (ch >= '0' && ch <= '9') ||
-                          (ch >= 'A' && ch <= 'Z') ||
-                          (ch >= 'a' && ch <= 'z') ||
-                          ch is '.' or '-' or '_' or ':' or '%';
-            if (!allowed)
-                return false;
-        }
+        if (host.All(ch => char.IsAsciiDigit(ch) || ch == '.'))
+            return IsValidIpv4(host);
 
-        return colons >= 2 || (colons == 0 && !host.Contains('%'));
+        return host.All(ch => char.IsAsciiLetterOrDigit(ch) || ch is '.' or '-' or '_')
+            && Uri.CheckHostName(host) == UriHostNameType.Dns;
     }
 
     private static bool IsValidIpv4(string text)
@@ -1385,7 +1276,7 @@ public partial class SettingsView : UserControl
             var portal = string.IsNullOrWhiteSpace(acc.Portal) ? "175.12.104.1" : acc.Portal.Trim();
             if (!IsPortalHostValid(portal))
             {
-                errorMessage = $"账号 {acc.Id} 的认证门户主机 (portal) 无效：请填写域名或 IP，不要包含 http://、空格或 :端口";
+                errorMessage = $"账号 {acc.Id} 的认证门户主机 (portal) 无效：请填写 IPv4 地址或可解析为 IPv4 的域名。暂不支持 IPv6，请勿包含协议、空格或端口。";
                 return false;
             }
 
@@ -1461,7 +1352,7 @@ public partial class SettingsView : UserControl
 
     private async void OnSaveApplyClick(object? sender, RoutedEventArgs e)
     {
-        if (_api is null || _isSaving || _appCt.IsCancellationRequested)
+        if (!_hostAvailable || _api is null || _isSaving || _isRefreshing || _appCt.IsCancellationRequested)
             return;
 
         if (!TryBuildSaveRequest(out var request, out var targetPort, out var literalKeepPasswordIds, out var validationError))
@@ -1470,13 +1361,14 @@ public partial class SettingsView : UserControl
             return;
         }
 
+        if ((_loadedSnapshot?.Enabled == true && !request.Config.Enabled || _accounts.Any(x => x.ClearPassword)) &&
+            !await Confirm.AskAsync(this, "应用认证设置", "保存后将按当前设置停用认证或清除所选账号的密码，相关线路可能断开。", "保存并应用")) return;
         var oldPort = _api.CurrentPort;
         var portChanged = targetPort != oldPort;
         var effectiveOpTimeout = Math.Max(_loadedOpTimeout, request.Config.OpTimeout);
 
         _isSaving = true;
-        BtnSaveApply.IsEnabled = false;
-        BtnReloadConfig.IsEnabled = false;
+        UpdateEditorAvailability();
         BtnSaveApply.Content = "保存中…";
 
         ConfigV2ResponseDto? savedResp = null;
@@ -1493,7 +1385,7 @@ public partial class SettingsView : UserControl
             }
             catch (ApiException ex) when (ex.StatusCode == 409)
             {
-                ShowFeedback("配置已变更，请重新加载", true);
+                ShowFeedback(ex.ErrorCode == "conflict" ? "配置已变更，请重新加载。" : ex.Message, true);
                 return;
             }
             catch (ApiException ex) when (ex.StatusCode == 422)
@@ -1555,50 +1447,34 @@ public partial class SettingsView : UserControl
                 return;
             }
 
-            // Step 3: Verify apply completion (and atomically switch API port only after targetPort responds)
-            if (portChanged)
+            // Only the native host knows when a pending port becomes the active binding.
+            // All probes use its current port and token, including while disconnect is running.
+            BtnSaveApply.Content = portChanged ? "切换端口…" : "确认应用中…";
+            var deadline = DateTimeOffset.UtcNow.AddSeconds(Math.Clamp(effectiveOpTimeout * 2 + 5, 10, 610));
+            var confirmed = false;
+            while (DateTimeOffset.UtcNow < deadline)
             {
-                BtnSaveApply.Content = "切换端口…";
-                await SwitchPortAfterApplyAsync(oldPort, targetPort, effectiveOpTimeout, savedResp);
-            }
-            else
-            {
-                var (confirmed, _) = await _api.GetConfigV2Async(_appCt);
-                TryApplyConfigToUi(confirmed);
-
-                var waitSeconds = Math.Clamp(effectiveOpTimeout + 3, 6, 30);
-                var deadline = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(waitSeconds);
-                var activeConfirmed = false;
-
-                while (DateTimeOffset.UtcNow < deadline)
+                try
                 {
-                    try
+                    var sys = await _api.GetSysStatusAsync(TimeSpan.FromSeconds(3), _appCt);
+                    if (sys.ActiveRevision == savedResp.Revision && !sys.RestartPending && _api.CurrentPort == targetPort)
                     {
-                        var sys = await _api.GetSysStatusAsync(TimeSpan.FromSeconds(3), _appCt);
-                        if (!sys.RestartPending)
-                        {
-                            activeConfirmed = true;
-                            break;
-                        }
+                        confirmed = true;
+                        break;
                     }
-                    catch (OperationCanceledException) when (_appCt.IsCancellationRequested)
-                    {
-                        throw;
-                    }
-                    catch
-                    {
-                        // Retry while core is finishing apply
-                    }
-
-                    await Task.Delay(300, _appCt);
+                    if (sys.ActiveRevision > savedResp.Revision || !sys.ApplyPending)
+                        break;
                 }
-
-                ShowFeedback(
-                    activeConfirmed
-                        ? $"配置已保存并应用生效（修订号 #{confirmed.Revision}）"
-                        : $"配置已保存（修订号 #{confirmed.Revision}），但尚未确认应用生效（restart_pending 仍为 true），请检查核心日志。",
-                    !activeConfirmed);
+                catch (Exception ex) when (!_appCt.IsCancellationRequested && ex is HttpRequestException or OperationCanceledException)
+                {
+                    // The old socket may close between resolving and sending the request.
+                }
+                await Task.Delay(300, _appCt);
             }
+            TryApplyConfigToUi(savedResp);
+            ShowFeedback(confirmed
+                ? $"配置已保存并应用（修订号 #{savedResp.Revision}，端口 {targetPort}）"
+                : $"配置已保存（修订号 #{savedResp.Revision}），尚未确认生效。请检查会话注销结果和日志。", !confirmed);
 
             _markUserMutation?.Invoke();
             if (_refreshStatusRequested is not null)
@@ -1617,123 +1493,8 @@ public partial class SettingsView : UserControl
         finally
         {
             BtnSaveApply.Content = "保存并应用";
-            BtnSaveApply.IsEnabled = true;
-            BtnReloadConfig.IsEnabled = true;
             _isSaving = false;
-        }
-    }
-
-    private async Task SwitchPortAfterApplyAsync(
-        int oldPort,
-        int targetPort,
-        int effectiveOpTimeout,
-        ConfigV2ResponseDto savedResp)
-    {
-        if (_api is null)
-            return;
-
-        // Core service keeps accepting on oldPort while DISCONNECT runs (up to op_timeout,
-        // retried up to twice), and only commits targetPort afterwards. Probe targetPort
-        // directly without mutating global ApiClient port until targetPort actually answers.
-        var waitSeconds = Math.Clamp(effectiveOpTimeout * 2 + 5, 10, 310);
-        var deadline = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(waitSeconds);
-        var consecutiveTargetRefusedWhileOldAlive = 0;
-
-        ConfigV2ResponseDto? reconnected = null;
-
-        while (DateTimeOffset.UtcNow < deadline)
-        {
-            var targetRefused = false;
-            try
-            {
-                var (cfg, _) = await _api.ProbeConfigV2Async(targetPort, TimeSpan.FromMilliseconds(1500), _appCt);
-                reconnected = cfg;
-                break;
-            }
-            catch (OperationCanceledException) when (_appCt.IsCancellationRequested)
-            {
-                throw;
-            }
-            catch (HttpRequestException)
-            {
-                // Target listener was refused/closed (possible rollback via cancel_port)
-                targetRefused = true;
-            }
-            catch
-            {
-                // Timeout while target listener is still pending commit_port
-            }
-
-            var oldPortAlive = false;
-            try
-            {
-                _ = await _api.ProbeSysStatusAsync(oldPort, TimeSpan.FromMilliseconds(1000), _appCt);
-                oldPortAlive = true;
-            }
-            catch (OperationCanceledException) when (_appCt.IsCancellationRequested)
-            {
-                throw;
-            }
-            catch
-            {
-                // Old listener likely just closed as commit_port switched to targetPort
-            }
-
-            if (targetRefused && oldPortAlive)
-            {
-                consecutiveTargetRefusedWhileOldAlive++;
-                if (consecutiveTargetRefusedWhileOldAlive >= 2)
-                    break;
-            }
-            else
-            {
-                consecutiveTargetRefusedWhileOldAlive = 0;
-            }
-
-            await Task.Delay(oldPortAlive ? 250 : 100, _appCt);
-        }
-
-        if (reconnected is null)
-        {
-            try
-            {
-                var (cfg, _) = await _api.ProbeConfigV2Async(targetPort, TimeSpan.FromSeconds(2), _appCt);
-                reconnected = cfg;
-            }
-            catch (OperationCanceledException) when (_appCt.IsCancellationRequested)
-            {
-                throw;
-            }
-            catch
-            {
-                // Still unreachable
-            }
-        }
-
-        if (reconnected is not null)
-        {
-            _api.SetPort(targetPort);
-            TryApplyConfigToUi(reconnected);
-            ShowFeedback($"配置已保存并应用，API 端口已切换至 {targetPort}，GUI 已自动重连新端口。", false);
-            return;
-        }
-
-        // Target port did not become ready; check whether core remained on oldPort (e.g. rollback).
-        try
-        {
-            var (fallbackCfg, _) = await _api.ProbeConfigV2Async(oldPort, TimeSpan.FromSeconds(2), _appCt);
-            TryApplyConfigToUi(fallbackCfg);
-            ShowFeedback($"配置已保存，但端口切换至 {targetPort} 未生效（服务仍在 {oldPort}），请检查核心日志。", true);
-        }
-        catch (OperationCanceledException) when (_appCt.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch
-        {
-            _api.SetPort(targetPort);
-            TryApplyConfigToUi(savedResp);
-            ShowFeedback($"配置已提交并将端口改为 {targetPort}，暂未能自动重连新端口，请稍候或重启 GUI。", true);
+            UpdateEditorAvailability();
         }
     }
 }

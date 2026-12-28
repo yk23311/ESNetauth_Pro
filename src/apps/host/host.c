@@ -27,6 +27,7 @@ typedef struct {
     volatile LONG exit_requested;
     volatile LONG port;
     bool start_ok;
+    char api_token[65];
     wchar_t* config_copy;
     wchar_t* probe_copy;
     char last_error[HOST_ERROR_CAP];
@@ -122,6 +123,7 @@ static DWORD WINAPI host_thread_proc(LPVOID param)
         .probe_url = g_host.probe_copy,
         .stop_event = g_host.stop_event,
         .verbose_console = false,
+        .api_token = g_host.api_token,
         .on_ready = host_on_ready,
         .on_port_changed = host_on_port_changed,
         .on_exit_requested = host_on_exit_requested,
@@ -264,6 +266,17 @@ ESNETAUTH_HOST_API int ESNETAUTH_HOST_CALL esnetauth_host_is_running(void)
 ESNETAUTH_HOST_API int ESNETAUTH_HOST_CALL esnetauth_host_exit_requested(void)
 {
     return InterlockedCompareExchange(&g_host.exit_requested, 0, 0) != 0 ? 1 : 0;
+}
+
+ESNETAUTH_HOST_API const char* ESNETAUTH_HOST_CALL esnetauth_host_token(void)
+{
+    static _Thread_local char token[65];
+    ensure_lock();
+    EnterCriticalSection(&g_host.lock);
+    if (esnetauth_host_is_running()) memcpy(token, g_host.api_token, sizeof token);
+    else token[0] = '\0';
+    LeaveCriticalSection(&g_host.lock);
+    return token;
 }
 
 ESNETAUTH_HOST_API int ESNETAUTH_HOST_CALL esnetauth_host_port(void)

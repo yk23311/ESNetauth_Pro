@@ -21,6 +21,7 @@ import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
 class ESNetauthService : Service() {
@@ -29,10 +30,13 @@ class ESNetauthService : Service() {
     private var workerHandler: Handler? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var engineHandle: Long = 0L
+    private var activeConfig: AppConfig? = null
     private var tickScheduled: Boolean = false
     private var linkRefreshScheduled: Boolean = false
     @Volatile
     private var stopping: Boolean = false
+    @Volatile
+    private var timedOut = false
     private var lastNotificationText: String = ""
     private var networkCallbackRegistered: Boolean = false
     private var lastPushedLinkInfo: PushedLinkInfo? = null
@@ -191,6 +195,7 @@ class ESNetauthService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val action = intent?.action ?: ACTION_START
         val opId = intent?.getLongExtra(EXTRA_OP_ID, 0L) ?: 0L
+        val newConfig = if (action == ACTION_RELOAD) pendingConfigs.remove(opId) else null
 
         if (stopping) {
             EngineRuntime.endOperation(opId)
@@ -238,19 +243,32 @@ class ESNetauthService : Service() {
             ACTION_RELOAD -> {
                 handler.post {
                     try {
+                        if (stopping || newConfig == null) return@post
+                        val logDir = ConfigStore.logsDir(this).absolutePath
+                        val candidate = ConfigStore.save(this, newConfig) { staged ->
+                            check(!stopping) { "服务正在停止" }
+                            NativeClient.create(staged.absolutePath, logDir, AppConfig.DEFAULT_PROBE_URL)
+                        }.getOrElse { error ->
+                            EngineRuntime.recordEvent("原配置已保留：${error.message ?: "应用失败"}")
+                            if (engineHandle == 0L) {
+                                EngineRuntime.updateStatusJson("")
+                                stopSelf(startId)
+                            }
+                            return@post
+                        }
                         cancelPendingLinkErrorRetryOnWorker()
                         linkErrorRetryConsumed = false
                         lastCommandAction = null
-                        recreateEngineOnWorker()
+                        shutdownEngineOnWorker(disconnectFirst = EngineRuntime.latestStatus.authenticated)
+                        installEngineOnWorker(candidate, newConfig)
+                        EngineRuntime.markConfigApplied()
+                        if (stopping) return@post
+                        refreshLinkInfoOnWorker(force = true, reason = "engine-reload")
                         refreshStatusOnWorker()
                         refreshLogOnWorker(DEFAULT_LOG_LINES)
                         ensureTickLoopRunningOnWorker()
                         ensureLinkRefreshLoopRunningOnWorker()
-                        if (engineHandle != 0L) {
-                            EngineRuntime.recordEvent("配置已保存并重新加载引擎")
-                        } else {
-                            EngineRuntime.recordEvent("配置已保存，但重新加载引擎失败")
-                        }
+                        EngineRuntime.recordEvent("配置已保存并重新加载引擎")
                     } finally {
                         EngineRuntime.endOperation(opId)
                     }
@@ -352,19 +370,12 @@ class ESNetauthService : Service() {
     }
 
     override fun onTimeout(startId: Int, fgsType: Int) {
-        Log.w(TAG, "Foreground service timeout reached (fgsType=$fgsType); shutting down cleanly")
+        // The system stop deadline is independent of pending JNI/network operations.
+        Log.w(TAG, "Foreground service timeout (fgsType=$fgsType), stopping immediately")
+        timedOut = true
         stopping = true
-        val handler = workerHandler
-        handler?.removeCallbacks(tickRunnable)
-        handler?.removeCallbacks(linkRefreshRunnable)
-        handler?.removeCallbacks(linkErrorRetryRunnable)
-        tickScheduled = false
-        linkRefreshScheduled = false
-        pendingRetryAction = null
-        handler?.post {
-            shutdownEngineOnWorker(disconnectFirst = true)
-            stopSelf(startId)
-        } ?: stopSelf(startId)
+        workerHandler?.removeCallbacksAndMessages(null)
+        stopSelf()
     }
 
     override fun onDestroy() {
@@ -391,7 +402,7 @@ class ESNetauthService : Service() {
                     latch.countDown()
                 }
             }
-            if (posted) {
+            if (posted && !timedOut) {
                 try {
                     latch.await(SHUTDOWN_WAIT_MS, java.util.concurrent.TimeUnit.MILLISECONDS)
                 } catch (_: InterruptedException) {
@@ -410,6 +421,7 @@ class ESNetauthService : Service() {
         wakeLock = null
 
         stopForeground(STOP_FOREGROUND_REMOVE)
+        EngineRuntime.updateStatusJson("")
         EngineRuntime.detachService(this)
         super.onDestroy()
     }
@@ -455,6 +467,7 @@ class ESNetauthService : Service() {
         } ?: 0L
 
         if (created == 0L) {
+            EngineRuntime.updateStatusJson("")
             if (EngineRuntime.nativeError == null) {
                 EngineRuntime.nativeError = "NativeClient.create 返回 0，请检查配置与日志"
             }
@@ -462,21 +475,32 @@ class ESNetauthService : Service() {
             return 0L
         }
 
+        installEngineOnWorker(created, config)
+        return created
+    }
+
+    private fun installEngineOnWorker(created: Long, config: AppConfig) {
         engineHandle = created
+        activeConfig = config
         lastObservedEngineHandle = created
         lastObservedEngineLogs = emptyList()
         lastObservedStatus = null
         EngineRuntime.nativeError = null
-        if (config.enabled && lastCommandAction == null) {
+        if (config.enabled && config.autoAuth && lastCommandAction == null) {
             lastCommandAction = ACTION_CONNECT
-        }
-        if (config.enabled) {
             RoamMonitor.note("AUTH", "connect requested (auto-start)")
         }
-        return created
+    }
+
+    private fun mayConnectOnWorker(isRetry: Boolean): Boolean {
+        val config = activeConfig ?: ConfigStore.load(this)
+        if (config.enabled && (!isRetry || config.autoAuth)) return true
+        EngineRuntime.recordEvent(if (config.enabled) "自动重连已关闭" else "请先启用认证并保存")
+        return false
     }
 
     private fun executeConnectOnWorker(isRetry: Boolean) {
+        if (!mayConnectOnWorker(isRetry)) return
         val handle = ensureEngineCreatedOnWorker()
         if (handle == 0L) return
         RoamMonitor.note("AUTH", if (isRetry) "connect requested (retry)" else "connect requested")
@@ -495,6 +519,7 @@ class ESNetauthService : Service() {
     }
 
     private fun executeReauthOnWorker(isRetry: Boolean) {
+        if (!mayConnectOnWorker(isRetry)) return
         val handle = ensureEngineCreatedOnWorker()
         if (handle == 0L) return
         RoamMonitor.note("AUTH", if (isRetry) "reauth requested (retry)" else "reauth requested")
@@ -641,6 +666,10 @@ class ESNetauthService : Service() {
     private fun handleLinkOrInterfaceErrorIfNeeded(status: StatusSnapshot) {
         if (stopping || engineHandle == 0L) return
 
+        if (status.linkRefreshRequired) {
+            // Do this before the online check so a heartbeat using an old source IP also recovers.
+            refreshLinkInfoOnWorker(force = true, reason = "source-bind-failed")
+        }
         if (status.authenticated || status.state == "online") {
             linkErrorRetryConsumed = false
             cancelPendingLinkErrorRetryOnWorker()
@@ -648,7 +677,7 @@ class ESNetauthService : Service() {
         }
 
         val message = status.message
-        if (!isLinkOrInterfaceError(message)) return
+        if (!status.linkRefreshRequired && !isLinkOrInterfaceError(message)) return
         if (linkErrorRetryConsumed || pendingRetryAction != null) return
 
         linkErrorRetryConsumed = true
@@ -663,7 +692,7 @@ class ESNetauthService : Service() {
             "Engine status reported link/interface error: $message; forcing link refresh$retryNote"
         )
 
-        refreshLinkInfoOnWorker(force = true, reason = "link-error")
+        if (!status.linkRefreshRequired) refreshLinkInfoOnWorker(force = true, reason = "link-error")
 
         if (retryAction != null) {
             pendingRetryAction = retryAction
@@ -674,6 +703,7 @@ class ESNetauthService : Service() {
 
     private fun resolveRetryAction(status: StatusSnapshot): String? {
         val last = lastCommandAction
+        if (last != ACTION_FORCE_LOGOUT && activeConfig?.autoAuth != true) return null
         if (last == ACTION_CONNECT || last == ACTION_REAUTH || last == ACTION_FORCE_LOGOUT) {
             return last
         }
@@ -686,20 +716,15 @@ class ESNetauthService : Service() {
         return null
     }
 
-    private fun recreateEngineOnWorker() {
-        val wasAuthenticated = EngineRuntime.latestStatus.authenticated
-        shutdownEngineOnWorker(disconnectFirst = wasAuthenticated)
-        ensureEngineCreatedOnWorker()
-    }
-
     private fun shutdownEngineOnWorker(disconnectFirst: Boolean) {
         val handle = engineHandle
         if (handle == 0L) return
         engineHandle = 0L
+        activeConfig = null
         lastObservedEngineHandle = 0L
         lastObservedEngineLogs = emptyList()
         lastObservedStatus = null
-        if (disconnectFirst) {
+        if (disconnectFirst && !timedOut) {
             safeNativeCall("disconnect") {
                 NativeClient.disconnect(handle)
             }
@@ -727,12 +752,13 @@ class ESNetauthService : Service() {
     }
 
     private fun refreshStatusOnWorker() {
+        if (stopping) return
         val handle = engineHandle
         if (handle == 0L) return
         val json = safeNativeCall("statusJson") {
             NativeClient.statusJson(handle)
         }
-        if (json != null) {
+        if (json != null && !stopping) {
             EngineRuntime.updateStatusJson(json)
             val status = EngineRuntime.latestStatus
             observeAuthEventsOnWorker(handle, status)
@@ -1076,11 +1102,14 @@ class ESNetauthService : Service() {
         const val ACTION_RELOAD = "com.esnetauth.hunan.action.RELOAD"
 
         private const val EXTRA_OP_ID = "extra_op_id"
+        // Keep credentials out of framework intents. Process death cancels an uncommitted save.
+        private val pendingConfigs = ConcurrentHashMap<Long, AppConfig>()
 
         fun dispatchAction(
             context: Context,
             action: String,
             opLabel: String? = null,
+            config: AppConfig? = null,
         ): Boolean {
             val appCtx = context.applicationContext
             if (action == ACTION_STOP && !EngineRuntime.isServiceRunning) {
@@ -1089,6 +1118,7 @@ class ESNetauthService : Service() {
             }
 
             val opId = if (opLabel != null) EngineRuntime.beginOperation(opLabel) else 0L
+            if (action == ACTION_RELOAD && config != null) pendingConfigs[opId] = config
             val intent = Intent(appCtx, ESNetauthService::class.java).apply {
                 this.action = action
                 if (opId != 0L) {
@@ -1104,6 +1134,7 @@ class ESNetauthService : Service() {
                 }
                 true
             } catch (e: Exception) {
+                pendingConfigs.remove(opId)
                 Log.e(TAG, "Failed to dispatch service action $action", e)
                 EngineRuntime.endOperation(opId)
                 EngineRuntime.recordEvent("无法启动前台服务：${e.message ?: e.javaClass.simpleName}")

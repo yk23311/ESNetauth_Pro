@@ -24,6 +24,9 @@ typedef size_t (__cdecl *fn_host_copy_err)(char*, size_t);
 typedef const char* (__cdecl *fn_host_str)(void);
 typedef int (__cdecl *fn_headless_main)(int, wchar_t**);
 
+static fn_host_str get_token;
+static const char* override_token;
+
 struct host_api {
     HMODULE dll;
     fn_host_start start;
@@ -57,6 +60,8 @@ static struct host_api load_host_dll(void)
     api.is_running = p_running.fn;
     api.exit_requested = p_exit.fn;
     api.port = p_port.fn;
+    union { FARPROC raw; fn_host_str fn; } p_token = { GetProcAddress(api.dll, "esnetauth_host_token") };
+    get_token = p_token.fn;
     api.copy_last_error = p_copy_err.fn;
     api.last_error = p_err.fn;
     api.headless_main = p_headless.fn;
@@ -108,17 +113,19 @@ static int http_call(int port, const char* method, const char* path, const char*
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     CHECK(connect(s, (struct sockaddr*)&addr, sizeof(addr)) == 0);
 
-    char req[1024];
+    char req[1024], header[128] = "";
+    const char* token = override_token != NULL ? override_token : (get_token ? get_token() : "");
+    if (token[0]) snprintf(header, sizeof header, "X-ESNetauth-Token: %s\r\n", token);
     int n = 0;
     if (body != NULL) {
         n = snprintf(req, sizeof(req),
-                     "%s %s HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nContent-Type: application/json\r\n"
+                     "%s %s HTTP/1.1\r\nHost: 127.0.0.1:%d\r\n%sContent-Type: application/json\r\n"
                      "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
-                     method, path, port, strlen(body), body);
+                     method, path, port, header, strlen(body), body);
     } else {
         n = snprintf(req, sizeof(req),
-                     "%s %s HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nConnection: close\r\n\r\n",
-                     method, path, port);
+                     "%s %s HTTP/1.1\r\nHost: 127.0.0.1:%d\r\n%sConnection: close\r\n\r\n",
+                     method, path, port, header);
     }
     CHECK(n > 0 && n < (int)sizeof(req));
     CHECK(send(s, req, n, 0) == n);
@@ -263,6 +270,7 @@ static void test_lifecycle_restart(struct host_api* api)
     make_temp_dir(dir, L"restart");
     swprintf(cfg_path, MAX_PATH, L"%ls\\config.json", dir);
 
+    char previous[65] = "";
     for (int round = 0; round < 2; ++round) {
         const uint16_t port = pick_free_port();
         char cfg[160];
@@ -284,8 +292,17 @@ static void test_lifecycle_restart(struct host_api* api)
         CHECK(api->is_running() == 1);
 
         char resp[4096];
+        override_token = previous;
+        CHECK(http_call((int)port, "GET", "/api/status/sys", NULL, resp, sizeof(resp)) == 403);
+        CHECK(http_call((int)port, "POST", "/api/shutdown", "{}", resp, sizeof(resp)) == 403);
+        override_token = NULL;
+        CHECK(get_token && strlen(get_token()) == 64 && strcmp(get_token(), previous) != 0);
+        strcpy(previous, get_token());
         CHECK(http_call((int)port, "GET", "/api/status/sys", NULL, resp, sizeof(resp)) == 200);
         CHECK(strstr(resp, "\"version\"") != NULL);
+        CHECK(http_call((int)port, "GET", "/api/links", NULL, resp, sizeof(resp)) == 200);
+        CHECK(strstr(resp, "\"links\":[]") && strstr(resp, "\"weight_mode\":\"auto\""));
+        CHECK(http_call((int)port, "POST", "/api/links/command", "{\"id\":\"absent\",\"command\":\"connect\"}", resp, sizeof(resp)) == 404);
 
         if (round == 0) {
             CHECK(api->stop_timeout(5000) == 1);
@@ -293,7 +310,7 @@ static void test_lifecycle_restart(struct host_api* api)
             api->stop();
         }
         CHECK(api->is_running() == 0);
-        CHECK(api->port() == 0);
+        CHECK(api->port() == 0 && !get_token()[0]);
         CHECK(api->exit_requested() == 0);
     }
 

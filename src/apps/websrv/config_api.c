@@ -1,4 +1,5 @@
 #include "websrv.h"
+#include "links.h"
 #include "platform_if/platform.h"
 
 #include <stdio.h>
@@ -143,11 +144,20 @@ void na_web_config_post(const na_http_request_in_t* req, na_http_reply_t* res, v
         na_web_error(res, 422);
         return;
     }
+    if (na_links_busy(app) || (app->links && app->apply_pending)) {
+        na_web_error_detail(res,409,"网卡正在切换或仍有账号被占用，请先调整网卡分配并完成注销");
+        return;
+    }
     app->invalid_update_reported = false;
     ++next.revision;
     char* projected = na_config_projection(&next);
     if (projected == NULL) {
         na_web_error(res, 500);
+        return;
+    }
+    if (!na_links_prepare_save(app,&next)) {
+        free(projected);
+        na_web_error_detail(res,409,"网卡仍在使用此账号，请先断开对应认证或调整网卡分配");
         return;
     }
     const na_config_save_result_t result = app->saved_text != NULL
@@ -163,4 +173,5 @@ void na_web_config_post(const na_http_request_in_t* req, na_http_reply_t* res, v
         free(projected);
         na_web_error(res, result == NA_CONFIG_CONFLICT ? 409 : 500);
     }
+    na_links_finish_save(app);
 }

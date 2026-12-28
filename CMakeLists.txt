@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(ESNetauth_Pro VERSION 2.2.0 LANGUAGES C)
+project(ESNetauth_Pro VERSION 3.0.1 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -45,6 +45,16 @@ foreach(source IN LISTS na_core_files)
 endforeach()
 
 if(WIN32)
+    set(NA_MIHOMO_DLL_PATH "" CACHE FILEPATH "Path to the tested and installed mihomo.dll")
+    set(_na_mihomo_install_path "${NA_MIHOMO_DLL_PATH}")
+    if(_na_mihomo_install_path STREQUAL "")
+        if(EXISTS "${CMAKE_CURRENT_BINARY_DIR}/mihomo.dll")
+            set(_na_mihomo_install_path "${CMAKE_CURRENT_BINARY_DIR}/mihomo.dll")
+        else()
+            set(_na_mihomo_install_path "${CMAKE_CURRENT_SOURCE_DIR}/build/mihomo.dll")
+        endif()
+    endif()
+
     add_library(na_win32 STATIC
         src/port/win32/adapter_win32.c
         src/port/win32/console_win32.c
@@ -52,12 +62,15 @@ if(WIN32)
         src/port/win32/http_socket_win32.c
         src/port/win32/time_win32.c
         src/port/win32/fs_win32.c
+        src/port/win32/protect_win32.c
     )
     target_include_directories(na_win32 PRIVATE src/core)
     target_compile_definitions(na_win32 PRIVATE WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
-    target_link_libraries(na_win32 PUBLIC ws2_32 bcrypt shell32 iphlpapi advapi32)
+    target_link_libraries(na_win32 PUBLIC ws2_32 bcrypt shell32 iphlpapi advapi32 crypt32)
     add_library(na_web STATIC
         src/apps/websrv/api.c
+        src/apps/websrv/links.c
+        src/apps/websrv/link_worker.c
         src/apps/websrv/config_api.c
         src/apps/websrv/proxy.c
         src/apps/websrv/wifi.c
@@ -134,7 +147,7 @@ if(BUILD_TESTING)
         target_link_libraries(test_mihomo_dll PRIVATE ws2_32 shell32 advapi32)
         foreach(case_name IN ITEMS lifecycle_restart error_handling)
             add_test(NAME mihomo_dll.${case_name}
-                COMMAND test_mihomo_dll ${case_name} "${CMAKE_CURRENT_SOURCE_DIR}/build/mihomo.dll")
+                COMMAND test_mihomo_dll ${case_name} "${_na_mihomo_install_path}")
             set_tests_properties(mihomo_dll.${case_name} PROPERTIES TIMEOUT 25 SKIP_RETURN_CODE 77)
         endforeach()
         add_test(NAME single_exe.headless_cli
@@ -150,8 +163,37 @@ if(BUILD_TESTING)
             add_test(NAME updater.unit_tests
                 COMMAND "${DOTNET_EXECUTABLE}" run --no-build --project "${CMAKE_CURRENT_SOURCE_DIR}/tests/UpdaterTests/UpdaterTests.csproj" -c Release)
             set_tests_properties(updater.unit_tests PROPERTIES TIMEOUT 30)
+            add_custom_target(build_gui_v3_tests ALL
+                COMMAND "${DOTNET_EXECUTABLE}" build "${CMAKE_CURRENT_SOURCE_DIR}/tests/GuiV3/GuiV3.csproj" -c Release --nologo -v q
+                COMMENT "Building offline desktop model tests (Release)")
+            add_test(NAME gui.links_and_theme COMMAND "${DOTNET_EXECUTABLE}" run --no-build
+                --project "${CMAKE_CURRENT_SOURCE_DIR}/tests/GuiV3/GuiV3.csproj" -c Release)
+            set_tests_properties(gui.links_and_theme PROPERTIES TIMEOUT 30)
         endif()
 
+        add_test(NAME installer.paths COMMAND powershell.exe -NoProfile -ExecutionPolicy Bypass
+                 -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/UpdaterTests/InstallerPaths.ps1")
+        add_executable(test_links tests/test_links.c)
+        target_include_directories(test_links PRIVATE src/port/win32)
+        target_link_libraries(test_links PRIVATE na_web)
+        add_test(NAME links.manager COMMAND test_links)
+        add_executable(test_link_worker tests/test_link_worker.c)
+        target_include_directories(test_link_worker PRIVATE src/port/win32)
+        target_link_libraries(test_link_worker PRIVATE na_web)
+        add_test(NAME links.worker COMMAND test_link_worker)
+        add_executable(test_links_integration tests/test_links_integration.c)
+        target_include_directories(test_links_integration PRIVATE src/port/win32)
+        target_link_libraries(test_links_integration PRIVATE na_web)
+        add_test(NAME links.integration COMMAND test_links_integration)
+        add_executable(test_proxy tests/test_proxy.c)
+        target_include_directories(test_proxy PRIVATE src/port/win32 src/mihomo_dll)
+        target_link_libraries(test_proxy PRIVATE na_web)
+        add_test(NAME proxy.offline COMMAND test_proxy)
+        add_executable(test_cli_timeouts tests/test_cli_timeouts.c)
+        target_include_directories(test_cli_timeouts PRIVATE src/apps/console src/port/win32)
+        target_compile_definitions(test_cli_timeouts PRIVATE NA_VERSION="${PROJECT_VERSION}" WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
+        target_link_libraries(test_cli_timeouts PRIVATE na_core na_win32)
+        add_test(NAME console.timeouts COMMAND test_cli_timeouts)
         add_executable(test_p3_config tests/test_p3_config.c)
         target_link_libraries(test_p3_config PRIVATE na_core na_win32)
         add_test(NAME p3.config_migration COMMAND test_p3_config)
@@ -249,7 +291,7 @@ if(BUILD_TESTING)
         # Tests must start without MinGW's runtime DLLs on PATH (libwinpthread).
         if(MINGW)
             foreach(target IN ITEMS test_crypto test_protocol test_http test_p3_config test_p3_http
-                    test_p3_api test_p2 test_p2_win32 test_win32_net test_config test_host_dll test_mihomo_dll)
+                    test_cli_timeouts test_links test_link_worker test_links_integration test_proxy test_p3_api test_p2 test_p2_win32 test_win32_net test_config test_host_dll test_mihomo_dll)
                 if(TARGET ${target})
                     target_link_options(${target} PRIVATE -static)
                 endif()
@@ -263,19 +305,10 @@ endif()
 # automatically copies build/ESNetauthProHost.dll alongside ESNetauth_Pro.exe.
 if(WIN32)
     install(TARGETS ESNetauthProHost RUNTIME DESTINATION .)
-    set(NA_MIHOMO_DLL_PATH "" CACHE FILEPATH "Optional path to mihomo.dll for install()")
-    set(_na_mihomo_install_path "${NA_MIHOMO_DLL_PATH}")
-    if(_na_mihomo_install_path STREQUAL "")
-        if(EXISTS "${CMAKE_CURRENT_BINARY_DIR}/mihomo.dll")
-            set(_na_mihomo_install_path "${CMAKE_CURRENT_BINARY_DIR}/mihomo.dll")
-        else()
-            set(_na_mihomo_install_path "${CMAKE_CURRENT_SOURCE_DIR}/build/mihomo.dll")
-        endif()
-    endif()
     install(FILES "${_na_mihomo_install_path}" DESTINATION . OPTIONAL)
     install(FILES packaging/bypass_processes.txt DESTINATION .)
     install(FILES packaging/bypass_processes.txt DESTINATION . RENAME bypass_processes.default.txt)
     install(FILES packaging/rules.txt DESTINATION .)
     install(FILES packaging/rules.txt DESTINATION . RENAME rules.default.txt)
-    install(FILES README.md DESTINATION .)
+    install(FILES README.md LICENSE THIRD-PARTY-NOTICES.txt DESTINATION .)
 endif()

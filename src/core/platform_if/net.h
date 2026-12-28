@@ -15,6 +15,8 @@ typedef struct {
     /* Optional GET using the given source IPv4 and outbound interface. */
     na_http_io_t (*get_bound)(void* ctx, const na_url_t* url, const char* source_ipv4,
                              unsigned interface_index, uint32_t timeout_ms, na_http_get_response_t* out);
+    /* Optional monotonic clock for the shared probe budget. */
+    na_clock_fn clock;
 } na_transport_t;
 
 extern const na_transport_t na_default_transport;

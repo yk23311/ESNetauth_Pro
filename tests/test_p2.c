@@ -824,7 +824,7 @@ static void session_liveness(void)
 static void session_ip_guard(uint64_t due, bool changes_during_keep)
 {
     static const char warning[] =
-        "会话 IP 变化：" LOOPBACK " -> " ROAMED_IP "，判定会话失效（门户票据绑定旧 IP）";
+        "会话 IP 变化：" LOOPBACK " -> " ROAMED_IP "，原票据已失效，请手动连接";
     static const char path[] = "p2-session-ip-guard.json";
     CHECK(na_pf_file_delete(path));
     struct fake f = {.capture_feedback = true};
@@ -866,7 +866,7 @@ static void session_ip_guard(uint64_t due, bool changes_during_keep)
     CHECK(na_engine_step(&e) > f.now);
     const char* events = changes_during_keep ? "PTRAKSKP" : "PTRAKSP";
     CHECK(strcmp(f.events, events) == 0 && f.bound_probes == 2);
-    CHECK(e.probe_seen && e.last_probe == NA_PORTAL_AUTH && e.generation == 1);
+    CHECK(e.ip_changed && e.probe_seen && e.last_probe == NA_PORTAL_AUTH && e.generation == 1);
     CHECK(strstr(f.feedback, "认证：未认证 | 联网：需要认证") != NULL);
     step(&e, &f, f.now + NA_KEEP_INTERVAL_MS);
     CHECK(strcmp(f.events, events) == 0 && f.warn_count == 1);
@@ -1060,6 +1060,7 @@ struct fallback_call {
 };
 
 struct fallback_mock {
+    uint64_t now, cost;
     na_http_io_t primary_io;
     long primary_status;
     const char* primary_location;
@@ -1069,6 +1070,11 @@ struct fallback_mock {
     struct fallback_call calls[16];
     unsigned call_count;
 };
+
+static uint64_t fb_time(void* ctx)
+{
+    return ((struct fallback_mock*)ctx)->now;
+}
 
 static na_http_io_t fb_mock_record(struct fallback_mock* m, const na_url_t* url,
                                    const char* source, unsigned index, bool bound,
@@ -1088,6 +1094,7 @@ static na_http_io_t fb_mock_record(struct fallback_mock* m, const na_url_t* url,
         }
     }
     ++m->call_count;
+    m->now += m->cost;
 
     na_http_io_t io = NA_HTTP_FAILED;
     long status = 0;
@@ -1141,7 +1148,7 @@ static void portal_fallback_case(const char* name)
             .fb_io = {NA_HTTP_RECEIVED, NA_HTTP_TIMEOUT, NA_HTTP_TIMEOUT},
             .fb_status = {200, 0, 0}
         };
-        const na_transport_t t = {.ctx = &m, .get = fb_mock_get, .get_bound = fb_mock_get_bound};
+        const na_transport_t t = {.ctx = &m, .clock = fb_time, .get = fb_mock_get, .get_bound = fb_mock_get_bound};
         CHECK(na_portal_probe(&t, &primary, &config, 7000, &portal) == NA_PORTAL_OPEN);
         CHECK(portal.via_fallback && portal.fallback_attempted && portal.status == 200);
         CHECK(strcmp(portal.fallback_host, "223.5.5.5") == 0 && portal.base.host[0] == '\0');
@@ -1154,6 +1161,14 @@ static void portal_fallback_case(const char* name)
         m.call_count = 0;
         CHECK(na_portal_probe(&t, &primary, &config, 1200, &portal) == NA_PORTAL_OPEN);
         CHECK(m.call_count == 2 && m.calls[1].timeout_ms == 1200);
+        m.call_count = 0;
+        m.cost = 1200;
+        CHECK(na_portal_probe(&t, &primary, &config, 1200, &portal) == NA_PORTAL_TIMEOUT);
+        CHECK(m.call_count == 1 && !portal.fallback_attempted);
+        m.call_count = 0;
+        m.cost = 700;
+        CHECK(na_portal_probe(&t, &primary, &config, 1200, &portal) == NA_PORTAL_OPEN);
+        CHECK(m.call_count == 2 && m.calls[1].timeout_ms == 500);
     } else if (strcmp(name, "portal_fallback_302_portal") == 0) {
         struct fallback_mock m = {
             .primary_io = NA_HTTP_TIMEOUT,
@@ -1165,7 +1180,7 @@ static void portal_fallback_case(const char* name)
                 NULL, NULL
             }
         };
-        const na_transport_t t = {.ctx = &m, .get = fb_mock_get, .get_bound = fb_mock_get_bound};
+        const na_transport_t t = {.ctx = &m, .clock = fb_time, .get = fb_mock_get, .get_bound = fb_mock_get_bound};
         CHECK(na_portal_probe(&t, &primary, &config, 5000, &portal) == NA_PORTAL_AUTH);
         CHECK(portal.via_fallback && portal.fallback_attempted && portal.from_redirect);
         CHECK(strcmp(portal.fallback_host, "223.5.5.5") == 0 && portal.status == 302);
@@ -1180,7 +1195,7 @@ static void portal_fallback_case(const char* name)
             .fb_status = {0, 301, 0},
             .fb_location = {NULL, "https://1.1.1.1/", NULL}
         };
-        const na_transport_t t = {.ctx = &m, .get = fb_mock_get, .get_bound = fb_mock_get_bound};
+        const na_transport_t t = {.ctx = &m, .clock = fb_time, .get = fb_mock_get, .get_bound = fb_mock_get_bound};
         CHECK(na_portal_probe(&t, &primary, &config, 5000, &portal) == NA_PORTAL_OPEN);
         CHECK(portal.via_fallback && portal.fallback_attempted && portal.status == 301);
         CHECK(strcmp(portal.fallback_host, "1.1.1.1") == 0 && portal.base.host[0] == '\0');
@@ -1201,7 +1216,7 @@ static void portal_fallback_case(const char* name)
             .primary_io = NA_HTTP_TIMEOUT,
             .fb_io = {NA_HTTP_TIMEOUT, NA_HTTP_TIMEOUT, NA_HTTP_TIMEOUT}
         };
-        const na_transport_t t = {.ctx = &m, .get = fb_mock_get, .get_bound = fb_mock_get_bound};
+        const na_transport_t t = {.ctx = &m, .clock = fb_time, .get = fb_mock_get, .get_bound = fb_mock_get_bound};
         CHECK(na_portal_probe(&t, &primary, &config, 5000, &portal) == NA_PORTAL_TIMEOUT);
         CHECK(!portal.via_fallback && portal.fallback_attempted && portal.fallback_host[0] == '\0');
         CHECK(m.call_count == 4);
@@ -1215,7 +1230,7 @@ static void portal_fallback_case(const char* name)
             .fb_io = {NA_HTTP_FAILED, NA_HTTP_TIMEOUT, NA_HTTP_RECEIVED},
             .fb_status = {0, 0, 204}
         };
-        const na_transport_t t = {.ctx = &m, .get = fb_mock_get, .get_bound = fb_mock_get_bound};
+        const na_transport_t t = {.ctx = &m, .clock = fb_time, .get = fb_mock_get, .get_bound = fb_mock_get_bound};
         CHECK(na_portal_probe(&t, &primary, &config, 5000, &portal) == NA_PORTAL_OPEN);
         CHECK(portal.via_fallback && portal.fallback_attempted && portal.status == 204);
         CHECK(strcmp(portal.fallback_host, "119.29.29.29") == 0 && m.call_count == 4);
@@ -1234,7 +1249,7 @@ static void portal_fallback_case(const char* name)
             .fb_io = {NA_HTTP_TIMEOUT, NA_HTTP_RECEIVED, NA_HTTP_TIMEOUT},
             .fb_status = {0, 200, 0}
         };
-        const na_transport_t t = {.ctx = &m, .get = fb_mock_get, .get_bound = fb_mock_get_bound};
+        const na_transport_t t = {.ctx = &m, .clock = fb_time, .get = fb_mock_get, .get_bound = fb_mock_get_bound};
         CHECK(na_portal_probe_bound(&t, &primary, &config, "10.10.20.30", 42, 5000, &portal) == NA_PORTAL_OPEN);
         CHECK(m.call_count == 3);
         for (unsigned i = 0; i < m.call_count; ++i) {
@@ -1514,6 +1529,15 @@ static void auto_auth_runtime_toggle(void)
     f.probe_failed = true;
     CHECK(na_engine_step(&e) == UINT64_MAX);
     CHECK(e.status == NA_ENGINE_MANUAL && !e.recovering && e.probe_due_ms == UINT64_MAX);
+
+    cfg.enabled = false;
+    f = (struct fake){0};
+    na_engine_init(&e, &flow, &probe, capture_log, &f);
+    na_engine_command(&e, NA_COMMAND_CONNECT);
+    na_engine_step(&e);
+    na_engine_command(&e, NA_COMMAND_REAUTH);
+    na_engine_step(&e);
+    CHECK(!f.events[0] && e.status != NA_ENGINE_ONLINE);
 
     /* D) enabled=false with auto_auth=true disables auto_auth_enabled(): RETRY stops in MANUAL,
      *    and ONLINE 2x14 expiry stops in MANUAL without auto-recovery. */

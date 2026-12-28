@@ -10,6 +10,7 @@ typedef struct {
     na_link_t link;
     unsigned type; /* Windows IF_TYPE_*. */
     unsigned ipv4_metric;
+    unsigned speed_mbps;
     bool up;
     bool hardware_interface;
     bool connector_present;
@@ -22,6 +23,7 @@ bool na_win32_visit_adapters(na_adapter_visitor visit, void* ctx);
 #define NA_IF_TYPE_ETHERNET 6u
 #define NA_IF_TYPE_WIFI 71u
 
+bool na_win32_adapter_eligible(const na_adapter_t* adapter);
 unsigned na_win32_adapter_rank(const na_adapter_t* adapter);
 bool na_win32_select_adapter(const char* preferred_ipv4, na_link_t* link);
 bool na_win32_select_adapter_by_type(unsigned if_type, const char* preferred_ipv4, na_link_t* link);

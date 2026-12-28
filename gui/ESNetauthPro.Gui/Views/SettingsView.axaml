@@ -1,522 +1,69 @@
 <UserControl xmlns="https://github.com/avaloniaui"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:views="clr-namespace:ESNetauthPro.Gui.Views"
              xmlns:models="clr-namespace:ESNetauthPro.Gui.Models"
              x:Class="ESNetauthPro.Gui.Views.SettingsView">
-  <ScrollViewer HorizontalScrollBarVisibility="Disabled"
-                VerticalScrollBarVisibility="Auto">
-    <StackPanel Margin="24,20,24,28" Spacing="16">
-      <!-- Page Header -->
-      <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
-        <StackPanel Grid.Column="0" Spacing="4">
-          <StackPanel Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
-            <TextBlock Text="设置" Classes="page-title" VerticalAlignment="Center" />
-            <Border Background="#F3F4F6" CornerRadius="10" Padding="9,3" VerticalAlignment="Center">
-              <TextBlock x:Name="ConfigRevisionText"
-                         Text="修订号 —"
-                         FontSize="11.5"
-                         FontWeight="Medium"
-                         Foreground="#6B7280" />
-            </Border>
-            <Border x:Name="UnsavedBadge"
-                    Background="#FEF3C7"
-                    BorderBrush="#FDE68A"
-                    BorderThickness="1"
-                    CornerRadius="10"
-                    Padding="9,3"
-                    VerticalAlignment="Center"
-                    IsVisible="False">
-              <TextBlock Text="有未保存更改"
-                         FontSize="11.5"
-                         FontWeight="SemiBold"
-                         Foreground="#B45309" />
-            </Border>
-          </StackPanel>
-          <TextBlock Text="配置校园网认证参数、服务选项与多账号信息（修改后点击“保存并应用”生效）"
-                     Classes="muted"
-                     TextWrapping="Wrap" />
+  <Grid RowDefinitions="Auto,Auto,*,Auto">
+    <Border BorderBrush="{DynamicResource BorderBrushLight}" BorderThickness="0,0,0,1" Margin="38,0">
+      <Grid ColumnDefinitions="*,Auto">
+        <StackPanel Orientation="Horizontal" Spacing="24">
+          <Button x:Name="Tab0" Classes="tab active" Tag="0" Content="账号与认证" Click="OnTab"/>
+          <Button x:Name="Tab1" Classes="tab" Tag="1" Content="网卡设置" Click="OnTab"/>
+          <Button x:Name="Tab2" Classes="tab" Tag="2" Content="通用" Click="OnTab"/>
+          <Button x:Name="Tab3" Classes="tab" Tag="3" Content="关于" Click="OnTab"/>
         </StackPanel>
-
-        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-          <Button x:Name="BtnReloadConfig"
-                  Content="重新加载"
-                  Classes="outline"
-                  Click="OnReloadClick" />
-          <Button x:Name="BtnSaveApply"
-                  Content="保存并应用"
-                  Classes="primary"
-                  Click="OnSaveApplyClick" />
-        </StackPanel>
+        <TextBlock x:Name="UnsavedBadge" Grid.Column="1" Classes="warning" IsVisible="False" Text="有未保存更改" FontSize="12" VerticalAlignment="Center"/>
       </Grid>
-
-      <!-- Feedback Banner -->
-      <Border x:Name="FeedbackBanner" Classes="banner-error" IsVisible="False">
-        <TextBlock x:Name="FeedbackText" TextWrapping="Wrap" FontSize="13" />
-      </Border>
-
-      <!-- Card 0A: 会话分配（主会话 / 副会话与认证方式） -->
-      <Border Classes="card">
-        <StackPanel Spacing="14">
-          <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
-            <Grid Grid.Column="0" ColumnDefinitions="Auto,*" ColumnSpacing="10" VerticalAlignment="Center">
-              <TextBlock Grid.Column="0" Text="会话分配" Classes="card-title" VerticalAlignment="Center" />
-              <Border Grid.Column="1"
-                      Background="#EFF6FF"
-                      CornerRadius="10"
-                      Padding="9,3"
-                      HorizontalAlignment="Left"
-                      VerticalAlignment="Center">
-                <TextBlock x:Name="SessionSummaryPillText"
-                           Text="主会话：以太网 (Windows 端) · 副会话：Wi‑Fi (移动端)"
-                           FontSize="12"
-                           FontWeight="Medium"
-                           Foreground="#1D4ED8"
-                           TextTrimming="CharacterEllipsis" />
-              </Border>
+    </Border>
+    <Border Grid.Row="1" x:Name="FeedbackBanner" IsVisible="False" Margin="38,10,38,0">
+      <TextBlock x:Name="FeedbackText" TextWrapping="Wrap" FontSize="13"/>
+    </Border>
+    <ScrollViewer x:Name="PageScroll" Grid.Row="2" HorizontalScrollBarVisibility="Disabled">
+      <StackPanel Margin="38,24,38,28" Spacing="20">
+        <StackPanel x:Name="Page0" Spacing="16">
+          <StackPanel x:Name="AccountsEditor" Spacing="14">
+            <Grid ColumnDefinitions="*,Auto">
+              <TextBlock Classes="card-title" Text="认证账号" VerticalAlignment="Center"/>
+              <Button x:Name="BtnAddAccount" Grid.Column="1" Classes="plain" Content="＋  新增账号" Click="OnAddAccountClick"/>
             </Grid>
-
-            <Button x:Name="BtnApplySessions"
-                    Grid.Column="1"
-                    Content="应用会话分配"
-                    Classes="primary"
-                    Click="OnApplySessionsClick" />
-          </Grid>
-
-          <TextBlock Text="指定主会话网卡（另一张自动作为副会话），并为两张网卡分别指定认证方式（两张网卡不能相同，冲突时将自动交换）。应用后会注销旧会话并重新认证。"
-                     Classes="muted"
-                     TextWrapping="Wrap" />
-
-          <!-- Swap Notice Banner -->
-          <Border x:Name="SessionSwapBanner"
-                  Background="#FEF3C7"
-                  BorderBrush="#FDE68A"
-                  BorderThickness="1"
-                  CornerRadius="8"
-                  Padding="11,8"
-                  IsVisible="False">
-            <TextBlock x:Name="SessionSwapText"
-                       FontSize="12.5"
-                       FontWeight="Medium"
-                       Foreground="#B45309"
-                       TextWrapping="Wrap" />
-          </Border>
-
-          <Grid ColumnDefinitions="*,*,*" ColumnSpacing="14">
-            <StackPanel Grid.Column="0" Spacing="5">
-              <TextBlock Text="主会话网卡 (main_nic)" Classes="label" />
-              <ComboBox x:Name="ComboMainNic"
-                        HorizontalAlignment="Stretch"
-                        SelectedIndex="0"
-                        SelectionChanged="OnSessionMainNicChanged">
-                <ComboBoxItem Content="以太网 (ethernet)" Tag="ethernet" />
-                <ComboBoxItem Content="Wi‑Fi (wifi)" Tag="wifi" />
-              </ComboBox>
-            </StackPanel>
-
-            <StackPanel Grid.Column="1" Spacing="5">
-              <TextBlock Text="以太网认证方式 (auth.ethernet)" Classes="label" />
-              <ComboBox x:Name="ComboAuthEth"
-                        HorizontalAlignment="Stretch"
-                        SelectedIndex="0"
-                        SelectionChanged="OnSessionAuthEthChanged">
-                <ComboBoxItem Content="Windows 端（AES 静态）" Tag="windows" />
-                <ComboBoxItem Content="移动端（iOS 动态）" Tag="mobile" />
-              </ComboBox>
-            </StackPanel>
-
-            <StackPanel Grid.Column="2" Spacing="5">
-              <TextBlock Text="Wi‑Fi 认证方式 (auth.wifi)" Classes="label" />
-              <ComboBox x:Name="ComboAuthWifi"
-                        HorizontalAlignment="Stretch"
-                        SelectedIndex="1"
-                        SelectionChanged="OnSessionAuthWifiChanged">
-                <ComboBoxItem Content="Windows 端（AES 静态）" Tag="windows" />
-                <ComboBoxItem Content="移动端（iOS 动态）" Tag="mobile" />
-              </ComboBox>
-            </StackPanel>
-          </Grid>
-        </StackPanel>
-      </Border>
-
-      <!-- Card 0B: 启动与托盘行为 -->
-      <Border Classes="card">
-        <StackPanel Spacing="14">
-          <TextBlock Text="启动与托盘行为" Classes="card-title" />
-
-          <Grid ColumnDefinitions="*,*,*" ColumnSpacing="14">
-            <Border Grid.Column="0" Classes="subcard">
-              <StackPanel Spacing="4">
-                <CheckBox x:Name="CheckAutoStart"
-                          Content="开机自启动"
-                          FontSize="13.5"
-                          FontWeight="Medium"
-                          IsCheckedChanged="OnAutoStartChanged" />
-                <TextBlock Text="通过 Windows 计划任务（最高权限）在当前用户登录时自动启动控制台。"
-                           Classes="muted"
-                           Margin="28,0,0,0"
-                           TextWrapping="Wrap" />
-              </StackPanel>
-            </Border>
-
-            <Border Grid.Column="1" Classes="subcard">
-              <StackPanel Spacing="4">
-                <CheckBox x:Name="CheckStartMinimized"
-                          Content="启动时最小化到托盘"
-                          FontSize="13.5"
-                          FontWeight="Medium"
-                          IsCheckedChanged="OnStartMinimizedChanged" />
-                <TextBlock Text="启动后直接隐藏至系统托盘并在后台连接核心服务。"
-                           Classes="muted"
-                           Margin="28,0,0,0"
-                           TextWrapping="Wrap" />
-              </StackPanel>
-            </Border>
-
-            <Border Grid.Column="2" Classes="subcard">
-              <StackPanel Spacing="5">
-                <TextBlock Text="关闭窗口时行为" Classes="label" />
-                <ComboBox x:Name="ComboCloseBehavior"
-                          HorizontalAlignment="Stretch"
-                          SelectedIndex="0"
-                          SelectionChanged="OnCloseBehaviorChanged">
-                  <ComboBoxItem Content="每次询问（默认）" Tag="ask" />
-                  <ComboBoxItem Content="隐藏到任务栏托盘" Tag="tray" />
-                  <ComboBoxItem Content="退出认证并关闭（注销）" Tag="exit" />
-                </ComboBox>
-              </StackPanel>
-            </Border>
-          </Grid>
-        </StackPanel>
-      </Border>
-
-      <!-- Card 0C: 软件更新 -->
-      <Border Classes="card">
-        <StackPanel Spacing="14">
-          <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
-            <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
-              <TextBlock Text="软件更新" Classes="card-title" VerticalAlignment="Center" />
-              <Border Background="#EFF6FF"
-                      CornerRadius="10"
-                      Padding="9,3"
-                      VerticalAlignment="Center">
-                <TextBlock x:Name="UpdateCurrentVersionText"
-                           Text="当前版本：v—"
-                           FontSize="12"
-                           FontWeight="Medium"
-                           Foreground="#1D4ED8" />
-              </Border>
-            </StackPanel>
-
-            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-              <Button x:Name="BtnCancelUpdate"
-                      Content="取消"
-                      Classes="outline"
-                      IsVisible="False"
-                      Click="OnCancelUpdateClick" />
-              <Button x:Name="BtnCheckUpdate"
-                      Content="检查更新"
-                      Classes="outline"
-                      Click="OnCheckUpdateClick" />
-              <Button x:Name="BtnPickLocalUpdate"
-                      Content="从本地更新包…"
-                      Classes="outline"
-                      Click="OnPickLocalUpdateClick" />
-              <Button x:Name="BtnApplyUpdate"
-                      Content="立即更新"
-                      Classes="primary"
-                      IsEnabled="False"
-                      Click="OnApplyUpdateClick" />
-            </StackPanel>
-          </Grid>
-
-          <!-- Update URL input + Save -->
-          <Grid ColumnDefinitions="*,Auto" ColumnSpacing="10">
-            <StackPanel Grid.Column="0" Spacing="5">
-              <TextBlock Text="更新源 URL（指向 update.json 清单，留空则可使用本地更新包）" Classes="label" />
-              <TextBox x:Name="TxtUpdateUrl"
-                       PlaceholderText="https://example.com/releases/update.json" />
-            </StackPanel>
-            <Button x:Name="BtnSaveUpdateUrl"
-                    Grid.Column="1"
-                    Content="保存更新源"
-                    Classes="outline"
-                    VerticalAlignment="Bottom"
-                    Click="OnSaveUpdateUrlClick" />
-          </Grid>
-
-          <!-- Notice -->
-          <Border Background="#FEF3C7"
-                  BorderBrush="#FDE68A"
-                  BorderThickness="1"
-                  CornerRadius="8"
-                  Padding="11,8">
-            <TextBlock Text="提示：远程更新强制使用 HTTPS（仅本机回环允许 HTTP 测试）并通过 SHA-256 校验包完整性（无代码签名）；更新会在安全停用代理/认证并停止内核后仅替换程序文件，绝不覆盖账号、代理订阅、自定义规则与日志，随后自动快速重启。"
-                       FontSize="12.5"
-                       Foreground="#92400E"
-                       TextWrapping="Wrap" />
-          </Border>
-
-          <!-- Discovered manifest details -->
-          <Border x:Name="UpdateInfoSubcard" Classes="subcard" IsVisible="False">
-            <StackPanel Spacing="6">
-              <Grid ColumnDefinitions="*,Auto" ColumnSpacing="10">
-                <TextBlock x:Name="UpdateManifestTitleText"
-                           Grid.Column="0"
-                           FontSize="13.5"
-                           FontWeight="SemiBold"
-                           Foreground="#1F2328"
-                           TextWrapping="Wrap" />
-                <TextBlock x:Name="UpdateManifestDateText"
-                           Grid.Column="1"
-                           FontSize="12"
-                           Foreground="#6B7280"
-                           VerticalAlignment="Center" />
-              </Grid>
-              <TextBlock x:Name="UpdateManifestNotesText"
-                         Classes="muted"
-                         TextWrapping="Wrap" />
-            </StackPanel>
-          </Border>
-
-          <!-- Progress & status -->
-          <StackPanel x:Name="UpdateProgressPanel" Spacing="6" IsVisible="False">
-            <ProgressBar x:Name="UpdateProgressBar"
-                         Minimum="0"
-                         Maximum="100"
-                         Height="6"
-                         CornerRadius="3"
-                         IsVisible="False" />
-            <TextBlock x:Name="UpdateStatusText"
-                       FontSize="12.5"
-                       Foreground="#374151"
-                       TextWrapping="Wrap" />
-          </StackPanel>
-        </StackPanel>
-      </Border>
-
-      <!-- Card 1: 全局与服务配置 -->
-      <Border Classes="card">
-        <StackPanel Spacing="14">
-          <TextBlock Text="全局与服务配置" Classes="card-title" />
-
-          <!-- Toggles Row -->
-          <Grid ColumnDefinitions="*,*,*" ColumnSpacing="14">
-            <Border Grid.Column="0" Classes="subcard">
-              <StackPanel Spacing="4">
-                <CheckBox x:Name="CheckProgramEnabled"
-                          Content="认证启用 (enabled)"
-                          FontSize="13.5"
-                          FontWeight="Medium"
-                          IsCheckedChanged="OnGlobalCheckChanged" />
-                <TextBlock Text="允许执行校园网认证；关闭后将禁止自动连接，并拒绝手动连接与重新认证请求。"
-                           Classes="muted"
-                           Margin="28,0,0,0"
-                           TextWrapping="Wrap" />
-              </StackPanel>
-            </Border>
-
-            <Border x:Name="AutoAuthSubcard" Grid.Column="1" Classes="subcard">
-              <StackPanel Spacing="4">
-                <CheckBox x:Name="CheckAutoAuth"
-                          Content="自动认证与重连 (auto_auth)"
-                          IsChecked="True"
-                          FontSize="13.5"
-                          FontWeight="Medium"
-                          IsCheckedChanged="OnGlobalCheckChanged" />
-                <TextBlock Text="开启后在启动、应用配置或会话切换时自动连接，掉线或认证失败后自动重试；关闭后仅支持手动连接。"
-                           Classes="muted"
-                           Margin="28,0,0,0"
-                           TextWrapping="Wrap" />
-                <TextBlock x:Name="AutoAuthDisabledHint"
-                           Text="当前「认证启用」未勾选，此选项将在启用认证后生效。"
-                           FontSize="11.5"
-                           Foreground="#B45309"
-                           Margin="28,2,0,0"
-                           TextWrapping="Wrap"
-                           IsVisible="False" />
-              </StackPanel>
-            </Border>
-
-            <Border Grid.Column="2" Classes="subcard">
-              <StackPanel Spacing="4">
-                <CheckBox x:Name="CheckWebExternalAcc"
-                          Content="允许外部来源放宽 (web_external_acc)"
-                          FontSize="13.5"
-                          FontWeight="Medium"
-                          IsCheckedChanged="OnGlobalCheckChanged" />
-                <TextBlock Text="仅在监听非回环地址时放宽校验；当前版本仅监听本机回环。"
-                           Classes="muted"
-                           Margin="28,0,0,0"
-                           TextWrapping="Wrap" />
-              </StackPanel>
-            </Border>
-          </Grid>
-
-          <!-- Fields Grid -->
-          <Grid ColumnDefinitions="*,*,*" RowDefinitions="Auto,Auto" ColumnSpacing="14" RowSpacing="12">
-            <StackPanel Grid.Row="0" Grid.Column="0" Spacing="5">
-              <TextBlock Text="日志级别 (log_lv)" Classes="label" TextWrapping="Wrap" />
-              <ComboBox x:Name="ComboLogLevel"
-                        HorizontalAlignment="Stretch"
-                        SelectedIndex="4"
-                        SelectionChanged="OnGlobalSelectionChanged">
-                <ComboBoxItem Content="0 - NONE（关闭）" Tag="0" />
-                <ComboBoxItem Content="1 - FATAL（致命）" Tag="1" />
-                <ComboBoxItem Content="2 - ERROR（错误）" Tag="2" />
-                <ComboBoxItem Content="3 - WARN（警告）" Tag="3" />
-                <ComboBoxItem Content="4 - INFO（信息）" Tag="4" />
-                <ComboBoxItem Content="5 - DEBUG（调试）" Tag="5" />
-                <ComboBoxItem Content="6 - VERBOSE（详细）" Tag="6" />
-              </ComboBox>
-            </StackPanel>
-
-            <StackPanel Grid.Row="0" Grid.Column="1" Spacing="5">
-              <TextBlock Text="日志目录 (log_dir)" Classes="label" TextWrapping="Wrap" />
-              <TextBox x:Name="TxtLogDir"
-                       PlaceholderText="./ 或 logs"
-                       TextChanged="OnGlobalTextChanged" />
-            </StackPanel>
-
-            <StackPanel Grid.Row="0" Grid.Column="2" Spacing="5">
-              <TextBlock Text="本地 API 端口 (web_port)" Classes="label" TextWrapping="Wrap" />
-              <TextBox x:Name="TxtWebPort"
-                       PlaceholderText="1 - 65535（默认 8888）"
-                       TextChanged="OnGlobalTextChanged" />
-            </StackPanel>
-
-            <StackPanel Grid.Row="1" Grid.Column="0" Spacing="5">
-              <TextBlock Text="连接/探测超时 (conn_timeout，秒)" Classes="label" TextWrapping="Wrap" />
-              <TextBox x:Name="TxtConnTimeout"
-                       PlaceholderText="1 - 120（默认 7）"
-                       TextChanged="OnGlobalTextChanged" />
-            </StackPanel>
-
-            <StackPanel Grid.Row="1" Grid.Column="1" Spacing="5">
-              <TextBlock Text="认证操作超时 (op_timeout，秒)" Classes="label" TextWrapping="Wrap" />
-              <TextBox x:Name="TxtOpTimeout"
-                       PlaceholderText="1 - 300（默认 10）"
-                       TextChanged="OnGlobalTextChanged" />
-            </StackPanel>
-
-            <Border Grid.Row="1" Grid.Column="2" Classes="subcard" VerticalAlignment="Bottom" Padding="10,8">
-              <TextBlock Text="修改 API 端口并应用后，GUI 将自动切换至新端口连接。"
-                         Classes="muted"
-                         FontSize="12"
-                         TextWrapping="Wrap" />
-            </Border>
-          </Grid>
-        </StackPanel>
-      </Border>
-
-      <!-- Card 2: 账号管理 -->
-      <Border Classes="card">
-        <StackPanel Spacing="14">
-          <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
-            <Grid Grid.Column="0" ColumnDefinitions="Auto,*" ColumnSpacing="10" VerticalAlignment="Center">
-              <TextBlock Grid.Column="0" Text="账号管理" Classes="card-title" VerticalAlignment="Center" />
-              <Border Grid.Column="1"
-                      Background="#DCFCE7"
-                      CornerRadius="10"
-                      Padding="9,3"
-                      HorizontalAlignment="Left"
-                      VerticalAlignment="Center">
-                <TextBlock x:Name="SelectedAccountPillText"
-                           Text="当前认证账号：—"
-                           FontSize="12"
-                           FontWeight="Medium"
-                           Foreground="#15803D"
-                           TextTrimming="CharacterEllipsis" />
-              </Border>
-            </Grid>
-
-            <Button x:Name="BtnAddAccount"
-                    Grid.Column="1"
-                    Content="+ 新增账号"
-                    Classes="outline"
-                    Click="OnAddAccountClick" />
-          </Grid>
-
-          <Grid ColumnDefinitions="268,*" ColumnSpacing="14">
-            <!-- Left: Accounts List -->
-            <Border Grid.Column="0"
-                    Background="#F9FAFB"
-                    BorderBrush="#E5E7EB"
-                    BorderThickness="1"
-                    CornerRadius="8"
-                    Padding="8">
-              <ScrollViewer MaxHeight="380"
-                            HorizontalScrollBarVisibility="Disabled"
-                            VerticalScrollBarVisibility="Auto">
-                <ItemsControl x:Name="AccountsItemsControl">
-                  <ItemsControl.ItemTemplate>
-                    <DataTemplate x:DataType="models:AccountDraftItem">
-                      <Border Background="{Binding RowBackground}"
-                              BorderBrush="{Binding RowBorderBrush}"
-                              BorderThickness="1"
-                              CornerRadius="8"
-                              Padding="10,8"
-                              Margin="0,0,0,6">
-                        <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
-                          <Button Grid.Column="0"
-                                  Click="OnEditAccountRowClick"
-                                  Tag="{Binding Id}"
-                                  Classes="node-btn"
-                                  HorizontalAlignment="Stretch"
-                                  HorizontalContentAlignment="Stretch">
-                            <StackPanel Spacing="3">
-                              <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
-                                <TextBlock Text="{Binding DisplayTitle}"
-                                           FontSize="13.5"
-                                           FontWeight="SemiBold"
-                                           Foreground="#1F2328"
-                                           TextTrimming="CharacterEllipsis"
-                                           MaxWidth="145" />
-                                <Border Background="{Binding SelectedBadgeBackground}"
-                                        CornerRadius="8"
-                                        Padding="6,1"
-                                        VerticalAlignment="Center"
-                                        IsVisible="{Binding IsSelectedForAuth}">
-                                  <TextBlock Text="当前"
-                                             FontSize="11"
-                                             FontWeight="SemiBold"
-                                             Foreground="{Binding SelectedBadgeForeground}" />
-                                </Border>
-                              </StackPanel>
-                              <TextBlock Text="{Binding Subtitle}"
-                                         FontSize="11.5"
-                                         Foreground="#6B7280"
-                                         TextTrimming="CharacterEllipsis" />
-                            </StackPanel>
-                          </Button>
-
-                          <Button Grid.Column="1"
-                                  Content="选用"
-                                  Tag="{Binding Id}"
-                                  Classes="outline"
-                                  Padding="8,4"
-                                  FontSize="11.5"
-                                  VerticalAlignment="Center"
-                                  IsVisible="{Binding IsNotSelectedForAuth}"
-                                  Click="OnSelectAccountForAuthClick" />
-                        </Grid>
-                      </Border>
-                    </DataTemplate>
-                  </ItemsControl.ItemTemplate>
-                </ItemsControl>
+            <Border Classes="card">
+              <ScrollViewer MaxHeight="286" HorizontalScrollBarVisibility="Disabled">
+              <ItemsControl x:Name="AccountsItemsControl">
+                <ItemsControl.ItemTemplate>
+                  <DataTemplate x:DataType="models:AccountDraftItem">
+                    <Border Classes="section-row" MinHeight="68">
+                      <Grid ColumnDefinitions="Auto,*,Auto,Auto,Auto" ColumnSpacing="13" VerticalAlignment="Center">
+                        <Path Classes="icon" Data="M17,7a5,5 0 1,1 -10,0a5,5 0 1,1 10,0 M3,22Q3,13 12,13Q21,13 21,22"/>
+                        <StackPanel Grid.Column="1" Spacing="4">
+                          <TextBlock Classes="value" Text="{Binding DisplayTitle}" TextTrimming="CharacterEllipsis"/>
+                          <TextBlock Classes="muted" Text="{Binding Subtitle}" TextTrimming="CharacterEllipsis"/>
+                        </StackPanel>
+                        <TextBlock Grid.Column="2" Text="●  默认账号" Classes="good" VerticalAlignment="Center" IsVisible="{Binding IsSelectedForAuth}" FontSize="13"/>
+                        <Button Grid.Column="2" Content="选用" Classes="outline" Click="OnSelectAccountForAuthClick" Tag="{Binding Id}" IsVisible="{Binding IsNotSelectedForAuth}"/>
+                        <Button Grid.Column="3" Classes="plain" ToolTip.Tip="编辑账号" Click="OnEditAccountRowClick" Tag="{Binding Id}">
+                          <Path Classes="icon" Width="16" Data="M3,21L4,16L18,2L22,6L8,20Z M15,5L19,9"/>
+                        </Button>
+                        <Button Grid.Column="4" Classes="plain" ToolTip.Tip="删除账号" Click="OnDeleteAccountClick" Tag="{Binding Id}">
+                          <Path Classes="icon" Width="16" Data="M2,5H22 M8,5V2H16V5 M5,5L6,22H18L19,5 M10,9V17 M14,9V17"/>
+                        </Button>
+                      </Grid>
+                    </Border>
+                  </DataTemplate>
+                </ItemsControl.ItemTemplate>
+              </ItemsControl>
               </ScrollViewer>
             </Border>
-
-            <!-- Right: Selected Account Editor -->
-            <Border Grid.Column="1" Classes="subcard" Padding="14">
+            <Border x:Name="EditPanel" Classes="card" IsVisible="False" Padding="20">
               <StackPanel Spacing="12">
                 <Grid ColumnDefinitions="*,Auto" ColumnSpacing="10">
                   <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-                    <TextBlock Text="账号编辑" FontSize="14" FontWeight="SemiBold" Foreground="#1F2328" VerticalAlignment="Center" />
-                    <Border Background="#FFFFFF" BorderBrush="#E5E7EB" BorderThickness="1" CornerRadius="6" Padding="7,2">
+                    <TextBlock Text="账号编辑" FontSize="14" FontWeight="SemiBold" Foreground="{DynamicResource TextPrimaryBrush}" VerticalAlignment="Center" />
+                    <Border Background="{DynamicResource CardBgBrush}" BorderBrush="{DynamicResource BorderBrushLight}" BorderThickness="1" CornerRadius="6" Padding="7,2">
                       <TextBlock x:Name="EditAccountIdText"
                                  Text="—"
                                  FontSize="11.5"
                                  FontFamily="Consolas, Cascadia Mono, monospace"
-                                 Foreground="#4B5563" />
+                                 Foreground="{DynamicResource TextSecondaryBrush}" />
                     </Border>
                   </StackPanel>
 
@@ -527,6 +74,7 @@
                             Padding="10,5"
                             FontSize="12"
                             Click="OnSetEditingAsSelectedClick" />
+                    <Button Classes="plain" Content="收起" Click="OnHideEdit" />
                     <Button x:Name="BtnDeleteAccount"
                             Content="删除账号"
                             Classes="danger"
@@ -538,14 +86,14 @@
 
                 <Grid ColumnDefinitions="*,*" RowDefinitions="Auto,Auto,Auto,Auto" ColumnSpacing="12" RowSpacing="12">
                   <StackPanel Grid.Row="0" Grid.Column="0" Spacing="5">
-                    <TextBlock Text="用户名 (username)" Classes="label" />
+                    <TextBlock Text="用户名" Classes="label" />
                     <TextBox x:Name="TxtAccUsername"
                              PlaceholderText="校园网账号"
                              TextChanged="OnAccountFieldTextChanged" />
                   </StackPanel>
 
                   <StackPanel Grid.Row="0" Grid.Column="1" Spacing="5">
-                    <TextBlock Text="省份 (province)" Classes="label" />
+                    <TextBlock Text="省份" Classes="label" />
                     <ComboBox x:Name="ComboAccProvince"
                               HorizontalAlignment="Stretch"
                               SelectedIndex="0"
@@ -555,14 +103,15 @@
                   </StackPanel>
 
                   <StackPanel Grid.Row="1" Grid.Column="0" Spacing="5">
-                    <TextBlock Text="认证门户主机 (portal)" Classes="label" />
+                    <TextBlock Text="认证门户主机" Classes="label" />
                     <TextBox x:Name="TxtAccPortal"
+                             ToolTip.Tip="仅支持 IPv4 地址或可解析为 IPv4 的域名，暂不支持 IPv6。"
                              PlaceholderText="175.12.104.1"
                              TextChanged="OnAccountFieldTextChanged" />
                   </StackPanel>
 
                   <StackPanel Grid.Row="1" Grid.Column="1" Spacing="5">
-                    <TextBlock Text="门户端口 (portal_port)" Classes="label" />
+                    <TextBlock Text="门户端口" Classes="label" />
                     <TextBox x:Name="TxtAccPortalPort"
                              PlaceholderText="10001"
                              TextChanged="OnAccountFieldTextChanged" />
@@ -577,13 +126,12 @@
 
                   <StackPanel Grid.Row="3" Grid.Column="0" Grid.ColumnSpan="2" Spacing="6">
                     <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
-                      <TextBlock Grid.Column="0" Text="密码 (password)" Classes="label" VerticalAlignment="Center" />
+                      <TextBlock Grid.Column="0" Text="密码" Classes="label" VerticalAlignment="Center" />
                       <TextBlock x:Name="AccPasswordStatusText"
                                  Grid.Column="1"
                                  Text="—"
                                  FontSize="12"
                                  FontWeight="Medium"
-                                 Foreground="#6B7280"
                                  VerticalAlignment="Center" />
                     </Grid>
 
@@ -603,9 +151,294 @@
                 </Grid>
               </StackPanel>
             </Border>
-          </Grid>
+          </StackPanel>
+          <StackPanel x:Name="GlobalEditor" Spacing="16">
+            <TextBlock Text="认证设置" Classes="card-title" Margin="0,12,0,0"/>
+            <Border Classes="card">
+              <StackPanel>
+                <Border Classes="section-row" BorderThickness="0">
+                  <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="14" VerticalAlignment="Center">
+                    <Path Classes="icon" Data="M3,5L12,1L21,5V12Q21,18 12,23Q3,18 3,12Z M8,12L11,15L16,9"/>
+                    <StackPanel Grid.Column="1" Spacing="4" VerticalAlignment="Center">
+                      <TextBlock Text="启用认证" />
+                      <TextBlock Text="关闭后将停止所有网卡的校园认证" Classes="muted" TextWrapping="Wrap"/>
+                    </StackPanel>
+                    <ToggleSwitch x:Name="CheckProgramEnabled" AutomationProperties.Name="启用认证" Grid.Column="2" IsCheckedChanged="OnGlobalCheckChanged" />
+                  </Grid>
+                </Border>
+                <Border Classes="section-row" x:Name="AutoAuthSubcard">
+                  <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="14">
+                    <Path Classes="icon" Data="M3,11A9,9 0 0,1 19,6L21,8 M21,3V8H16 M21,13A9,9 0 0,1 5,18L3,16 M3,21V16H8"/>
+                    <StackPanel Grid.Column="1" Spacing="4" VerticalAlignment="Center">
+                      <TextBlock Text="自动认证与重连"/>
+                      <TextBlock Classes="muted" Text="启动时自动连接，连接掉线后重试"/>
+                      <TextBlock x:Name="AutoAuthDisabledHint" Classes="warning" Text="启用认证后生效" FontSize="12" IsVisible="False"/>
+                    </StackPanel>
+                    <ToggleSwitch x:Name="CheckAutoAuth" AutomationProperties.Name="自动认证与重连" Grid.Column="2" IsCheckedChanged="OnGlobalCheckChanged"/>
+                  </Grid>
+                </Border>
+              </StackPanel>
+            </Border>
+            <TextBlock Text="连接参数" Classes="card-title" Margin="0,12,0,0"/>
+            <Border Classes="card" Padding="22,14">
+              <Grid ColumnDefinitions="*,Auto">
+                <StackPanel Spacing="5">
+                  <TextBlock x:Name="SelectedAccountPillText" Text="默认账号" Classes="value" TextTrimming="CharacterEllipsis"/>
+                  <TextBlock x:Name="PortalInfo" Classes="muted" TextTrimming="CharacterEllipsis"/>
+                </StackPanel>
+                <Button Grid.Column="1" Classes="outline" Content="连接设置" Click="OnEditDefault"/>
+              </Grid>
+            </Border>
+          </StackPanel>
         </StackPanel>
-      </Border>
-    </StackPanel>
-  </ScrollViewer>
+        <StackPanel x:Name="Page1" IsVisible="False" Spacing="16">
+          <TextBlock Classes="card-title" Text="网卡与聚合"/>
+          <Border Classes="card" x:Name="AdapterOptions">
+            <StackPanel>
+              <Border Classes="section-row" BorderThickness="0">
+                <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="14" VerticalAlignment="Center">
+                  <Path Classes="icon" Data="M2,3H22V17H2Z M12,17V21 M8,21H16"/>
+                  <StackPanel Grid.Column="1" Spacing="4" VerticalAlignment="Center">
+                    <TextBlock Text="显示虚拟网卡" />
+                    <TextBlock Text="隐藏网卡不会停用已配置的线路" Classes="muted" TextWrapping="Wrap"/>
+                  </StackPanel>
+                  <ToggleSwitch x:Name="Virtual" AutomationProperties.Name="显示虚拟网卡" Grid.Column="2" IsCheckedChanged="OnVirtual" />
+                </Grid>
+              </Border>
+              <Border Classes="section-row">
+                <Grid ColumnDefinitions="*,Auto" ColumnSpacing="16" VerticalAlignment="Center">
+                  <StackPanel Spacing="4">
+                    <TextBlock Text="聚合权重"/>
+                    <TextBlock Classes="muted" Text="自动模式按网卡链路速率分配新连接。手动模式可逐卡设置权重。" TextWrapping="Wrap"/>
+                  </StackPanel>
+                  <ComboBox Grid.Column="1" x:Name="WeightMode" Width="124" SelectionChanged="OnWeightMode">
+                    <ComboBoxItem Content="自动分配"/>
+                    <ComboBoxItem Content="手动设置"/>
+                  </ComboBox>
+                </Grid>
+              </Border>
+            </StackPanel>
+          </Border>
+          <TextBlock Classes="card-title" Text="网络接口" Margin="0,12,0,0"/>
+          <views:LinkList x:Name="Adapters"/>
+          <TextBlock Classes="muted" Text="点按网卡右侧的 ••• 可选择主网卡、账号和认证方式，或设置是否参与聚合。网卡设置单独保存。" TextWrapping="Wrap"/>
+        </StackPanel>
+        <StackPanel x:Name="Page2" IsVisible="False" Spacing="16">
+          <TextBlock Classes="card-title" Text="启动与托盘"/>
+          <Border Classes="card">
+            <StackPanel>
+              <Border Classes="section-row" BorderThickness="0">
+                <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="14" VerticalAlignment="Center">
+                  <Path Classes="icon" Data="M2,3H22V17H2Z M12,17V21 M8,21H16"/>
+                  <StackPanel Grid.Column="1" Spacing="4" VerticalAlignment="Center">
+                    <TextBlock Text="开机自启动" />
+                    <TextBlock Text="登录 Windows 时以最高权限启动" Classes="muted" TextWrapping="Wrap"/>
+                  </StackPanel>
+                  <ToggleSwitch x:Name="CheckAutoStart" AutomationProperties.Name="开机自启动" Grid.Column="2" IsCheckedChanged="OnAutoStartChanged" />
+                </Grid>
+              </Border>
+              <Border Classes="section-row">
+                <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="14" VerticalAlignment="Center">
+                  <Path Classes="icon" Data="M2,7L12,2L22,7L12,12Z M2,12L12,17L22,12 M2,17L12,22L22,17"/>
+                  <StackPanel Grid.Column="1" Spacing="4" VerticalAlignment="Center">
+                    <TextBlock Text="启动时最小化到托盘" />
+
+                  </StackPanel>
+                  <ToggleSwitch x:Name="CheckStartMinimized" AutomationProperties.Name="启动时最小化到托盘" Grid.Column="2" IsCheckedChanged="OnStartMinimizedChanged" />
+                </Grid>
+              </Border>
+              <Border Classes="section-row">
+                <Grid ColumnDefinitions="*,Auto">
+                  <TextBlock Text="关闭窗口时" VerticalAlignment="Center"/>
+                  <ComboBox Grid.Column="1" x:Name="ComboCloseBehavior"
+                            HorizontalAlignment="Stretch"
+                            SelectedIndex="0"
+                            SelectionChanged="OnCloseBehaviorChanged">
+                    <ComboBoxItem Content="每次询问（默认）" Tag="ask" />
+                    <ComboBoxItem Content="隐藏到任务栏托盘" Tag="tray" />
+                    <ComboBoxItem Content="退出认证并关闭（注销）" Tag="exit" />
+                  </ComboBox>
+                </Grid>
+              </Border>
+            </StackPanel>
+          </Border>
+          <TextBlock Classes="card-title" Text="服务设置" Margin="0,12,0,0"/>
+          <Border Classes="card" Padding="20" x:Name="ServiceEditor">
+            <StackPanel Spacing="16">
+              <!-- Fields Grid -->
+              <Grid ColumnDefinitions="*,*,*" RowDefinitions="Auto,Auto" ColumnSpacing="14" RowSpacing="12">
+                <StackPanel Grid.Row="0" Grid.Column="0" Spacing="5">
+                  <TextBlock Text="日志级别" Classes="label" TextWrapping="Wrap" />
+                  <ComboBox x:Name="ComboLogLevel"
+                            HorizontalAlignment="Stretch"
+                            SelectedIndex="4"
+                            SelectionChanged="OnGlobalSelectionChanged">
+                    <ComboBoxItem Content="0 - NONE（关闭）" Tag="0" />
+                    <ComboBoxItem Content="1 - FATAL（致命）" Tag="1" />
+                    <ComboBoxItem Content="2 - ERROR（错误）" Tag="2" />
+                    <ComboBoxItem Content="3 - WARN（警告）" Tag="3" />
+                    <ComboBoxItem Content="4 - INFO（信息）" Tag="4" />
+                    <ComboBoxItem Content="5 - DEBUG（调试）" Tag="5" />
+                    <ComboBoxItem Content="6 - VERBOSE（详细）" Tag="6" />
+                  </ComboBox>
+                </StackPanel>
+
+                <StackPanel Grid.Row="0" Grid.Column="1" Spacing="5">
+                  <TextBlock Text="日志目录" Classes="label" TextWrapping="Wrap" />
+                  <TextBox x:Name="TxtLogDir"
+                           PlaceholderText="./ 或 logs"
+                           TextChanged="OnGlobalTextChanged" />
+                </StackPanel>
+
+                <StackPanel Grid.Row="0" Grid.Column="2" Spacing="5">
+                  <TextBlock Text="本地 API 端口" Classes="label" TextWrapping="Wrap" />
+                  <TextBox x:Name="TxtWebPort"
+                           PlaceholderText="1 - 65535（默认 8888）"
+                           TextChanged="OnGlobalTextChanged" />
+                </StackPanel>
+
+                <StackPanel Grid.Row="1" Grid.Column="0" Spacing="5">
+                  <TextBlock Text="连接/探测超时 (conn_timeout，秒)" Classes="label" TextWrapping="Wrap" />
+                  <TextBox x:Name="TxtConnTimeout"
+                           PlaceholderText="1 - 120（默认 7）"
+                           TextChanged="OnGlobalTextChanged" />
+                </StackPanel>
+
+                <StackPanel Grid.Row="1" Grid.Column="1" Spacing="5">
+                  <TextBlock Text="认证操作超时 (op_timeout，秒)" Classes="label" TextWrapping="Wrap" />
+                  <TextBox x:Name="TxtOpTimeout"
+                           PlaceholderText="1 - 300（默认 10）"
+                           TextChanged="OnGlobalTextChanged" />
+                </StackPanel>
+
+                <Border Grid.Row="1" Grid.Column="2" Classes="subcard" VerticalAlignment="Bottom" Padding="10,8">
+                  <TextBlock Text="修改 API 端口并应用后，GUI 将自动切换至新端口连接。"
+                             Classes="muted"
+                             FontSize="12"
+                             TextWrapping="Wrap" />
+                </Border>
+              </Grid>
+              <CheckBox x:Name="CheckWebExternalAcc" Content="放宽外部来源校验（仅在监听非回环地址时生效）" IsCheckedChanged="OnGlobalCheckChanged"/>
+            </StackPanel>
+          </Border>
+        </StackPanel>
+        <StackPanel x:Name="Page3" IsVisible="False" Spacing="16">
+          <StackPanel Orientation="Horizontal" Spacing="10">
+            <Image Width="36" Height="36" Source="avares://ESNetauth_Pro/Assets/AppLogo.png"
+                   RenderOptions.BitmapInterpolationMode="HighQuality" />
+            <TextBlock Classes="card-title" VerticalAlignment="Center">ESNetauth <Run Foreground="{DynamicResource BrandBrush}" Text="Pro"/></TextBlock>
+          </StackPanel>
+          <!-- Card 0C: 软件更新 -->
+          <Border Classes="card" Padding="20">
+            <StackPanel Spacing="14">
+              <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
+                <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+                  <TextBlock Text="软件更新" Classes="card-title" VerticalAlignment="Center" />
+                  <Border Background="{DynamicResource PrimarySoftBrush}"
+                          CornerRadius="10"
+                          Padding="9,3"
+                          VerticalAlignment="Center">
+                    <TextBlock x:Name="UpdateCurrentVersionText"
+                               Text="当前版本：v—"
+                               FontSize="12"
+                               FontWeight="Medium"
+                               Foreground="{DynamicResource PrimaryBrush}" />
+                  </Border>
+                </StackPanel>
+
+                <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                  <Button x:Name="BtnCancelUpdate"
+                          Content="取消"
+                          Classes="outline"
+                          IsVisible="False"
+                          Click="OnCancelUpdateClick" />
+                  <Button x:Name="BtnCheckUpdate"
+                          Content="检查更新"
+                          Classes="outline"
+                          Click="OnCheckUpdateClick" />
+                  <Button x:Name="BtnPickLocalUpdate"
+                          Content="从本地更新包…"
+                          Classes="outline"
+                          Click="OnPickLocalUpdateClick" />
+                  <Button x:Name="BtnApplyUpdate"
+                          Content="立即更新"
+                          Classes="primary"
+                          IsEnabled="False"
+                          Click="OnApplyUpdateClick" />
+                </StackPanel>
+              </Grid>
+
+              <!-- Update URL input + Save -->
+              <Grid ColumnDefinitions="*,Auto" ColumnSpacing="10">
+                <StackPanel Grid.Column="0" Spacing="5">
+                  <TextBlock Text="更新源 URL（指向 update.json 清单，留空则可使用本地更新包）" Classes="label" />
+                  <TextBox x:Name="TxtUpdateUrl" TextChanged="OnUpdateSourceChanged"
+                           PlaceholderText="https://example.com/releases/update.json" />
+                </StackPanel>
+                <Button x:Name="BtnSaveUpdateUrl"
+                        Grid.Column="1"
+                        Content="保存更新源"
+                        Classes="outline"
+                        VerticalAlignment="Bottom"
+                        Click="OnSaveUpdateUrlClick" />
+              </Grid>
+
+              <!-- Notice -->
+              <Border Background="{DynamicResource WarningSoftBrush}"
+                      BorderBrush="{DynamicResource WarningSoftBrush}"
+                      BorderThickness="1"
+                      CornerRadius="8"
+                      Padding="11,8">
+                <TextBlock Text="提示：远程更新强制使用 HTTPS（仅本机回环允许 HTTP 测试）并通过 SHA-256 校验包完整性（无代码签名）；更新会在安全停用代理/认证并停止内核后仅替换程序文件，绝不覆盖账号、代理订阅、自定义规则与日志，随后自动快速重启。"
+                           FontSize="12.5"
+                           Foreground="{DynamicResource WarningBrush}"
+                           TextWrapping="Wrap" />
+              </Border>
+
+              <!-- Discovered manifest details -->
+              <Border x:Name="UpdateInfoSubcard" Classes="subcard" IsVisible="False">
+                <StackPanel Spacing="6">
+                  <Grid ColumnDefinitions="*,Auto" ColumnSpacing="10">
+                    <TextBlock x:Name="UpdateManifestTitleText"
+                               Grid.Column="0"
+                               FontSize="13.5"
+                               FontWeight="SemiBold"
+                               Foreground="{DynamicResource TextPrimaryBrush}"
+                               TextWrapping="Wrap" />
+                    <TextBlock x:Name="UpdateManifestDateText"
+                               Grid.Column="1"
+                               FontSize="12"
+                               Foreground="{DynamicResource TextSecondaryBrush}"
+                               VerticalAlignment="Center" />
+                  </Grid>
+                  <TextBlock x:Name="UpdateManifestNotesText"
+                             Classes="muted"
+                             TextWrapping="Wrap" />
+                </StackPanel>
+              </Border>
+
+              <!-- Progress & status -->
+              <StackPanel x:Name="UpdateProgressPanel" Spacing="6" IsVisible="False">
+                <ProgressBar x:Name="UpdateProgressBar"
+                             Minimum="0"
+                             Maximum="100"
+                             Height="6"
+                             CornerRadius="3"
+                             IsVisible="False" />
+                <TextBlock x:Name="UpdateStatusText"
+                           FontSize="12.5"
+                           TextWrapping="Wrap" />
+              </StackPanel>
+            </StackPanel>
+          </Border>
+        </StackPanel>
+
+      </StackPanel>
+    </ScrollViewer>
+    <Grid Grid.Row="3" Margin="38,0,38,22" ColumnDefinitions="*,Auto,Auto" ColumnSpacing="10" x:Name="SaveActions">
+      <TextBlock x:Name="ConfigRevisionText" Classes="muted" VerticalAlignment="Center"/>
+      <Button x:Name="BtnReloadConfig" Grid.Column="1" Content="重新加载" Classes="outline" Click="OnReloadClick"/>
+      <Button x:Name="BtnSaveApply" Grid.Column="2" Content="保存并应用" Classes="primary" Click="OnSaveApplyClick"/>
+    </Grid>
+  </Grid>
 </UserControl>

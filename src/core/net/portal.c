@@ -1,4 +1,5 @@
 #include "net/portal.h"
+#include "platform_if/platform.h"
 
 #include <string.h>
 
@@ -239,6 +240,7 @@ na_portal_state_t na_portal_probe_bound(const na_transport_t* transport, const n
         ((source_ipv4 != NULL && *source_ipv4 != '\0') || interface_index != 0);
     if (!bound && transport->get == NULL) return NA_PORTAL_FAILED;
 
+    const uint64_t start = transport->clock ? transport->clock(transport->ctx) : na_pf_monotonic_ms();
     na_http_get_response_t response = {0};
     const na_http_io_t io = probe_get(transport, bound, url, source_ipv4, interface_index, timeout_ms, &response);
     na_portal_state_t primary_state = NA_PORTAL_FAILED;
@@ -268,11 +270,14 @@ na_portal_state_t na_portal_probe_bound(const na_transport_t* transport, const n
     /* Loopback targets belong to local test harnesses; never leak traffic to public fallback IPs. */
     if (is_loopback_host(url->host)) return primary_state;
 
-    const uint32_t fallback_timeout =
-        timeout_ms < NA_PROBE_FALLBACK_TIMEOUT_MS ? timeout_ms : NA_PROBE_FALLBACK_TIMEOUT_MS;
     for (size_t i = 0; i < sizeof(fallback_probes) / sizeof(*fallback_probes); ++i) {
         const na_url_t* fb = &fallback_probes[i];
         if (same_endpoint(url, fb)) continue;
+        const uint64_t now = transport->clock ? transport->clock(transport->ctx) : na_pf_monotonic_ms();
+        const uint64_t elapsed = now - start;
+        if (elapsed >= timeout_ms) break;
+        const uint32_t left = timeout_ms - (uint32_t)elapsed;
+        const uint32_t fallback_timeout = left < NA_PROBE_FALLBACK_TIMEOUT_MS ? left : NA_PROBE_FALLBACK_TIMEOUT_MS;
         out->fallback_attempted = true;
         na_http_get_response_t fb_response = {0};
         const na_http_io_t fb_io =

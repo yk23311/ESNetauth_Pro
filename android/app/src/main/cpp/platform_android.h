@@ -14,6 +14,7 @@ typedef enum {
 } na_android_link_source_t;
 
 void na_android_log(na_log_level_t level, const char* message);
+bool na_android_bind_failed(void);
 char* na_android_session_path(const char* config_path);
 void na_android_set_link_info(const char* ipv4, const char* gateway, const char* mac,
                               unsigned ifindex, const char* ifname);

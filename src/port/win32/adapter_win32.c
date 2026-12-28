@@ -48,6 +48,12 @@ static void visit_adapter(const IP_ADAPTER_ADDRESSES* a, na_adapter_visitor visi
         adapter.hardware_interface = row.InterfaceAndOperStatusFlags.HardwareInterface;
         adapter.connector_present = row.InterfaceAndOperStatusFlags.ConnectorPresent;
     }
+    const ULONG64 speed = a->ReceiveLinkSpeed;
+    if (speed > 0 && speed != UINT64_MAX && speed / 1000000 <= UINT_MAX)
+        adapter.speed_mbps = (unsigned)(speed / 1000000);
+    wchar_t host[MAX_COMPUTERNAME_LENGTH + 1];
+    DWORD chars = sizeof(host) / sizeof(*host);
+    if (GetComputerNameW(host, &chars)) copy_name(adapter.link.host_name, sizeof(adapter.link.host_name), host);
     copy_name(adapter.name, sizeof(adapter.name), a->FriendlyName);
     copy_name(adapter.description, sizeof(adapter.description), a->Description);
     if (a->AdapterName != NULL) snprintf(adapter.id, sizeof(adapter.id), "%s", a->AdapterName);
@@ -65,13 +71,19 @@ static void visit_adapter(const IP_ADAPTER_ADDRESSES* a, na_adapter_visitor visi
          u != NULL && adapter.link.ipv6[0] == '\0'; u = u->Next) {
         if (u->DadState == IpDadStatePreferred) copy_address(adapter.link.ipv6, sizeof(adapter.link.ipv6), &u->Address, AF_INET6);
     }
+    bool reported = false;
     for (const IP_ADAPTER_UNICAST_ADDRESS* u = a->FirstUnicastAddress; u != NULL; u = u->Next) {
         adapter.link.ipv4[0] = '\0';
         copy_address(adapter.link.ipv4, sizeof(adapter.link.ipv4), &u->Address, AF_INET);
         if (adapter.link.ipv4[0] != '\0') {
             adapter.up = a->OperStatus == IfOperStatusUp && u->DadState == IpDadStatePreferred;
             visit(ctx, &adapter);
+            reported = true;
         }
+    }
+    if (!reported) {
+        adapter.up = false;
+        visit(ctx, &adapter);
     }
 }
 
@@ -123,6 +135,12 @@ static bool tunnel_name(const char* name)
     }
     free(wide);
     return match;
+}
+
+bool na_win32_adapter_eligible(const na_adapter_t* a)
+{
+    return a && a->id[0] && a->name[0] && a->type != IF_TYPE_SOFTWARE_LOOPBACK &&
+           a->type != IF_TYPE_TUNNEL && !tunnel_name(a->name) && !tunnel_name(a->description);
 }
 
 unsigned na_win32_adapter_rank(const na_adapter_t* a)

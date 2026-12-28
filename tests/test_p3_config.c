@@ -15,6 +15,12 @@ int main(void)
     struct na_config cfg;
     put("{\"username\":\"old\",\"password\":\"legacy\",\"province\":\"hunan\",\"web_port\":12345}");
     CHECK(na_config_load(path, &cfg, error, sizeof(error)));
+    char* migrated;
+    size_t migrated_len;
+    CHECK(na_pf_file_read(path, 4096, &migrated, &migrated_len));
+    CHECK(strstr(migrated, "\"password_dpapi\"") && !strstr(migrated, "\"legacy\""));
+    free(migrated);
+    CHECK(na_config_load(path, &cfg, error, sizeof error) && !strcmp(cfg.password, "legacy"));
     CHECK(cfg.account_count == 1 && strcmp(cfg.selected_account_id, cfg.accounts[0].id) == 0);
     CHECK(strcmp(cfg.accounts[0].username, "old") == 0 && cfg.accounts[0].password_set);
     CHECK(strcmp(cfg.province, "hunan") == 0 && cfg.web_port == 12345 && cfg.auto_auth);
@@ -35,6 +41,7 @@ int main(void)
     size_t len;
     CHECK(na_pf_file_read(path, 4096, &raw, &len));
     CHECK(strstr(raw, "\"channel\"") == NULL);
+    CHECK(!strstr(raw, "\"password\"") && strstr(raw, "\"password_dpapi\""));
     const char* first_aa = strstr(raw, "\"auto_auth\"");
     CHECK(first_aa != NULL && strstr(first_aa + 11, "\"auto_auth\"") == NULL);
     free(raw);
@@ -48,6 +55,10 @@ int main(void)
     CHECK(strstr(raw, "\"channel\"") == NULL);
     free(raw);
 
+    put("{\"client_id\":\"existing-id\",\"password_dpapi\":\"broken\"}");
+    CHECK(!na_config_load(path, &cfg, error, sizeof error));
+    CHECK(na_pf_file_read(path, 4096, &raw, &len) && strstr(raw, "broken"));
+    free(raw);
     put("{\"accounts\":[{\"id\":\"a\"},{\"id\":\"a\"}]}");
     CHECK(!na_config_load(path, &cfg, error, sizeof(error)));
     put("{\"channel\":null,\"accounts\":[{\"channel\":\"dos\",\"username\":\"only\"},{\"channel\":[]}] }");

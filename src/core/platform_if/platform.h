@@ -36,6 +36,12 @@ bool na_pf_udp_send(const char* host, uint16_t port, const char* source_ipv4,
 
 /* Paths are UTF-8. The caller frees the read buffer, which has a trailing NUL. */
 bool na_pf_file_read(const char* path, size_t limit, char** out, size_t* out_len);
+#ifdef _WIN32
+/* Private per-user storage. The caller owns the protected hex string. */
+bool na_pf_file_protect(const char* path);
+char* na_pf_protect_text(const char* text);
+bool na_pf_unprotect_text(const char* encoded, char* dst, size_t cap);
+#endif
 /* Creates a file only if its name is unused. */
 bool na_pf_file_create(const char* path, const void* data, size_t len);
 /* Metadata for a regular file, excluding reparse points. mtime is Unix time in seconds. */

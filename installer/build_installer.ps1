@@ -4,13 +4,16 @@
     [string]$StagingDir = '',
     [string]$IsccPath = '',
     [string]$GeoIpPath = '',
-    [string]$Notes = 'v2.2.0: 新增 Inno Setup 安装包、GUI 内置安全更新程序（支持自动快速重启）与 UAC 管理员启动清单。',
+    [string]$Notes = 'v3.0.1 统一 Windows 程序、任务栏、托盘和安装包的绿白标志，网卡设置与确认窗口沿用主窗口的标题栏及深浅主题。',
     [switch]$SyncLooseFiles,
     [switch]$SkipZip,
-    [switch]$SkipInstaller
+    [switch]$SkipInstaller,
+    [ValidatePattern('^[A-Fa-f0-9]{64}$')][string]$GeoIpSha256,
+    [string]$MihomoDllPath = ''
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'BuildPaths.ps1')
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $cmakeFile = Join-Path $repoRoot 'CMakeLists.txt'
@@ -23,8 +26,12 @@ if ([string]::IsNullOrWhiteSpace($Version)) {
         }
     }
     if ([string]::IsNullOrWhiteSpace($Version)) {
-        $Version = '2.2.0'
+        $Version = '3.0.1'
     }
+}
+
+if ($Version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(?:\.[0-9]+)?(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$') {
+    throw "无效的版本号：$Version"
 }
 
 if ([string]::IsNullOrWhiteSpace($OutputDir)) {
@@ -169,39 +176,65 @@ function Write-Sha256File {
 Write-Host "=== ESNetauth_Pro v$Version 打包与安装包构建 ===" -ForegroundColor Cyan
 
 $hostDll = Join-Path $repoRoot 'build\ESNetauthProHost.dll'
-$mihomoDll = Join-Path $repoRoot 'build\mihomo.dll'
+$mihomoDll = if ([string]::IsNullOrWhiteSpace($MihomoDllPath)) {
+    Join-Path $repoRoot 'build\mihomo.dll'
+} else {
+    (Resolve-Path -LiteralPath $MihomoDllPath).ProviderPath
+}
 if (!(Test-Path -LiteralPath $hostDll)) {
     throw "缺少 $hostDll，请先运行 cmake --build build"
 }
 if (!(Test-Path -LiteralPath $mihomoDll)) {
     throw "缺少 $mihomoDll，请先运行 tools\build_mihomo_dll.ps1"
 }
+$provenanceFile = "$mihomoDll.build.json"
+$rebuildMessage = '请运行 tools\build_mihomo_dll.ps1 重新构建 mihomo.dll 和同目录的 mihomo.dll.build.json。'
+if (!(Test-Path -LiteralPath $provenanceFile -PathType Leaf)) { throw "缺少 $provenanceFile。$rebuildMessage" }
+try {
+    $provenance = [IO.File]::ReadAllText($provenanceFile) | ConvertFrom-Json
+} catch {
+    throw "无法读取 $provenanceFile。$rebuildMessage"
+}
+$mihomoHash = (Get-FileHash -LiteralPath $mihomoDll -Algorithm SHA256).Hash
+$wrapperPath = Join-Path $repoRoot 'src\mihomo_dll\mihomo_dll.go'
+$wrapperHash = (Get-FileHash -LiteralPath $wrapperPath -Algorithm SHA256).Hash
+if ($provenance.wrapperSha256 -ne $wrapperHash) {
+    throw "mihomo.dll 构建记录中的 wrapperSha256 缺失或与当前 mihomo_dll.go 不一致。$rebuildMessage"
+}
+if ($provenance.sha256 -ne $mihomoHash -or
+    $provenance.commit -ne 'af0c8cd6fe314e01cad8bb6bfbe3df717262a1a0' -or
+    $provenance.version -cne 'v1.19.35') {
+    throw "mihomo.dll 的哈希、提交或版本与构建记录不一致。$rebuildMessage"
+}
 $resolvedGeoIp = Resolve-GeoIpPath -Requested $GeoIpPath
+if (!(Test-Path -LiteralPath $resolvedGeoIp -PathType Leaf) -or (Get-Item -LiteralPath $resolvedGeoIp).Length -le 0) {
+    throw "geoip.metadb 必须为非空文件：$resolvedGeoIp"
+}
+$geoIpHash = (Get-FileHash -LiteralPath $resolvedGeoIp -Algorithm SHA256).Hash
+if ($GeoIpSha256 -and $geoIpHash -ne $GeoIpSha256) { throw 'geoip.metadb 的 SHA-256 与指定值不一致。' }
+Write-Host "mihomo.dll $($provenance.version) $($provenance.commit) SHA-256 $mihomoHash"
+Write-Host "geoip.metadb $resolvedGeoIp SHA-256 $geoIpHash"
 $resolvedIscc = if (-not $SkipInstaller) { Resolve-IsccPath -Requested $IsccPath } else { '' }
 
 $csproj = Join-Path $repoRoot 'gui\ESNetauthPro.Gui\ESNetauthPro.Gui.csproj'
-$publishDir = Join-Path $PSScriptRoot 'staging_publish'
-
-# 1. Clean publish & staging directories
-foreach ($d in @($publishDir, $StagingDir)) {
-    if (Test-Path -LiteralPath $d) {
-        Remove-Item -LiteralPath $d -Recurse -Force
-    }
-    [void][IO.Directory]::CreateDirectory($d)
-}
-[void][IO.Directory]::CreateDirectory($OutputDir)
-
-# Compute 4-part numeric AssemblyVersion/FileVersion from SemVer string (supports prerelease like 2.3.0-rc.1)
+# Compute 4-part numeric AssemblyVersion/FileVersion from SemVer string (supports prerelease like 3.0.1-rc.1)
 $numericCore = ($Version -replace '^[vV]', '') -replace '[-+].*$', ''
 $verParts = $numericCore.Split('.')
-$asmMajor = if ($verParts.Length -ge 1 -and $verParts[0] -match '^\d+$') { $verParts[0] } else { '2' }
+$asmMajor = if ($verParts.Length -ge 1 -and $verParts[0] -match '^\d+$') { $verParts[0] } else { '3' }
 $asmMinor = if ($verParts.Length -ge 2 -and $verParts[1] -match '^\d+$') { $verParts[1] } else { '0' }
 $asmPatch = if ($verParts.Length -ge 3 -and $verParts[2] -match '^\d+$') { $verParts[2] } else { '0' }
 $asmRev   = if ($verParts.Length -ge 4 -and $verParts[3] -match '^\d+$') { $verParts[3] } else { '0' }
 $assemblyVersion = "$asmMajor.$asmMinor.$asmPatch.$asmRev"
 
-# 2. dotnet publish single-file self-contained
+$stage = New-EsnBuildStage -Repository $repoRoot -Staging $StagingDir -Output $OutputDir
 try {
+    $OutputDir = $stage.Output
+    $publishDir = Join-Path $stage.Root 'publish'
+    $StagingDir = Join-Path $stage.Root 'package'
+    [void][IO.Directory]::CreateDirectory($StagingDir)
+    [void][IO.Directory]::CreateDirectory($OutputDir)
+
+    # 2. dotnet publish single-file self-contained
     Write-Host "[1/5] dotnet publish single-file (win-x64, self-contained, Version=$Version)..." -ForegroundColor Yellow
     & dotnet publish $csproj `
         -c Release `
@@ -216,6 +249,7 @@ try {
         -p:DebugType=None `
         -p:DebugSymbols=false `
         -p:RequireNativeHostDll=true `
+        "-p:MihomoDllPath=$mihomoDll" `
         -p:RequireMihomoDll=true `
         -o $publishDir
     if ($LASTEXITCODE -ne 0) {
@@ -231,118 +265,134 @@ try {
     }
     Write-Host "      已验证单文件 ESNetauth_Pro.exe 内嵌 requireAdministrator UAC 清单。" -ForegroundColor Green
 
-    # 3. Populate staging with exact 10 distributable files
+    # 3. Populate the new package directory and verify the copies
     Write-Host "[2/5] 组装 staging 目录：$StagingDir" -ForegroundColor Yellow
     Copy-Item -LiteralPath $publishedExe -Destination (Join-Path $StagingDir 'ESNetauth_Pro.exe') -Force
     Copy-Item -LiteralPath (Join-Path $publishDir 'ESNetauthProHost.dll') -Destination (Join-Path $StagingDir 'ESNetauthProHost.dll') -Force
     Copy-Item -LiteralPath (Join-Path $publishDir 'mihomo.dll') -Destination (Join-Path $StagingDir 'mihomo.dll') -Force
     Copy-Item -LiteralPath $resolvedGeoIp -Destination (Join-Path $StagingDir 'geoip.metadb') -Force
-} finally {
-    if (Test-Path -LiteralPath $publishDir) {
-        Remove-Item -LiteralPath $publishDir -Recurse -Force -ErrorAction SilentlyContinue
+    if ((Get-FileHash -LiteralPath (Join-Path $StagingDir 'mihomo.dll') -Algorithm SHA256).Hash -ne $mihomoHash -or
+        (Get-FileHash -LiteralPath (Join-Path $StagingDir 'geoip.metadb') -Algorithm SHA256).Hash -ne $geoIpHash) {
+        throw '暂存的 mihomo.dll 或 geoip.metadb 与已校验文件不一致。'
     }
-}
 
-$rulesSrc = Join-Path $repoRoot 'packaging\rules.txt'
-$bypassSrc = Join-Path $repoRoot 'packaging\bypass_processes.txt'
-$readmeSrc = Join-Path $repoRoot 'packaging\使用说明.txt'
-if (!(Test-Path -LiteralPath $rulesSrc)) { throw "缺少模板：$rulesSrc" }
-if (!(Test-Path -LiteralPath $bypassSrc)) { throw "缺少模板：$bypassSrc" }
-if (!(Test-Path -LiteralPath $readmeSrc)) { throw "缺少说明模板：$readmeSrc" }
+    $rulesSrc = Join-Path $repoRoot 'packaging\rules.txt'
+    $bypassSrc = Join-Path $repoRoot 'packaging\bypass_processes.txt'
+    $readmeSrc = Join-Path $repoRoot 'packaging\使用说明.txt'
+    if (!(Test-Path -LiteralPath $rulesSrc)) { throw "缺少模板：$rulesSrc" }
+    if (!(Test-Path -LiteralPath $bypassSrc)) { throw "缺少模板：$bypassSrc" }
+    if (!(Test-Path -LiteralPath $readmeSrc)) { throw "缺少说明模板：$readmeSrc" }
 
-Copy-Item -LiteralPath $rulesSrc -Destination (Join-Path $StagingDir 'rules.txt') -Force
-Copy-Item -LiteralPath $rulesSrc -Destination (Join-Path $StagingDir 'rules.default.txt') -Force
-Copy-Item -LiteralPath $bypassSrc -Destination (Join-Path $StagingDir 'bypass_processes.txt') -Force
-Copy-Item -LiteralPath $bypassSrc -Destination (Join-Path $StagingDir 'bypass_processes.default.txt') -Force
-Copy-Item -LiteralPath $readmeSrc -Destination (Join-Path $StagingDir '使用说明.txt') -Force
+    Copy-Item -LiteralPath $rulesSrc -Destination (Join-Path $StagingDir 'rules.txt') -Force
+    Copy-Item -LiteralPath $rulesSrc -Destination (Join-Path $StagingDir 'rules.default.txt') -Force
+    Copy-Item -LiteralPath $bypassSrc -Destination (Join-Path $StagingDir 'bypass_processes.txt') -Force
+    Copy-Item -LiteralPath $bypassSrc -Destination (Join-Path $StagingDir 'bypass_processes.default.txt') -Force
+    Copy-Item -LiteralPath $readmeSrc -Destination (Join-Path $StagingDir '使用说明.txt') -Force
 
-$sumTargets = @(
-    'ESNetauth_Pro.exe',
-    'ESNetauthProHost.dll',
-    'mihomo.dll',
-    'geoip.metadb',
-    'rules.txt',
-    'rules.default.txt',
-    'bypass_processes.txt',
-    'bypass_processes.default.txt'
-)
-$sumLines = New-Object System.Collections.Generic.List[string]
-foreach ($name in $sumTargets) {
-    $fp = Join-Path $StagingDir $name
-    $h = (Get-FileHash -LiteralPath $fp -Algorithm SHA256).Hash.ToLowerInvariant()
-    $sumLines.Add("$h  $name")
-}
-[IO.File]::WriteAllText(
-    (Join-Path $StagingDir 'SHA256SUMS.txt'),
-    ($sumLines -join "`n") + "`n",
-    [Text.UTF8Encoding]::new($false)
-)
-
-if ($SyncLooseFiles) {
-    Get-ChildItem -LiteralPath $StagingDir -File | ForEach-Object {
-        Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $OutputDir $_.Name) -Force
+    foreach ($notice in @('LICENSE', 'THIRD-PARTY-NOTICES.txt')) {
+        Copy-Item -LiteralPath (Join-Path $repoRoot $notice) -Destination (Join-Path $StagingDir $notice)
     }
-}
 
-# 4. Build portable zip + .sha256 + update.json
-if (-not $SkipZip) {
-    Write-Host "[3/5] 生成绿色版压缩包与 update.json..." -ForegroundColor Yellow
-    Add-Type -AssemblyName System.IO.Compression.FileSystem
-    $zipName = "ESNetauth_Pro-v$Version-win-x64.zip"
-    $zipPath = Join-Path $OutputDir $zipName
-    if (Test-Path -LiteralPath $zipPath) {
-        Remove-Item -LiteralPath $zipPath -Force
-    }
-    [IO.Compression.ZipFile]::CreateFromDirectory(
-        $StagingDir,
-        $zipPath,
-        [IO.Compression.CompressionLevel]::Optimal,
-        $false
+    $sumTargets = @(
+        'ESNetauth_Pro.exe',
+        'ESNetauthProHost.dll',
+        'mihomo.dll',
+        'geoip.metadb',
+        'rules.txt',
+        'rules.default.txt',
+        'bypass_processes.txt',
+        'bypass_processes.default.txt',
+        '使用说明.txt',
+        'LICENSE',
+        'THIRD-PARTY-NOTICES.txt'
     )
-
-    $zipSha = Write-Sha256File -FilePath $zipPath -OutShaFile "$zipPath.sha256"
-
-    $manifestObj = [ordered]@{
-        version = $Version
-        url     = $zipName
-        sha256  = $zipSha
-        notes   = $Notes
-        date    = (Get-Date -Format 'yyyy-MM-dd')
+    $sumLines = New-Object System.Collections.Generic.List[string]
+    foreach ($name in $sumTargets) {
+        $fp = Join-Path $StagingDir $name
+        $h = (Get-FileHash -LiteralPath $fp -Algorithm SHA256).Hash.ToLowerInvariant()
+        $sumLines.Add("$h  $name")
     }
-    $manifestJson = ($manifestObj | ConvertTo-Json -Depth 4) + "`n"
     [IO.File]::WriteAllText(
-        (Join-Path $OutputDir 'update.json'),
-        $manifestJson,
+        (Join-Path $StagingDir 'SHA256SUMS.txt'),
+        ($sumLines -join "`n") + "`n",
         [Text.UTF8Encoding]::new($false)
     )
-    Write-Host "      ZIP:         $zipPath ($zipSha)" -ForegroundColor Green
-    Write-Host "      update.json: $(Join-Path $OutputDir 'update.json')" -ForegroundColor Green
-} else {
-    Write-Host "[3/5] 跳过绿色版 zip 生成 (-SkipZip)" -ForegroundColor DarkGray
-}
 
-# 5. Build Inno Setup installer + .sha256
-if (-not $SkipInstaller) {
-    Write-Host "[4/5] 运行 Inno Setup 编译安装包 ($resolvedIscc)..." -ForegroundColor Yellow
-    $issFile = Join-Path $PSScriptRoot 'ESNetauth_Pro.iss'
-    & $resolvedIscc `
-        "/DAppVersion=$Version" `
-        "/DStagingDir=$StagingDir" `
-        "/DOutputDir=$OutputDir" `
-        $issFile
-    if ($LASTEXITCODE -ne 0) {
-        throw "ISCC 编译失败（exit code $LASTEXITCODE）"
+    if ($SyncLooseFiles) {
+        Get-ChildItem -LiteralPath $StagingDir -File | ForEach-Object {
+            Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $OutputDir $_.Name) -Force
+        }
     }
 
-    $setupName = "ESNetauth_Pro-Setup-$Version-win-x64.exe"
-    $setupPath = Join-Path $OutputDir $setupName
-    if (!(Test-Path -LiteralPath $setupPath)) {
-        throw "未找到预期生成的安装包：$setupPath"
+    # 4. Build portable zip + .sha256 + update.json
+    if (-not $SkipZip) {
+        Write-Host "[3/5] 生成绿色版压缩包与 update.json..." -ForegroundColor Yellow
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $zipName = "ESNetauth_Pro-v$Version-win-x64.zip"
+        $zipPath = Join-Path $OutputDir $zipName
+        if (Test-Path -LiteralPath $zipPath) {
+            Remove-Item -LiteralPath $zipPath -Force
+        }
+        [IO.Compression.ZipFile]::CreateFromDirectory(
+            $StagingDir,
+            $zipPath,
+            [IO.Compression.CompressionLevel]::Optimal,
+            $false
+        )
+
+        $zipSha = Write-Sha256File -FilePath $zipPath -OutShaFile "$zipPath.sha256"
+
+        $manifestObj = [ordered]@{
+            version = $Version
+            url     = $zipName
+            sha256  = $zipSha
+            notes   = $Notes
+            date    = (Get-Date -Format 'yyyy-MM-dd')
+        }
+        $manifestJson = ($manifestObj | ConvertTo-Json -Depth 4) + "`n"
+        [IO.File]::WriteAllText(
+            (Join-Path $OutputDir 'update.json'),
+            $manifestJson,
+            [Text.UTF8Encoding]::new($false)
+        )
+        Write-Host "      ZIP:         $zipPath ($zipSha)" -ForegroundColor Green
+        Write-Host "      update.json: $(Join-Path $OutputDir 'update.json')" -ForegroundColor Green
+    } else {
+        Write-Host "[3/5] 跳过绿色版 zip 生成 (-SkipZip)" -ForegroundColor DarkGray
     }
 
-    $setupSha = Write-Sha256File -FilePath $setupPath -OutShaFile "$setupPath.sha256"
-    Write-Host "[5/5] 完成！安装包：$setupPath" -ForegroundColor Green
-    Write-Host "      SHA-256: $setupSha" -ForegroundColor Green
-} else {
-    Write-Host "[4/5] 跳过 Inno Setup 编译 (-SkipInstaller)" -ForegroundColor DarkGray
+    # 5. Build Inno Setup installer + .sha256
+    if (-not $SkipInstaller) {
+        Write-Host "[4/5] 运行 Inno Setup 编译安装包 ($resolvedIscc)..." -ForegroundColor Yellow
+        $issFile = Join-Path $PSScriptRoot 'ESNetauth_Pro.iss'
+        & $resolvedIscc `
+            "/DAppVersion=$Version" `
+            "/DAppNumericVersion=$assemblyVersion" `
+            "/DStagingDir=$StagingDir" `
+            "/DOutputDir=$OutputDir" `
+            $issFile
+        if ($LASTEXITCODE -ne 0) {
+            throw "ISCC 编译失败（exit code $LASTEXITCODE）"
+        }
+
+        $setupName = "ESNetauth_Pro-Setup-$Version-win-x64.exe"
+        $setupPath = Join-Path $OutputDir $setupName
+        if (!(Test-Path -LiteralPath $setupPath)) {
+            throw "未找到预期生成的安装包：$setupPath"
+        }
+
+        $info = [Diagnostics.FileVersionInfo]::GetVersionInfo($setupPath)
+        $fileVer = [version]::new($info.FileMajorPart, $info.FileMinorPart, $info.FileBuildPart, $info.FilePrivatePart)
+        $productVer = [version]::new($info.ProductMajorPart, $info.ProductMinorPart, $info.ProductBuildPart, $info.ProductPrivatePart)
+        if ($fileVer -ne [version]$assemblyVersion -or $productVer -ne [version]$assemblyVersion) {
+            throw "安装包版本不匹配，预期 $assemblyVersion，文件版本 $fileVer，产品版本 $productVer。"
+        }
+        $setupSha = Write-Sha256File -FilePath $setupPath -OutShaFile "$setupPath.sha256"
+        Write-Host "[5/5] 完成！安装包：$setupPath" -ForegroundColor Green
+        Write-Host "      SHA-256: $setupSha" -ForegroundColor Green
+    } else {
+        Write-Host "[4/5] 跳过 Inno Setup 编译 (-SkipInstaller)" -ForegroundColor DarkGray
+    }
+} finally {
+    Remove-EsnBuildStage -Stage $stage
 }

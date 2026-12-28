@@ -1,5 +1,6 @@
 using System.Collections.ObjectModel;
 using Avalonia.Controls;
+using Avalonia.Controls.Primitives;
 using Avalonia.Interactivity;
 using Avalonia.Media;
 using ESNetauthPro.Gui.Models;
@@ -18,6 +19,9 @@ public partial class LogsView : UserControl
     private bool _isRefreshingList;
     private bool _isUpdatingSelection;
     private string? _selectedFileName;
+    private string _raw = "";
+    private LogEntry[] _entries = [];
+    private int _filter;
 
     public LogsView()
     {
@@ -84,7 +88,7 @@ public partial class LogsView : UserControl
                 _loadFileSeq++;
                 _loadFileCts?.Cancel();
                 SelectedFileTitle.Text = "暂无日志文件";
-                LogContentBox.Text = string.Empty;
+                SetContent("", []);
             }
         }
         catch (OperationCanceledException) when (_appCt.IsCancellationRequested)
@@ -114,6 +118,7 @@ public partial class LogsView : UserControl
         var ct = localCts.Token;
 
         SelectedFileTitle.Text = fileName;
+        SetContent("", []);
         try
         {
             ShowError(string.Empty);
@@ -121,7 +126,8 @@ public partial class LogsView : UserControl
             if (seq != _loadFileSeq || ct.IsCancellationRequested)
                 return;
 
-            LogContentBox.Text = text;
+            var entries = await Task.Run(() => LogEntry.ParseAll(text), ct);
+            if (seq == _loadFileSeq && !ct.IsCancellationRequested) SetContent(text, entries);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested || _appCt.IsCancellationRequested)
         {
@@ -139,6 +145,46 @@ public partial class LogsView : UserControl
             if (ReferenceEquals(_loadFileCts, localCts))
                 _loadFileCts = null;
         }
+    }
+
+    private void SetContent(string text, LogEntry[] entries)
+    {
+        _raw = text;
+        _entries = entries;
+        FilterRows();
+    }
+
+    private void OnSearch(object? sender, TextChangedEventArgs e)
+    {
+        if (_isInitialized) FilterRows();
+    }
+
+    private void OnFilter(object? sender, RoutedEventArgs e)
+    {
+        if (sender is Button { Tag: string tag } && int.TryParse(tag, out _filter))
+            FilterRows();
+    }
+
+    private void OnRaw(object? sender, RoutedEventArgs e)
+    {
+        Table.IsVisible = !Table.IsVisible;
+        LogContentBox.IsVisible = !Table.IsVisible;
+        BtnRaw.Content = Table.IsVisible ? "查看原文" : "返回列表";
+        FilterRows();
+    }
+
+    private void FilterRows()
+    {
+        All.Classes.Set("selected", _filter == 0);
+        Info.Classes.Set("selected", _filter == 1);
+        Warn.Classes.Set("selected", _filter == 2);
+        var query = Query.Text?.Trim() ?? "";
+        bool all = _filter == 0 && query.Length == 0;
+        var matches = all ? _entries : _entries.Where(row => row.Matches(query, _filter)).ToArray();
+        Rows.ItemsSource = matches;
+        EmptyLogs.IsVisible = matches.Length == 0;
+        LogContentBox.Text = !LogContentBox.IsVisible ? "" : all ? _raw :
+            string.Join(Environment.NewLine, matches.Reverse().Select(x => x.Raw));
     }
 
     private void ShowError(string message)
@@ -171,7 +217,10 @@ public partial class LogsView : UserControl
     private void OnWrapChanged(object? sender, RoutedEventArgs e)
     {
         if (!_isInitialized || CheckWrapText is null || LogContentBox is null) return;
-        LogContentBox.TextWrapping = CheckWrapText.IsChecked == true
+        bool wrap = CheckWrapText.IsChecked == true;
+        Rows.Classes.Set("nowrap", !wrap);
+        ScrollViewer.SetHorizontalScrollBarVisibility(Rows, wrap ? ScrollBarVisibility.Disabled : ScrollBarVisibility.Auto);
+        LogContentBox.TextWrapping = wrap
             ? TextWrapping.Wrap
             : TextWrapping.NoWrap;
     }

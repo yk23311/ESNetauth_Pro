@@ -17,6 +17,7 @@
 #include <sys/stat.h>
 
 #define LOG_CAPACITY 200u
+#define DISCONNECT_LIMIT_MS 2000u
 #define PROBE_STALE_MS (2u * NA_STATE_INTERVAL_MS)
 
 struct client {
@@ -214,6 +215,15 @@ done:
     return ok;
 }
 
+static uint64_t tick_deadline(const na_engine_t* engine)
+{
+    uint32_t budget = engine->flow.timeout_ms;
+    if (engine->pending == NA_COMMAND_DISCONNECT && budget > DISCONNECT_LIMIT_MS) {
+        budget = DISCONNECT_LIMIT_MS;
+    }
+    return na_pf_monotonic_ms() + budget;
+}
+
 static uint32_t request_timeout(const struct client* client, uint32_t requested_ms)
 {
     if (client->tick_deadline == 0) return requested_ms;
@@ -226,7 +236,7 @@ static uint32_t request_timeout(const struct client* client, uint32_t requested_
 static na_http_io_t get_bound(void* ctx, const na_url_t* url, const char* ipv4, unsigned index,
                               uint32_t timeout_ms, na_http_get_response_t* out)
 {
-    if (index == 0 || ipv4 == NULL || *ipv4 == '\0') return NA_HTTP_FAILED;
+    if (na_android_bind_failed() || index == 0 || ipv4 == NULL || *ipv4 == '\0') return NA_HTTP_FAILED;
     timeout_ms = request_timeout(ctx, timeout_ms);
     if (timeout_ms == 0) return NA_HTTP_TIMEOUT;
     return na_default_transport.get_bound(na_default_transport.ctx, url, ipv4, index, timeout_ms, out);
@@ -234,20 +244,18 @@ static na_http_io_t get_bound(void* ctx, const na_url_t* url, const char* ipv4, 
 
 static na_http_io_t post(void* ctx, const na_http_request_t* request, na_http_response_t* out)
 {
-    if (request->interface_index == 0 || request->source_ipv4 == NULL || *request->source_ipv4 == '\0') {
+    if (na_android_bind_failed() || request->interface_index == 0 ||
+        request->source_ipv4 == NULL || *request->source_ipv4 == '\0') {
         return NA_HTTP_FAILED;
     }
     struct client* client = ctx;
-    if (client->tick_deadline != 0 && request->body_len == 0 && request->algo_id != NULL &&
-        strcmp(request->algo_id, NA_DYNAMIC_INIT_ID) == 0) {
-        /* Give module negotiation its own budget so a timeout still leaves time for AES. */
-        const uint64_t start = now_ms(client);
-        const na_http_io_t result = na_default_transport.post(na_default_transport.ctx, request, out);
-        client->tick_deadline += now_ms(client) - start;
-        return result;
-    }
     na_http_request_t bounded = *request;
-    bounded.timeout_ms = request_timeout(ctx, request->timeout_ms);
+    bounded.timeout_ms = request_timeout(client, request->timeout_ms);
+    if (request->body_len == 0 && request->algo_id != NULL &&
+        strcmp(request->algo_id, NA_DYNAMIC_INIT_ID) == 0) {
+        /* Reserve part of this tick for fallback or logout; never extend its deadline. */
+        bounded.timeout_ms /= 2u;
+    }
     if (bounded.timeout_ms == 0) return NA_HTTP_TIMEOUT;
     return na_default_transport.post(na_default_transport.ctx, &bounded, out);
 }
@@ -255,7 +263,7 @@ static na_http_io_t post(void* ctx, const na_http_request_t* request, na_http_re
 static bool send_udp(void* ctx, const char* host, uint16_t port, const char* ipv4, unsigned index,
                      const void* data, size_t len, uint32_t timeout_ms)
 {
-    if (index == 0 || ipv4 == NULL || *ipv4 == '\0') return false;
+    if (na_android_bind_failed() || index == 0 || ipv4 == NULL || *ipv4 == '\0') return false;
     timeout_ms = request_timeout(ctx, timeout_ms);
     return timeout_ms != 0 && na_default_transport.udp(na_default_transport.ctx, host, port, ipv4,
                                                        index, data, len, timeout_ms);
@@ -280,6 +288,19 @@ JNIEXPORT void JNICALL Java_com_esnetauth_hunan_NativeClient_setLinkInfo(
 
 cleanup:
     for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); ++i) free(fields[i]);
+}
+
+JNIEXPORT jstring JNICALL Java_com_esnetauth_hunan_NativeClient_validateConfig(
+    JNIEnv* env, jclass type, jstring staged_path)
+{
+    (void)type;
+    char* path = get_utf8(env, staged_path);
+    if ((*env)->ExceptionCheck(env)) return NULL;
+    char err[192] = "Invalid configuration path";
+    struct na_config config;
+    const bool ok = path != NULL && *path == '/' && na_config_load(path, &config, err, sizeof(err));
+    free(path);
+    return ok ? NULL : new_utf8(env, err);
 }
 
 JNIEXPORT jlong JNICALL Java_com_esnetauth_hunan_NativeClient_create(
@@ -325,8 +346,7 @@ JNIEXPORT jlong JNICALL Java_com_esnetauth_hunan_NativeClient_create(
     };
     engine_log(client, NA_LOG_INFO, client->config.enabled ? "配置已应用" : "配置已应用，自动认证已停用");
     na_engine_init(&client->engine, &flow, &probe, engine_log, client);
-    /* TODO(android-resume): 恢复安卓端开发时，启动与 startup_cleanup 需同步检查 config.auto_auth（当前安卓端按 docs/05-安卓暂停记录.md 暂停维护）。 */
-    if (client->config.enabled) {
+    if (client->config.enabled && client->config.auto_auth) {
         client->startup_cleanup = na_pf_file_info(client->session_path, NULL, NULL);
         if (!client->startup_cleanup) na_engine_command(&client->engine, NA_COMMAND_CONNECT);
     }
@@ -351,6 +371,7 @@ static void command(jlong handle, na_command_t value)
 {
     struct client* client = from_handle(handle);
     if (client == NULL) return;
+    if ((value == NA_COMMAND_CONNECT || value == NA_COMMAND_REAUTH) && !client->config.enabled) return;
     if (value == NA_COMMAND_DISCONNECT) client->startup_cleanup = false;
     na_engine_command(&client->engine, value);
 }
@@ -385,7 +406,7 @@ static void startup_cleanup(struct client* client)
         (na_engine_restore_session(engine, false, &restored) &&
          na_exchange_term_confirmed(na_engine_force_logout(engine, &restored)) &&
          !engine->logout_store_delete_failed);
-    if (ready) {
+    if (ready && client->config.enabled && client->config.auto_auth) {
         na_engine_command(engine, NA_COMMAND_CONNECT);
     } else {
         engine->pending = NA_COMMAND_NONE;
@@ -399,7 +420,7 @@ JNIEXPORT void JNICALL Java_com_esnetauth_hunan_NativeClient_tick(JNIEnv* env, j
     struct client* client = from_handle(handle);
     if (client == NULL) return;
     na_engine_t* engine = &client->engine;
-    client->tick_deadline = na_pf_monotonic_ms() + engine->flow.timeout_ms;
+    client->tick_deadline = tick_deadline(engine);
     const na_link_t previous = engine->probe_link;
     const bool found = select_link(client, NULL, &engine->probe_link);
     if (found != engine->probe_link_known || previous.interface_index != engine->probe_link.interface_index ||
@@ -503,8 +524,9 @@ JNIEXPORT jstring JNICALL Java_com_esnetauth_hunan_NativeClient_statusJson(JNIEn
     na_json_write_string(&writer, server);
     na_json_write(&writer, ",\"sessionSeconds\":%" PRIu64 ",\"message\":", seconds);
     na_json_write_string(&writer, message);
-    na_json_write(&writer, ",\"logoutPending\":%s,\"forceLogoutPending\":%s}",
-                  json_bool(logout_pending), json_bool(client->force_logout_pending));
+    na_json_write(&writer, ",\"logoutPending\":%s,\"forceLogoutPending\":%s,\"linkRefreshRequired\":%s}",
+                  json_bool(logout_pending), json_bool(client->force_logout_pending),
+                  json_bool(na_android_bind_failed()));
     return finish_json(env, &writer);
 }
 
@@ -547,6 +569,8 @@ static struct logout_result clean_local_record(struct client* client)
 static struct logout_result force_logout(struct client* client)
 {
     na_engine_t* engine = &client->engine;
+    client->startup_cleanup = false;
+    engine->pending = NA_COMMAND_NONE;
     /* Check for an existing path separately so an invalid store can still be removed. */
     struct stat info;
     const bool record_exists = lstat(client->session_path, &info) == 0;
@@ -556,8 +580,6 @@ static struct logout_result force_logout(struct client* client)
     const bool use_memory = engine->session.ticket[0] != '\0';
     if (!use_memory && !record_exists) return (struct logout_result){false, false, "没有可注销的会话"};
 
-    client->startup_cleanup = false;
-    engine->pending = NA_COMMAND_NONE;
     na_session_t restored;
     if (!use_memory && !na_engine_restore_session(engine, true, &restored)) {
         na_session_record_t disk;
@@ -590,9 +612,11 @@ JNIEXPORT jstring JNICALL Java_com_esnetauth_hunan_NativeClient_forceLogout(JNIE
     struct logout_result result = {false, false, "客户端未初始化"};
     if (client != NULL) {
         client->force_logout_pending = true;
+        client->tick_deadline = na_pf_monotonic_ms() + client->engine.flow.timeout_ms;
         client->request_env = env;
         result = force_logout(client);
         client->request_env = NULL;
+        client->tick_deadline = 0;
         client->force_logout_pending = false;
         engine_log(client, result.ok ? NA_LOG_INFO : NA_LOG_WARN, result.message);
     }

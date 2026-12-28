@@ -1,117 +1,25 @@
-<Window xmlns="https://github.com/avaloniaui"
-        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        x:Class="ESNetauthPro.Gui.Views.ShutdownProgressDialog"
-        Title="正在安全退出"
-        Width="456"
-        Height="268"
-        CanResize="False"
-        WindowStartupLocation="CenterOwner"
-        ExtendClientAreaToDecorationsHint="True"
-        ExtendClientAreaTitleBarHeightHint="36"
-        WindowDecorations="BorderOnly"
-        Background="#FFFFFF"
-        FontFamily="Microsoft YaHei UI, Segoe UI, sans-serif">
-  <Border Background="#FFFFFF" BorderBrush="#E5E7EB" BorderThickness="1">
-    <Grid RowDefinitions="36,*">
-      <Border Grid.Row="0"
-              Background="#F9FAFB"
-              BorderBrush="#E5E7EB"
-              BorderThickness="0,0,0,1">
-        <Grid ColumnDefinitions="*,Auto">
-          <Border Grid.Column="0"
-                  Background="Transparent"
-                  WindowDecorationProperties.ElementRole="TitleBar">
-            <StackPanel Orientation="Horizontal"
-                        Spacing="8"
-                        Margin="14,0,10,0"
-                        VerticalAlignment="Center"
-                        IsHitTestVisible="False">
-              <Border Width="18"
-                      Height="18"
-                      CornerRadius="5"
-                      Background="#2563EB"
-                      VerticalAlignment="Center">
-                <TextBlock Text="ES"
-                           FontSize="9"
-                           FontWeight="Bold"
-                           Foreground="#FFFFFF"
-                           HorizontalAlignment="Center"
-                           VerticalAlignment="Center" />
-              </Border>
-              <TextBlock Text="安全退出保护"
-                         FontSize="12.5"
-                         FontWeight="SemiBold"
-                         Foreground="#1F2328"
-                         VerticalAlignment="Center" />
-            </StackPanel>
-          </Border>
-          <Button x:Name="BtnTitleClose"
-                  Grid.Column="1"
-                  Classes="titlebar-btn close"
-                  WindowDecorationProperties.ElementRole="CloseButton"
-                  ToolTip.Tip="取消"
-                  IsEnabled="False"
-                  Click="OnCancelClick">
-            <Path Data="M 0.5,0.5 L 9.5,9.5 M 9.5,0.5 L 0.5,9.5" />
-          </Button>
-        </Grid>
-      </Border>
-
-      <Grid Grid.Row="1" RowDefinitions="Auto,*,Auto" Margin="22,18,22,18" RowSpacing="12">
-        <StackPanel Grid.Row="0" Spacing="5">
-          <TextBlock x:Name="TitleText"
-                     Text="正在执行退出保护…"
-                     FontSize="16"
-                     FontWeight="SemiBold"
-                     Foreground="#1F2328" />
-          <TextBlock x:Name="SubtitleText"
-                     Text="依次关闭系统代理、TUN 虚拟网卡、代理内核并注销主/副会话认证。"
-                     FontSize="12.5"
-                     Foreground="#6B7280"
-                     TextWrapping="Wrap" />
-        </StackPanel>
-
-        <Border Grid.Row="1"
-                Background="#F9FAFB"
-                BorderBrush="#E5E7EB"
-                BorderThickness="1"
-                CornerRadius="8"
-                Padding="12,10">
-          <StackPanel Spacing="6" VerticalAlignment="Center">
-            <ProgressBar x:Name="BusyBar"
-                         IsIndeterminate="True"
-                         Height="6"
-                         Foreground="#2563EB"
-                         Background="#E5E7EB" />
-            <TextBlock x:Name="DetailText"
-                       Text="正在联系核心服务并清理资源…"
-                       FontSize="12.5"
-                       Foreground="#374151"
-                       TextWrapping="Wrap" />
-          </StackPanel>
-        </Border>
-
-        <StackPanel x:Name="ActionPanel"
-                    Grid.Row="2"
-                    Orientation="Horizontal"
-                    HorizontalAlignment="Right"
-                    Spacing="8"
-                    IsVisible="False">
-          <Button x:Name="BtnCancel"
-                  Content="取消"
-                  Classes="outline"
-                  IsCancel="True"
-                  Click="OnCancelClick" />
-          <Button x:Name="BtnRetry"
-                  Content="重试注销"
-                  Classes="outline"
-                  Click="OnRetryClick" />
-          <Button x:Name="BtnForceExit"
-                  Content="仍要退出"
-                  Classes="danger"
-                  Click="OnForceExitClick" />
-        </StackPanel>
-      </Grid>
-    </Grid>
-  </Border>
-</Window>
+<views:DialogWindow xmlns="https://github.com/avaloniaui"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                    xmlns:views="clr-namespace:ESNetauthPro.Gui.Views"
+                    x:Class="ESNetauthPro.Gui.Views.ShutdownProgressDialog" Title="安全退出保护"
+                    Width="476" SizeToContent="Height">
+  <Grid RowDefinitions="Auto,Auto,Auto" Background="{DynamicResource AppBgBrush}">
+    <views:DialogTitleBar x:Name="TitleBar"/>
+    <StackPanel Grid.Row="1" Margin="24,22,24,24" Spacing="12">
+      <TextBlock x:Name="TitleText" Classes="card-title" Text="正在执行退出保护…"/>
+      <ProgressBar x:Name="BusyBar" Height="5" IsIndeterminate="True"
+                   Foreground="{DynamicResource PrimaryBrush}" Background="{DynamicResource BorderBrushLight}"/>
+      <ScrollViewer MaxHeight="228" HorizontalScrollBarVisibility="Disabled">
+        <TextBlock x:Name="DetailText" Margin="0,0,10,0" Classes="muted" FontSize="14" LineHeight="22"
+                   Text="正在联系核心服务并清理资源…" TextWrapping="Wrap"/>
+      </ScrollViewer>
+    </StackPanel>
+    <Border x:Name="ActionPanel" Grid.Row="2" Classes="dialog-footer" IsVisible="False">
+      <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Spacing="8">
+        <Button x:Name="BtnCancel" Content="取消" Classes="outline" IsCancel="True" Click="OnCancelClick"/>
+        <Button x:Name="BtnRetry" Content="重试注销" Classes="outline" Click="OnRetryClick"/>
+        <Button x:Name="BtnForceExit" Content="仍要退出" Classes="danger" Click="OnForceExitClick"/>
+      </StackPanel>
+    </Border>
+  </Grid>
+</views:DialogWindow>

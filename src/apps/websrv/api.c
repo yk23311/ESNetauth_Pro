@@ -6,6 +6,7 @@
 #include "websrv.h"
 #include "proxy.h"
 #include "wifi.h"
+#include "links.h"
 #include "adapter_win32.h"
 #include "platform_if/platform.h"
 #include "session/persist.h"
@@ -28,7 +29,6 @@ static const char* const log_files[] = {"netauth.log", "netauth.log.1"};
 static bool session_file_exists(const na_web_t* app);
 static uint32_t bounded_cleanup_timeout(const na_web_t* app);
 static bool discard_expired_session(na_web_t* app);
-static bool clean_unvalidatable_session(na_web_t* app);
 static void update_timeouts(na_web_t* app);
 
 static bool auth_mode_static(void) { return false; }
@@ -320,9 +320,9 @@ static bool logout_main_best_effort(na_web_t* app, char* err, size_t errcap)
         }
         return ok;
     }
-    if (session_file_exists(app) && !discard_expired_session(app)) {
+    if (session_file_exists(app)) {
         na_session_t restored;
-        if (na_engine_restore_session(e, false, &restored)) {
+        if (na_engine_restore_session(e, true, &restored)) {
             const na_exchange_t reply = na_engine_force_logout(e, &restored);
             const bool ok = na_exchange_term_confirmed(reply) && !e->logout_store_delete_failed;
             if (!ok && err != NULL && errcap > 0) {
@@ -333,6 +333,9 @@ static bool logout_main_best_effort(na_web_t* app, char* err, size_t errcap)
             }
             return ok;
         }
+        e->term_status = NA_TERM_UNVERIFIED;
+        if (err && errcap) snprintf(err, errcap, "无法确认原网卡、门户或账号，已保留主会话记录");
+        return false;
     }
     return true;
 }
@@ -456,12 +459,19 @@ static void shutdown_post(const na_http_request_in_t* req, na_http_reply_t* res,
     }
 
     if (want_cancel) {
-        if (!app->exit_requested && app->shutdown_state != NA_SHUTDOWN_RUNNING) {
+        if (app->exit_requested) {
+            na_web_error_detail(res, 409, "已确认退出，无法取消");
+            return;
+        }
+        app->exit_after_shutdown = false;
+        /* A transport wait can re-enter this handler during cleanup. Finish the
+           in-flight operation before accepting another connection command. */
+        app->cancel_after_shutdown = app->shutdown_started;
+        if (!app->shutdown_started) {
             app->shutdown_state = NA_SHUTDOWN_NONE;
-            app->exit_after_shutdown = false;
             app->shutdown_message[0] = '\0';
         }
-        na_web_json(res, 200, shutdown_status_json(app));
+        na_web_json(res, app->shutdown_started ? 202 : 200, shutdown_status_json(app));
         return;
     }
 
@@ -474,7 +484,7 @@ static void shutdown_post(const na_http_request_in_t* req, na_http_reply_t* res,
     }
 
     if (app->shutdown_state == NA_SHUTDOWN_RUNNING) {
-        if (want_exit) app->exit_after_shutdown = true;
+        if (want_exit && !app->cancel_after_shutdown) app->exit_after_shutdown = true;
         na_web_json(res, 202, shutdown_status_json(app));
         return;
     }
@@ -496,25 +506,32 @@ static void shutdown_post(const na_http_request_in_t* req, na_http_reply_t* res,
 
 static void shutdown_step(na_web_t* app)
 {
+    app->shutdown_started = true;
+    if (app->apply_pending) na_http_server_cancel_port(app->server);
     /* 1-3) Close system proxy, disable TUN, stop mihomo. */
     na_proxy_cleanup_for_shutdown(app->proxy, &app->shutdown_system_proxy_closed,
                                   &app->shutdown_tun_closed, &app->shutdown_mihomo_stopped);
 
-    /* 4a) Logout main auth session. */
+    /* All physical sessions are owned by the inventory in the desktop host. */
     app->manual_offline = true;
     app->cleanup_pending = false;
     app->force_logout_pending = false;
     app->apply_pending = false;
     app->session_reinit_pending = false;
-    app->shutdown_main_logout_ok = logout_main_best_effort(app, app->shutdown_main_error,
-                                                           sizeof app->shutdown_main_error);
-    app->engine.pending = NA_COMMAND_NONE;
-    if (app->engine.status != NA_ENGINE_STOPPED) app->engine.status = NA_ENGINE_MANUAL;
+    if (app->links) {
+        app->shutdown_main_logout_ok=na_links_shutdown(app,app->shutdown_main_error,sizeof app->shutdown_main_error);
+        app->shutdown_secondary_logout_ok=true;
+    } else {
+        app->shutdown_main_logout_ok = logout_main_best_effort(app, app->shutdown_main_error,
+                                                               sizeof app->shutdown_main_error);
+        app->engine.pending = NA_COMMAND_NONE;
+        if (app->engine.status != NA_ENGINE_STOPPED) app->engine.status = NA_ENGINE_MANUAL;
 
-    /* 4b) Logout secondary auth session. */
-    na_wifi_logout_for_shutdown(app, &app->shutdown_secondary_logout_ok,
-                                app->shutdown_secondary_error, sizeof app->shutdown_secondary_error);
+        /* 4b) Logout secondary auth session. */
+        na_wifi_logout_for_shutdown(app, &app->shutdown_secondary_logout_ok,
+                                    app->shutdown_secondary_error, sizeof app->shutdown_secondary_error);
 
+    }
     app->shutdown_ok = app->shutdown_system_proxy_closed &&
                        app->shutdown_tun_closed &&
                        app->shutdown_mihomo_stopped &&
@@ -522,7 +539,7 @@ static void shutdown_step(na_web_t* app)
                        app->shutdown_secondary_logout_ok;
     app->shutdown_message[0] = '\0';
     if (app->shutdown_ok) {
-        snprintf(app->shutdown_message, sizeof app->shutdown_message, "已完成代理清理和主/副会话注销");
+        snprintf(app->shutdown_message, sizeof app->shutdown_message, "已完成代理清理和所有会话注销");
         na_web_log(app, NA_LOG_INFO, app->shutdown_message);
     } else {
         if (!app->shutdown_system_proxy_closed)
@@ -540,6 +557,12 @@ static void shutdown_step(na_web_t* app)
         na_web_log(app, NA_LOG_WARN, app->shutdown_message);
     }
 
+    app->shutdown_started = false;
+    if (app->cancel_after_shutdown) {
+        app->cancel_after_shutdown = false;
+        app->shutdown_state = NA_SHUTDOWN_NONE;
+        return;
+    }
     app->shutdown_state = NA_SHUTDOWN_DONE;
     if (app->exit_after_shutdown) {
         app->exit_requested = true;
@@ -638,6 +661,8 @@ static bool json_content_type(const char* type)
 
 static bool request_allowed(const na_web_t* app, const na_http_request_in_t* req, bool mutation)
 {
+    if (app->api_token && strncmp(req->path, "/api/", 5) == 0 &&
+        (!req->api_token || strcmp(req->api_token, app->api_token) != 0)) return false;
     if (!(app->active.web_external_acc && na_http_server_external(app->server))) {
         enum loopback_host host;
         unsigned host_port;
@@ -737,6 +762,18 @@ static struct network network_state(const na_web_t* app)
     return (struct network){"down", probe, 503, false};
 }
 
+static const char* logout_result(const na_web_t* app)
+{
+    if (app->force_logout_pending) return "pending";
+    switch (app->engine.term_status) {
+        case NA_TERM_UNVERIFIED: return "unverified";
+        case NA_TERM_LOCAL_EXPIRED: return "local_expired";
+        case NA_TERM_CONFIRMED: return app->engine.logout_store_delete_failed ? "delete_failed" : "confirmed";
+        case NA_TERM_UNCONFIRMED: return "retry";
+        default: return "none";
+    }
+}
+
 static void status_auth(const na_http_request_in_t* req, na_http_reply_t* res, void* ctx)
 {
     const na_web_t* app = ctx;
@@ -749,13 +786,14 @@ static void status_auth(const na_http_request_in_t* req, na_http_reply_t* res, v
          session_file_exists(app));
     na_json_writer_t w = {0};
     na_json_write(&w,
-        "{\"status\":%s,\"reachable\":%s,\"offline\":%s,\"logout_attempted\":%s,"
+        "{\"logout_result\":\"%s\",\"status\":%s,\"reachable\":%s,\"offline\":%s,\"logout_attempted\":%s,"
         "\"logout_confirmed\":%s,\"logout_pending\":%s,\"force_logout_pending\":%s,"
         "\"force_logout_ok\":%s,\"force_logout_store_delete_failed\":%s,\"probe\":\"%s\","
         "\"network\":{\"internet\":\"%s\",\"probe\":\"%s\","
         "\"stale\":%s,\"configured\":%s,\"service_reachable\":%s}}",
-        boolean(e->status == NA_ENGINE_ONLINE), boolean(reachable), boolean(app->manual_offline),
-        boolean(e->term_status != NA_TERM_NONE), boolean(e->term_status == NA_TERM_CONFIRMED),
+        logout_result(app), boolean(e->status == NA_ENGINE_ONLINE), boolean(reachable), boolean(app->manual_offline),
+        boolean(e->term_status == NA_TERM_CONFIRMED || e->term_status == NA_TERM_UNCONFIRMED),
+        boolean(e->term_status == NA_TERM_CONFIRMED),
         boolean(logout_pending), boolean(app->force_logout_pending), boolean(app->force_logout_ok),
         boolean(app->force_logout_store_delete_failed), n.probe, n.internet, n.probe, boolean(n.stale),
         boolean(na_config_has_credentials(&app->active)), boolean(reachable));
@@ -783,10 +821,14 @@ static void status_sys(const na_http_request_in_t* req, na_http_reply_t* res, vo
     na_json_write_string(&w, cfg->log_dir);
     na_json_write(&w, ",\"config_file\":");
     na_json_write_string(&w, app->config_path);
+    na_json_write(&w, ",\"apply_pending\":%s", boolean(app->apply_pending));
+    na_json_write(&w, ",\"ip_changed\":%s", boolean(e->ip_changed));
+    na_json_write(&w, ",\"active_revision\":%" PRId32, cfg->revision);
     na_json_write(&w, ",\"program_enabled\":%s,\"configured\":%s,\"config_corrupt\":%s,"
-                  "\"restart_pending\":%s,\"account_count\":%zu,\"thread_count\":1,\"portal_live\":",
+                  "\"restart_pending\":%s,\"account_count\":%zu,\"thread_count\":%zu,\"portal_live\":",
                   boolean(cfg->enabled), boolean(na_config_has_credentials(cfg)), boolean(app->config_corrupt),
-                  boolean(app->apply_pending || app->saved.revision != cfg->revision), cfg->account_count);
+                  boolean(app->apply_pending || app->saved.revision != cfg->revision), cfg->account_count,
+                  1+na_links_worker_count(app));
     na_json_write_string(&w, live_portal ? e->last_portal.base.host : cfg->portal);
     na_json_write(&w,
         ",\"portal_live_port\":%u,\"portal_source\":\"%s\",\"force_auth_pending\":%s,"
@@ -875,6 +917,7 @@ static void apply_config(const na_http_request_in_t* req, na_http_reply_t* res, 
     const bool requested = na_json_bool(na_json_get(body, "apply"), false);
     na_json_free(body);
     if (!requested) na_web_error(res, 400);
+    else if (na_links_busy(app)) na_web_error(res,409);
     else if (app->apply_pending || app->force_logout_pending || app->session_reinit_pending ||
              app->shutdown_state != NA_SHUTDOWN_NONE || app->engine.pending != NA_COMMAND_NONE) na_web_error(res, 409);
     else if (!na_web_reload_saved(app)) na_web_error(res, 422);
@@ -927,13 +970,11 @@ static void force_logout(const na_http_request_in_t* req, na_http_reply_t* res, 
     app->cleanup_pending = false;
     if (app->engine.session.ticket[0] == '\0') {
         na_session_t restored;
-        if (!na_engine_restore_session(&app->engine, false, &restored)) {
-            if (clean_unvalidatable_session(app)) {
-                static const char cleaned[] = "{\"logged_out\":true,\"cleaned\":true}";
-                na_http_reply_copy(res, 200, JSON_TYPE, cleaned, sizeof(cleaned) - 1);
-            } else {
-                na_web_error_detail(res, 409, "无法删除残留会话文件 session.json");
-            }
+        if (!na_engine_restore_session(&app->engine, true, &restored)) {
+            app->force_logout_ok = false;
+            app->force_logout_store_delete_failed = false;
+            app->engine.term_status = NA_TERM_UNVERIFIED;
+            na_web_error_detail(res, 409, "无法确认原网卡、门户或账号，已保留会话记录");
             return;
         }
     }
@@ -955,8 +996,10 @@ static void force_logout_step(na_web_t* app)
     na_session_t restored;
     const na_session_t* session = &e->session;
     if (session->ticket[0] == '\0') {
-        if (!na_engine_restore_session(e, false, &restored)) {
-            (void)clean_unvalidatable_session(app);
+        if (!na_engine_restore_session(e, true, &restored)) {
+            app->force_logout_pending = false;
+            e->term_status = NA_TERM_UNVERIFIED;
+            na_web_log(app, NA_LOG_WARN, "强制注销未确认，已保留会话记录");
             return;
         }
         session = &restored;
@@ -1034,40 +1077,10 @@ static bool discard_expired_session(na_web_t* app)
         !na_session_is_expired(info.saved_at, (uint64_t)now)) {
         return false;
     }
-    (void)na_session_store_delete(app->session_path);
-    na_web_log(app, NA_LOG_INFO, "残留记录已过期，已清理（服务端应已注销）");
+    if (!na_session_store_delete(app->session_path)) return false;
+    app->engine.term_status = NA_TERM_LOCAL_EXPIRED;
+    na_web_log(app, NA_LOG_INFO, "已清理过期的本地记录，门户状态未知");
     return true;
-}
-
-static bool clean_unvalidatable_session(na_web_t* app)
-{
-    app->cleanup_pending = false;
-    na_session_inspect_t info;
-    if (na_session_store_inspect(app->session_path, &info) && info.has_term) {
-        (void)na_flow_session_request(&app->engine.flow, &info.session, NA_EP_TERM,
-                                      bounded_cleanup_timeout(app));
-    }
-    const bool deleted = na_session_store_delete(app->session_path);
-    na_engine_t* e = &app->engine;
-    app->force_logout_pending = false;
-    app->force_logout_store_delete_failed = !deleted;
-    app->force_logout_ok = deleted;
-    app->manual_offline = true;
-    app->online_probe_seen = false;
-    app->online_probe_due = 0;
-    e->pending = NA_COMMAND_NONE;
-    e->logout_store_delete_failed = !deleted;
-    if (deleted) {
-        e->session = (na_session_t){0};
-        e->term_status = NA_TERM_CONFIRMED;
-        if (e->status != NA_ENGINE_STOPPED) e->status = NA_ENGINE_IDLE;
-        e->recovering = false;
-        e->probe_seen = false;
-        na_web_log(app, NA_LOG_INFO, "本地残留记录已清理（服务端会话应已过期）");
-    } else {
-        na_web_log(app, NA_LOG_WARN, "无法删除残留会话文件 session.json");
-    }
-    return deleted;
 }
 
 static void cleanup_step(na_web_t* app)
@@ -1080,6 +1093,7 @@ static void cleanup_step(na_web_t* app)
     }
     na_session_t restored;
     if (!na_engine_restore_session(&app->engine, false, &restored)) {
+        app->engine.term_status = NA_TERM_UNVERIFIED;
         app->cleanup_pending = false;
         return;
     }
@@ -1108,6 +1122,12 @@ static void cleanup_step(na_web_t* app)
     }
 }
 
+/* The unauthenticated boot check must not expose configuration or process state. */
+static void health_get(const na_http_request_in_t* req, na_http_reply_t* res, void* ctx)
+{
+    if (na_web_guard(ctx, req, res, false)) na_http_reply_copy(res, 200, JSON_TYPE, "{}", 2);
+}
+
 static void not_found_fallback(const na_http_request_in_t* req, na_http_reply_t* res, void* ctx)
 {
     const na_web_t* app = ctx;
@@ -1117,6 +1137,14 @@ static void not_found_fallback(const na_http_request_in_t* req, na_http_reply_t*
     } else {
         res->status = 404;
     }
+}
+
+/* An explicit loopback probe is a local harness, never inspect or probe the
+   machine's physical adapters on behalf of a simulated portal. */
+static bool loopback_inventory(na_adapter_visitor visitor, void* ctx)
+{
+    (void)visitor; (void)ctx;
+    return true;
 }
 
 bool na_web_init(na_web_t* app, na_http_server_t* server, const char* config_path,
@@ -1137,7 +1165,12 @@ bool na_web_init(na_web_t* app, na_http_server_t* server, const char* config_pat
 
     na_flow_t init_flow = *flow;
     app->custom_link = (flow->link != NULL);
-    if (!app->custom_link) {
+    if (app->use_links) {
+        /* The desktop inventory is the sole selector. Never probe the default
+           adapter while initialising the compatibility status container. */
+        init_flow.select_link = NULL;
+        init_flow.link_ctx = NULL;
+    } else if (!app->custom_link) {
         init_flow.select_link = main_select_link;
         init_flow.link_ctx = app;
     }
@@ -1155,17 +1188,24 @@ bool na_web_init(na_web_t* app, na_http_server_t* server, const char* config_pat
     if (app->session_path == NULL) na_web_log(app, NA_LOG_WARN, "无法使用残留会话文件 session.json");
     app->started_ms = clock_now(app);
     update_timeouts(app);
-    if (!app->config_corrupt && session_file_exists(app)) {
-        app->cleanup_pending = !discard_expired_session(app);
+    if (app->use_links) {
+        bool local = !strcmp(probe->host,"127.0.0.1") || !_stricmp(probe->host,"localhost") ||
+                     !strcmp(probe->host,"::1");
+        if (!na_links_init(app,local?loopback_inventory:na_win32_visit_adapters)) return false;
+    } else {
+        if (!app->config_corrupt && session_file_exists(app))
+            app->cleanup_pending = !discard_expired_session(app);
+        if (app->active.enabled && app->active.auto_auth && na_config_has_credentials(&app->active))
+            na_engine_command(&app->engine, NA_COMMAND_CONNECT);
+        (void)na_wifi_init(app);
     }
-    if (app->active.enabled && app->active.auto_auth && na_config_has_credentials(&app->active)) {
-        na_engine_command(&app->engine, NA_COMMAND_CONNECT);
-    }
-
     (void)na_proxy_init(app);
-    (void)na_wifi_init(app);
 
     static const struct { const char* method; const char* path; na_http_handler_fn fn; } routes[] = {
+        {"GET",  "/health", health_get},
+        {"GET",  "/api/links", na_links_get},
+        {"POST", "/api/links", na_links_post},
+        {"POST", "/api/links/command", na_links_command},
         {"GET",  "/api/v2/config", na_web_config_get},
         {"POST", "/api/v2/config", na_web_config_post},
         {"POST", "/api/applyConfigs", apply_config},
@@ -1177,6 +1217,8 @@ bool na_web_init(na_web_t* app, na_http_server_t* server, const char* config_pat
         {"POST", "/api/disconnect", connection_command},
         {"POST", "/api/restartAuth", connection_command},
         {"POST", "/api/forceLogout", force_logout},
+        {"GET",  "/api/proxy/job", na_proxy_api_job},
+        {"POST", "/api/proxy/job", na_proxy_api_job_cancel},
         {"GET",  "/api/proxy/status", na_proxy_api_status},
         {"POST", "/api/proxy/subscribe", na_proxy_api_subscribe},
         {"POST", "/api/proxy/refresh", na_proxy_api_refresh},
@@ -1196,23 +1238,59 @@ bool na_web_init(na_web_t* app, na_http_server_t* server, const char* config_pat
         {"GET",  "/api/shutdown/status", shutdown_status_get}
     };
     for (size_t i = 0; i < sizeof(routes) / sizeof(*routes); ++i) {
-        if (!na_http_server_route(app->server, routes[i].method, routes[i].path, routes[i].fn, app)) return false;
+        na_http_handler_fn fn=routes[i].fn;
+        if (app->links && (fn==sessions_config_post || fn==na_wifi_api_status ||
+            fn==na_wifi_api_enable || fn==na_wifi_api_command || fn==status_auth ||
+            fn==status_online || fn==connection_command || fn==force_logout))
+            fn=na_links_compat;
+        if (!na_http_server_route(app->server, routes[i].method, routes[i].path, fn, app)) return false;
     }
     na_http_server_fallback(app->server, not_found_fallback, app);
     return true;
 }
 
+static bool portals_changed(const struct na_config* a,const struct na_config* b)
+{
+    if (_stricmp(a->portal,b->portal) || a->account_count!=b->account_count) return true;
+    for (size_t i=0; i<a->account_count; ++i)
+        if (_stricmp(a->accounts[i].portal,b->accounts[i].portal)) return true;
+    return false;
+}
+
 static void apply_pending(na_web_t* app)
 {
+    if (app->links) {
+        if (!na_links_apply(app)) {
+            if (na_links_busy(app)) return;
+            app->apply_pending=false;
+            na_http_server_cancel_port(app->server);
+            na_web_log(app,NA_LOG_WARN,"配置应用中止，网卡仍有待确认的会话");
+            return;
+        }
+        const bool changed=portals_changed(&app->active,&app->staged);
+        na_http_server_commit_port(app->server);
+        app->active=app->staged;
+        na_links_finish_save(app);
+        app->apply_pending=false;
+        update_timeouts(app);
+        if (changed) na_proxy_on_portal_changed(app);
+        report_applied_config(app);
+        return;
+    }
+    bool secondary_was_online = false;
+    if (!na_wifi_prepare_config(app, &secondary_was_online)) {
+        na_http_server_cancel_port(app->server);
+        app->apply_pending = false;
+        na_web_log(app, NA_LOG_WARN, "配置应用失败，原副会话注销未确认，保留原配置");
+        return;
+    }
     const na_engine_status_t previous_status = app->engine.status;
     const uint64_t keep_due = app->engine.keep_due_ms;
     const uint64_t state_due = app->engine.state_due_ms;
     na_engine_command(&app->engine, NA_COMMAND_DISCONNECT);
     na_engine_step(&app->engine);
     app->apply_pending = false;
-    na_session_record_t disk;
-    if (app->engine.session.ticket[0] != '\0' ||
-        na_session_store_read(app->session_path, &app->active, &disk)) {
+    if (app->engine.session.ticket[0] != '\0' || session_file_exists(app)) {
         na_http_server_cancel_port(app->server);
         if (app->engine.session.ticket[0] != '\0') {
             /* The old session is still live on the portal: keep heartbeating it. */
@@ -1229,10 +1307,13 @@ static void apply_pending(na_web_t* app)
                            ? "配置应用失败，无法删除残留会话文件 session.json，请稍后重试“强制注销”"
                            : "配置应用失败，残留会话清理未完成");
         }
+        if (secondary_was_online) na_wifi_resume_config(app);
         return;
     }
     na_http_server_commit_port(app->server);
+    const bool portal_changed = strcmp(app->active.portal, app->staged.portal) != 0;
     app->active = app->staged;
+    if (portal_changed) na_proxy_on_portal_changed(app);
     app->engine.probe_seen = false;
     update_timeouts(app);
     report_applied_config(app);
@@ -1251,8 +1332,9 @@ void na_web_tick(na_web_t* app)
     if (app->shutdown_state == NA_SHUTDOWN_DONE) {
         return;
     }
+    if (app->links) na_links_tick(app);
     if (app->proxy != NULL) na_proxy_tick(app);
-    na_wifi_tick(app);
+    if (!app->links) na_wifi_tick(app);
     if (!app->initial_config_reported) {
         app->initial_config_reported = true;
         if (app->config_corrupt) {
@@ -1276,6 +1358,7 @@ void na_web_tick(na_web_t* app)
         return;
     }
     if (app->apply_pending) apply_pending(app);
+    if (app->links) return;
     if (app->cleanup_pending && (app->engine.pending == NA_COMMAND_CONNECT ||
                                  app->engine.pending == NA_COMMAND_REAUTH)) {
         app->cleanup_pending = false;

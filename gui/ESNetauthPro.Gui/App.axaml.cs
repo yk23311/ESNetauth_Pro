@@ -3,6 +3,7 @@ using Avalonia.Controls;
 using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Markup.Xaml;
 using Avalonia.Threading;
+using Avalonia.Styling;
 using ESNetauthPro.Gui.Services;
 
 namespace ESNetauthPro.Gui;
@@ -31,9 +32,10 @@ public partial class App : Application
             desktop.ShutdownRequested += OnDesktopShutdownRequested;
 
             var settings = GuiSettingsService.Load();
+            RequestedThemeVariant = settings.DarkMode ? ThemeVariant.Dark : ThemeVariant.Light;
             _ = Task.Run(() =>
             {
-                UpdateService.CleanupOldUpdateBackups(AppContext.BaseDirectory);
+                UpdateService.CleanupStaleWorkDirectories(AppContext.BaseDirectory);
                 GuiSettingsService.MigrateLegacyAutoStartIfNeeded();
             });
             var args = desktop.Args ?? [];

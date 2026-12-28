@@ -8,5 +8,7 @@
   <ItemGroup>
     <Compile Include="..\..\gui\ESNetauthPro.Gui\Services\UpdateService.cs" Link="UpdateService.cs" />
     <Compile Include="..\..\gui\ESNetauthPro.Gui\Services\GuiSettingsService.cs" Link="GuiSettingsService.cs" />
+    <Compile Include="..\..\gui\ESNetauthPro.Gui\Services\HostApiHandler.cs" Link="HostApiHandler.cs" />
+    <Compile Include="..\..\gui\ESNetauthPro.Gui\Services\ProxyJobPoller.cs" Link="ProxyJobPoller.cs" />
   </ItemGroup>
 </Project>

@@ -21,6 +21,7 @@ function Read-Output($Path) {
 function Assert-ApiOk($Address, $Path) {
     $request = [Net.HttpWebRequest]::Create("http://${Address}:$port$Path")
     $request.Proxy = $null
+    $request.Headers["X-ESNetauth-Token"] = [IO.File]::ReadAllText((Join-Path $work "config.json.api-token"))
     $request.AllowAutoRedirect = $false
     $request.Timeout = 2000
     $request.ReadWriteTimeout = 2000
@@ -157,12 +158,18 @@ try {
         }
     } else {
         if ($Case -eq 'selfcheck') {
-            if ($output -notmatch '自检通过：GET /api/status/sys 返回 200（\d+ ms）') { throw $output }
-            $removedFlagProc = Start-Process -FilePath $WebExe -WorkingDirectory $work -ArgumentList @('--portal', $work) `
-                -WindowStyle Hidden -PassThru
+            if ($output -notmatch '自检通过：GET /health 返回 200（\d+ ms）') { throw $output }
+            # Keep the short-lived argument check independent of ShellExecute and the
+            # outer test runner's console handles. The invalid option must fail in parsing.
+            $usageOut = Join-Path $work 'removed-flag-stdout.txt'
+            $usageErr = Join-Path $work 'removed-flag-stderr.txt'
+            $removedFlagProc = Start-Process -FilePath $WebExe -WorkingDirectory $work -ArgumentList @('--portal', 'unused') `
+                -WindowStyle Hidden -RedirectStandardOutput $usageOut -RedirectStandardError $usageErr -PassThru
             try {
-                if (!$removedFlagProc.WaitForExit(5000) -or $removedFlagProc.ExitCode -eq 0) {
-                    throw 'Expected nonzero exit code when passing removed --portal flag'
+                if (!$removedFlagProc.WaitForExit(5000)) { throw 'Removed --portal flag did not exit' }
+                $removedFlagProc.WaitForExit()
+                if ($removedFlagProc.ExitCode -eq 0 -or (Read-Output $usageErr) -notmatch 'Usage: ESNetauth_Pro_web') {
+                    throw 'Expected argument error when passing removed --portal flag'
                 }
             } finally {
                 if (!$removedFlagProc.HasExited) { $removedFlagProc.Kill() }

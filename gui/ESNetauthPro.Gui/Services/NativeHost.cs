@@ -38,6 +38,8 @@ public static class NativeHost
 
     public static int Port => esnetauth_host_port();
 
+    internal static string Token => Marshal.PtrToStringUTF8(esnetauth_host_token()) ?? string.Empty;
+
     public static string LastError
     {
         get
@@ -121,6 +123,9 @@ public static class NativeHost
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
     private static extern int esnetauth_host_port();
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    private static extern IntPtr esnetauth_host_token();
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
     private static extern UIntPtr esnetauth_host_copy_last_error([Out] byte[] buf, UIntPtr cap);

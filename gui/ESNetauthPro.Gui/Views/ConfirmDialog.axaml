@@ -1,0 +1,22 @@
+<views:DialogWindow xmlns="https://github.com/avaloniaui"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                    xmlns:views="clr-namespace:ESNetauthPro.Gui.Views"
+                    x:Class="ESNetauthPro.Gui.Views.ConfirmDialog" Title="操作确认"
+                    Width="448" SizeToContent="Height">
+  <Grid RowDefinitions="Auto,Auto,Auto" Background="{DynamicResource AppBgBrush}">
+    <views:DialogTitleBar/>
+    <StackPanel Grid.Row="1" Margin="24,22,24,24" Spacing="10">
+      <TextBlock x:Name="Heading" Classes="card-title" TextWrapping="Wrap"/>
+      <ScrollViewer MaxHeight="268" HorizontalScrollBarVisibility="Disabled">
+        <TextBlock x:Name="Reason" Margin="0,0,10,0" Foreground="{DynamicResource TextSecondaryBrush}"
+                   FontSize="14" LineHeight="22" TextWrapping="Wrap"/>
+      </ScrollViewer>
+    </StackPanel>
+    <Border Grid.Row="2" Classes="dialog-footer">
+      <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Spacing="10">
+        <Button x:Name="CancelButton" Content="取消" Classes="outline" IsCancel="True" Click="OnCancel"/>
+        <Button x:Name="AcceptButton" Classes="danger" Click="OnConfirm"/>
+      </StackPanel>
+    </Border>
+  </Grid>
+</views:DialogWindow>

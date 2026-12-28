@@ -320,6 +320,13 @@ struct link_hint {
 
 static pthread_mutex_t link_hint_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct link_hint link_hint;
+/* The service serializes JNI calls on its engine thread. A new hint acknowledges a failed bind. */
+static _Thread_local bool source_bind_failed;
+
+bool na_android_bind_failed(void)
+{
+    return source_bind_failed;
+}
 
 static void normalize_hint_mac(const char* text, char out[13])
 {
@@ -353,6 +360,7 @@ void na_android_set_link_info(const char* ipv4, const char* gateway, const char*
 
     pthread_mutex_lock(&link_hint_lock);
     link_hint = hint;
+    source_bind_failed = false;
     pthread_mutex_unlock(&link_hint_lock);
 }
 
@@ -606,7 +614,7 @@ static int wait_for(int fd, short events, uint64_t deadline)
     }
 }
 
-static bool bind_source(int fd, const char* source_ipv4, unsigned index, bool* logged_bind_failure)
+static bool bind_source(int fd, const char* source_ipv4, unsigned index)
 {
     if (index != 0) {
 #ifdef IP_UNICAST_IF
@@ -619,28 +627,17 @@ static bool bind_source(int fd, const char* source_ipv4, unsigned index, bool* l
     if (source_ipv4 == NULL || *source_ipv4 == '\0') return true;
     struct sockaddr_in source = {.sin_family = AF_INET};
     if (inet_pton(AF_INET, source_ipv4, &source.sin_addr) != 1) return false;
-    if (bind(fd, (const struct sockaddr*)&source, sizeof(source)) == 0) return true;
-
-    /* Let the kernel choose the current source address, keeping any interface pin. */
-    if (!*logged_bind_failure) {
-        if (index != 0) {
-            char message[sizeof("源地址已失效，仅使用接口绑定 ") + INET_ADDRSTRLEN - 1];
-            snprintf(message, sizeof(message), "源地址已失效，仅使用接口绑定 %s", source_ipv4);
-            na_android_log(NA_LOG_INFO, message);
-        } else {
-            na_android_log(NA_LOG_INFO, "未绑定源地址，直接连接");
-        }
-        *logged_bind_failure = true;
-    }
-    return true;
+    return bind(fd, (const struct sockaddr*)&source, sizeof(source)) == 0;
 }
 
-static int open_bound(const struct addrinfo* addr, const char* source_ipv4, unsigned index,
-                      bool* logged_bind_failure)
+static int open_bound(const struct addrinfo* addr, const char* source_ipv4, unsigned index)
 {
+    if (source_bind_failed) return -1;
     const int fd = socket(addr->ai_family, addr->ai_socktype | SOCK_CLOEXEC | SOCK_NONBLOCK, addr->ai_protocol);
-    if (fd < 0 || bind_source(fd, source_ipv4, index, logged_bind_failure)) return fd;
+    if (fd < 0 || bind_source(fd, source_ipv4, index)) return fd;
     close(fd);
+    source_bind_failed = true;
+    na_android_log(NA_LOG_WARN, "源地址或接口绑定失败，已停止发送，等待刷新链路");
     return -1;
 }
 
@@ -665,9 +662,9 @@ na_pf_tcp_t* na_pf_tcp_connect_from(const char* host, uint16_t port, const char*
     struct addrinfo* results = resolve(host, port, address_family(source_ipv4, interface_index), SOCK_STREAM, deadline);
     if (results == NULL) return NULL;
     na_pf_tcp_t* tcp = NULL;
-    bool logged_bind_failure = false;
     for (const struct addrinfo* addr = results; addr != NULL && na_pf_monotonic_ms() < deadline; addr = addr->ai_next) {
-        const int fd = open_bound(addr, source_ipv4, interface_index, &logged_bind_failure);
+        const int fd = open_bound(addr, source_ipv4, interface_index);
+        if (source_bind_failed) break;
         if (fd < 0) continue;
         if (connect_by(fd, addr, deadline)) {
             tcp = malloc(sizeof(*tcp));
@@ -725,10 +722,10 @@ bool na_pf_udp_send(const char* host, uint16_t port, const char* source_ipv4,
     struct addrinfo* results = resolve(host, port, address_family(source_ipv4, interface_index), SOCK_DGRAM, deadline);
     if (results == NULL) return false;
     bool sent = false;
-    bool logged_bind_failure = false;
     for (const struct addrinfo* addr = results; addr != NULL && !sent; addr = addr->ai_next) {
         if (na_pf_monotonic_ms() >= deadline) break;
-        const int fd = open_bound(addr, source_ipv4, interface_index, &logged_bind_failure);
+        const int fd = open_bound(addr, source_ipv4, interface_index);
+        if (source_bind_failed) break;
         if (fd < 0) continue;
         while (wait_for(fd, POLLOUT, deadline) == 0) {
             const ssize_t n = sendto(fd, data, len, MSG_NOSIGNAL, addr->ai_addr, addr->ai_addrlen);

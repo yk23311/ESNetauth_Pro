@@ -20,7 +20,10 @@ typedef enum {
     NA_COMMAND_NONE, NA_COMMAND_CONNECT, NA_COMMAND_DISCONNECT, NA_COMMAND_REAUTH, NA_COMMAND_STOP
 } na_command_t;
 
-typedef enum { NA_TERM_NONE, NA_TERM_CONFIRMED, NA_TERM_UNCONFIRMED } na_term_status_t;
+typedef enum {
+    NA_TERM_NONE, NA_TERM_CONFIRMED, NA_TERM_UNCONFIRMED,
+    NA_TERM_UNVERIFIED, NA_TERM_LOCAL_EXPIRED
+} na_term_status_t;
 
 typedef void (*na_engine_log_fn)(void* ctx, na_log_level_t level, const char* message);
 typedef struct {
@@ -47,6 +50,7 @@ typedef struct {
     unsigned retry_index;
     bool probe_seen;
     bool probe_after_ip_change;
+    bool ip_changed;
     na_session_t session;
     struct na_facts facts;
     uint64_t status_due_ms;
@@ -72,6 +76,9 @@ typedef struct {
     bool heartbeat_failed;
     bool state_was_alive;
     bool recovering;
+    /* Optional owner-thread admission check for every login, including retries. */
+    bool (*allow_login)(void* ctx, const na_portal_t* portal);
+    void* allow_login_ctx;
 } na_engine_t;
 
 /* Flow dependencies must stay valid. Call command and step from the same owner thread. */

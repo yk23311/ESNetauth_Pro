@@ -2,86 +2,90 @@
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:models="clr-namespace:ESNetauthPro.Gui.Models"
              x:Class="ESNetauthPro.Gui.Views.LogsView">
-  <Grid RowDefinitions="Auto,Auto,*" Margin="24,20,24,24" RowSpacing="14">
-    <!-- Header -->
-    <Grid Grid.Row="0" ColumnDefinitions="*,Auto">
-      <StackPanel Spacing="4">
-        <TextBlock Text="日志" Classes="page-title" />
-        <TextBlock x:Name="LogsDirText" Text="查看核心服务运行日志" Classes="muted" />
-      </StackPanel>
-
-      <Button x:Name="BtnRefreshLogs"
-              Grid.Column="1"
-              Content="刷新"
-              Classes="primary"
-              VerticalAlignment="Center"
-              Click="OnRefreshClick" />
+  <Grid Margin="38,4,38,24" RowDefinitions="Auto,Auto,Auto,*,Auto" RowSpacing="12">
+    <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="10">
+      <ListBox x:Name="LogFilesListBox" HorizontalAlignment="Left" Padding="3" Background="{DynamicResource TileBrush}"
+               CornerRadius="9" ScrollViewer.HorizontalScrollBarVisibility="Auto" ScrollViewer.VerticalScrollBarVisibility="Disabled"
+               BorderThickness="0" SelectionChanged="OnLogFileSelectionChanged">
+        <ListBox.ItemsPanel>
+          <ItemsPanelTemplate><StackPanel Orientation="Horizontal" Spacing="2"/></ItemsPanelTemplate>
+        </ListBox.ItemsPanel>
+        <ListBox.Styles>
+          <Style Selector="ListBoxItem">
+            <Setter Property="CornerRadius" Value="7"/>
+            <Setter Property="MinHeight" Value="30"/>
+            <Setter Property="Padding" Value="14,3"/>
+          </Style>
+          <Style Selector="ListBoxItem:selected /template/ ContentPresenter">
+            <Setter Property="Background" Value="{DynamicResource CardBgBrush}"/>
+            <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}"/>
+          </Style>
+        </ListBox.Styles>
+        <ListBox.ItemTemplate>
+          <DataTemplate x:DataType="models:LogFileDto">
+            <TextBlock Text="{Binding Name}" ToolTip.Tip="{Binding DisplaySubtitle}" TextTrimming="CharacterEllipsis" MaxWidth="210"/>
+          </DataTemplate>
+        </ListBox.ItemTemplate>
+      </ListBox>
+      <Button x:Name="BtnRaw" Grid.Column="1" Content="查看原文" Classes="plain" Click="OnRaw"/>
+      <Button x:Name="BtnRefreshLogs" Grid.Column="2" Content="刷新" Classes="outline" Click="OnRefreshClick"/>
     </Grid>
-
-    <!-- Feedback Banner -->
     <Border x:Name="FeedbackBanner" Grid.Row="1" Classes="banner-error" IsVisible="False">
-      <TextBlock x:Name="FeedbackText" TextWrapping="Wrap" FontSize="13" Foreground="#B91C1C" />
+      <TextBlock x:Name="FeedbackText" TextWrapping="Wrap" FontSize="13"/>
     </Border>
-
-    <!-- Main Split: File List + Log Content -->
-    <Grid Grid.Row="2" ColumnDefinitions="240,*" ColumnSpacing="14">
-      <!-- Left File List Card -->
-      <Border Grid.Column="0" Classes="card" Padding="12">
-        <Grid RowDefinitions="Auto,*" RowSpacing="10">
-          <TextBlock Grid.Row="0" Text="日志文件" Classes="card-title" Margin="4,0" />
-          <ListBox x:Name="LogFilesListBox"
-                   Grid.Row="1"
-                   Background="Transparent"
-                   BorderThickness="0"
-                   SelectionChanged="OnLogFileSelectionChanged">
+    <Grid Grid.Row="2" ColumnDefinitions="*,Auto,Auto,Auto" ColumnSpacing="12">
+      <TextBox x:Name="Query" PlaceholderText="搜索日志" TextChanged="OnSearch" VerticalAlignment="Center"/>
+      <Border Grid.Column="1" Classes="subcard" Padding="3" VerticalAlignment="Center">
+        <StackPanel Orientation="Horizontal" Spacing="2">
+          <Button x:Name="All" Classes="plain selected" Content="全部" Tag="0" Click="OnFilter"/>
+          <Button x:Name="Info" Classes="plain" Content="信息" Tag="1" Click="OnFilter"/>
+          <Button x:Name="Warn" Classes="plain" Content="警告及错误" Tag="2" Click="OnFilter"/>
+        </StackPanel>
+      </Border>
+      <TextBlock Grid.Column="2" Classes="muted" VerticalAlignment="Center" Text="自动换行"/>
+      <ToggleSwitch x:Name="CheckWrapText" AutomationProperties.Name="自动换行" Grid.Column="3" IsChecked="True" IsCheckedChanged="OnWrapChanged"/>
+    </Grid>
+    <Border Grid.Row="3" Classes="card" Margin="0,9,0,0" Padding="20,0">
+      <Grid>
+        <Grid x:Name="Table" RowDefinitions="48,*">
+          <Grid ColumnDefinitions="96,92,*" VerticalAlignment="Center">
+            <TextBlock Classes="muted" Text="时间"/>
+            <TextBlock Grid.Column="1" Classes="muted" Text="级别"/>
+            <TextBlock Grid.Column="2" Classes="muted" Text="事件"/>
+          </Grid>
+          <ListBox x:Name="Rows" Grid.Row="1" Background="Transparent" BorderThickness="0" Padding="0"
+                   ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+            <ListBox.Styles>
+              <Style Selector="ListBoxItem">
+                <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+                <Setter Property="Padding" Value="0"/>
+                <Setter Property="Margin" Value="0"/>
+              </Style>
+              <Style Selector="SelectableTextBlock"><Setter Property="TextWrapping" Value="Wrap"/></Style>
+              <Style Selector="ListBox.nowrap SelectableTextBlock"><Setter Property="TextWrapping" Value="NoWrap"/></Style>
+            </ListBox.Styles>
             <ListBox.ItemTemplate>
-              <DataTemplate x:DataType="models:LogFileDto">
-                <StackPanel Spacing="2" Margin="2,4">
-                  <TextBlock Text="{Binding Name}"
-                             FontSize="13"
-                             FontWeight="Medium"
-                             Foreground="#1F2328"
-                             TextTrimming="CharacterEllipsis" />
-                  <TextBlock Text="{Binding DisplaySubtitle}"
-                             FontSize="11.5"
-                             Foreground="#6B7280" />
-                </StackPanel>
+              <DataTemplate x:DataType="models:LogEntry">
+                <Border BorderThickness="0,1,0,0" BorderBrush="{DynamicResource Hairline}" Padding="0,13">
+                  <Grid ColumnDefinitions="96,92,*">
+                    <TextBlock Classes="muted" Text="{Binding Time}"/>
+                    <TextBlock Grid.Column="1" Classes="muted" FontWeight="SemiBold" Classes.warning="{Binding Warning}" Classes.info="{Binding Info}" Text="{Binding Level}"/>
+                    <SelectableTextBlock Grid.Column="2" FontSize="13.5" Text="{Binding Message}"/>
+                  </Grid>
+                </Border>
               </DataTemplate>
             </ListBox.ItemTemplate>
           </ListBox>
+          <TextBlock Grid.Row="1" x:Name="EmptyLogs" Classes="muted" Text="暂无匹配记录" HorizontalAlignment="Center" VerticalAlignment="Center"/>
         </Grid>
-      </Border>
-
-      <!-- Right Log Viewer Card -->
-      <Border Grid.Column="1" Classes="card" Padding="14">
-        <Grid RowDefinitions="Auto,*" RowSpacing="10">
-          <Grid Grid.Row="0" ColumnDefinitions="*,Auto">
-            <TextBlock x:Name="SelectedFileTitle"
-                       Text="请选择日志文件"
-                       Classes="card-title"
-                       VerticalAlignment="Center" />
-            <CheckBox x:Name="CheckWrapText"
-                      Grid.Column="1"
-                      Content="自动换行"
-                      IsChecked="False"
-                      VerticalAlignment="Center"
-                      IsCheckedChanged="OnWrapChanged" />
-          </Grid>
-
-          <TextBox x:Name="LogContentBox"
-                   Grid.Row="1"
-                   IsReadOnly="True"
-                   AcceptsReturn="True"
-                   TextWrapping="NoWrap"
-                   FontFamily="Consolas, Cascadia Mono, Courier New, monospace"
-                   FontSize="12.5"
-                   Background="#F9FAFB"
-                   BorderBrush="#E5E7EB"
-                   Padding="10"
-                   ScrollViewer.HorizontalScrollBarVisibility="Auto"
-                   ScrollViewer.VerticalScrollBarVisibility="Auto" />
-        </Grid>
-      </Border>
+        <TextBox x:Name="LogContentBox" IsReadOnly="True" IsVisible="False" AcceptsReturn="True" TextWrapping="Wrap"
+                 BorderThickness="0" FontFamily="Consolas, Microsoft YaHei UI, monospace" FontSize="13"
+                 ScrollViewer.HorizontalScrollBarVisibility="Auto" ScrollViewer.VerticalScrollBarVisibility="Auto"/>
+      </Grid>
+    </Border>
+    <Grid Grid.Row="4" ColumnDefinitions="Auto,*" ColumnSpacing="14">
+      <TextBlock x:Name="SelectedFileTitle" Classes="muted"/>
+      <TextBlock Grid.Column="1" x:Name="LogsDirText" Classes="muted" HorizontalAlignment="Right" TextTrimming="CharacterEllipsis"/>
     </Grid>
   </Grid>
 </UserControl>

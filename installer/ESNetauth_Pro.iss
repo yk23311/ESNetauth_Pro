@@ -1,9 +1,13 @@
 ﻿; ESNetauth_Pro Windows x64 Inno Setup script
 ; Build with installer\build_installer.ps1 or:
-;   ISCC.exe /DAppVersion=2.2.0 /DStagingDir=staging /DOutputDir=out installer\ESNetauth_Pro.iss
+;   ISCC.exe /DAppVersion=3.0.1 /DStagingDir=staging /DOutputDir=out installer\ESNetauth_Pro.iss
 
 #ifndef AppVersion
-  #define AppVersion "2.2.0"
+  #define AppVersion "3.0.1"
+#endif
+
+#ifndef AppNumericVersion
+  #define AppNumericVersion AppVersion
 #endif
 
 #ifndef StagingDir
@@ -18,6 +22,9 @@
 AppId={{7B4E2A91-5F3C-4E1B-9D82-3A6C8E1F4B20}
 AppName=ESNetauth_Pro
 AppVersion={#AppVersion}
+VersionInfoVersion={#AppNumericVersion}
+VersionInfoProductVersion={#AppNumericVersion}
+VersionInfoProductTextVersion={#AppVersion}
 AppVerName=ESNetauth_Pro {#AppVersion}
 AppPublisher=ESNetauth_Pro
 DefaultDirName={autopf}\ESNetauth_Pro
@@ -33,6 +40,11 @@ OutputBaseFilename=ESNetauth_Pro-Setup-{#AppVersion}-win-x64
 Compression=lzma2/normal
 SolidCompression=yes
 WizardStyle=modern
+WizardImageFile=Assets\WizardImage.bmp
+WizardSmallImageFile=Assets\WizardSmallImage.bmp
+WizardImageBackColor=#F3F8F5
+WizardSmallImageBackColor=#FFFFFF
+SetupIconFile=..\gui\ESNetauthPro.Gui\Assets\ESNetauth.ico
 UninstallDisplayIcon={app}\ESNetauth_Pro.exe
 UninstallDisplayName=ESNetauth_Pro {#AppVersion}
 AppMutex=Local\ESNetauth_Pro_SingleInstance
@@ -56,6 +68,9 @@ Source: "{#StagingDir}\bypass_processes.txt"; DestDir: "{app}"; Flags: onlyifdoe
 Source: "{#StagingDir}\bypass_processes.default.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StagingDir}\使用说明.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StagingDir}\SHA256SUMS.txt"; DestDir: "{app}"; Flags: ignoreversion
+
+Source: "{#StagingDir}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StagingDir}\THIRD-PARTY-NOTICES.txt"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\ESNetauth_Pro"; Filename: "{app}\ESNetauth_Pro.exe"

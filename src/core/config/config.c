@@ -133,6 +133,8 @@ static bool read_account(struct na_account* a, const na_json_t* fields, bool leg
     if (strcmp(a->province, "hunan") != 0) {
         return field_error(err, cap, "province");
     }
+    if (strchr(a->portal, ':'))
+        return error(err, cap, "portal 仅支持 IPv4 地址或可解析为 IPv4 的域名");
     if (!na_portal_host_valid(a->portal)) return field_error(err, cap, "portal");
 
     long port = a->portal_port;
@@ -153,6 +155,16 @@ static bool read_disk_account(struct na_account* a, const na_json_t* fields, boo
     if (!read_account(a, fields, legacy, err, cap)) return false;
     if (!copy_field(na_json_get(fields, "password"), a->password, sizeof(a->password))) {
         return field_error(err, cap, "password");
+    }
+    const na_json_t* protected_value = na_json_get(fields, "password_dpapi");
+    if (protected_value) {
+#if defined(_WIN32) && !defined(NA_PLATFORM_ANDROID)
+        if (na_json_get(fields, "password") ||
+            !na_pf_unprotect_text(na_json_str(protected_value), a->password, sizeof a->password))
+            return error(err, cap, "无法读取密码，请使用保存配置的 Windows 用户");
+#else
+        return field_error(err, cap, "password_dpapi");
+#endif
     }
     const na_json_t* password_set = na_json_get(fields, "password_set");
     if (password_set != NULL && !na_json_is_bool(password_set)) return field_error(err, cap, "password_set");
@@ -256,6 +268,28 @@ static bool make_client_id(char out[37])
     return true;
 }
 
+struct previous_config {
+    const na_json_t* root;
+    const char* source;
+    const struct na_config* cfg;
+};
+
+static char* validated_disk(const struct na_config* cfg, const struct previous_config* previous);
+
+#if defined(_WIN32) && !defined(NA_PLATFORM_ANDROID)
+static bool needs_protection(const na_json_t* root)
+{
+    const na_json_t* accounts = na_json_get(root, "accounts");
+    if (na_json_get(root, "password")) return true;
+    for (size_t i = 0; i < NA_MAX_ACCOUNTS; ++i) {
+        const na_json_t* account = na_json_at(accounts, i);
+        if (!account) break;
+        if (na_json_get(account, "password")) return true;
+    }
+    return false;
+}
+#endif
+
 static bool load(const char* path, struct na_config* out, char** snapshot, size_t* snapshot_len,
                  char* err, size_t cap)
 {
@@ -277,6 +311,20 @@ static bool load(const char* path, struct na_config* out, char** snapshot, size_
         na_config_defaults(&cfg);
         const bool valid = tree != NULL && from_json(tree, &cfg, err, cap);
         na_pf_replace_t saved = NA_PF_REPLACED;
+#if defined(_WIN32) && !defined(NA_PLATFORM_ANDROID)
+        if (valid && needs_protection(tree)) {
+            /* Migrate without bumping the logical revision or overwriting concurrent edits. */
+            const struct previous_config previous = {tree, text, &cfg};
+            char* updated = (cfg.client_id[0] || make_client_id(cfg.client_id))
+                ? validated_disk(&cfg, &previous) : NULL;
+            saved = updated ? na_pf_file_replace_if(path, updated, strlen(updated), text, len) : NA_PF_FILE_ERROR;
+            if (saved == NA_PF_REPLACED) {
+                free(text);
+                text = updated;
+                len = strlen(text);
+            } else free(updated);
+        } else
+#endif
         if (valid && cfg.client_id[0] == '\0') {
             char id[37];
             char* updated = make_client_id(id) ? na_json_patch_string(tree, text, "client_id", id) : NULL;
@@ -303,6 +351,12 @@ static bool load(const char* path, struct na_config* out, char** snapshot, size_
             }
         }
         na_json_free(tree);
+#if defined(_WIN32) && !defined(NA_PLATFORM_ANDROID)
+        if (valid && saved == NA_PF_REPLACED && !na_pf_file_protect(path)) {
+            free(text);
+            return error(err, cap, "Cannot restrict configuration file permissions to the current user");
+        }
+#endif
         if (valid && saved == NA_PF_REPLACED) {
             *out = cfg;
             if (snapshot != NULL) {
@@ -313,7 +367,7 @@ static bool load(const char* path, struct na_config* out, char** snapshot, size_
         }
         free(text);
         if (!valid) return false;
-        if (saved != NA_PF_CHANGED) return error(err, cap, "Cannot generate or persist client_id");
+        if (saved != NA_PF_CHANGED) return error(err, cap, "Cannot protect credentials or persist client_id");
     }
     return error(err, cap, "Configuration changed repeatedly while persisting client_id");
 }
@@ -359,12 +413,6 @@ static const char* json_bool(bool b)
     return b ? "true" : "false";
 }
 
-struct previous_config {
-    const na_json_t* root;
-    const char* source;
-    const struct na_config* cfg;
-};
-
 static const na_json_t* previous_account(const struct previous_config* previous, const char* id)
 {
     const struct na_account* account = na_config_find_account(previous->cfg, id);
@@ -384,13 +432,22 @@ static void write_account(na_json_writer_t* w, const struct na_account* a, bool 
     member(w, level + 1, &first);
     na_json_write(w, "\"portal_port\": %u", (unsigned)a->portal_port);
     write_field(w, level + 1, &first, "mscgip", a->mscgip, sizeof(a->mscgip));
-    if (!redact) write_field(w, level + 1, &first, "password", a->password, sizeof(a->password));
+    if (!redact) {
+#if defined(_WIN32) && !defined(NA_PLATFORM_ANDROID)
+        char* encoded = memchr(a->password, 0, sizeof a->password) ? na_pf_protect_text(a->password) : NULL;
+        if (!encoded) w->failed = true;
+        else write_field(w, level + 1, &first, "password_dpapi", encoded, strlen(encoded) + 1);
+        free(encoded);
+#else
+        write_field(w, level + 1, &first, "password", a->password, sizeof(a->password));
+#endif
+    }
     member(w, level + 1, &first);
     na_json_write(w, "\"password_set\": %s", json_bool(a->password[0] != '\0'));
     if (previous != NULL) {
         /* Exclude the retired field from the preserved account extras. */
         static const char* const known[] = {
-            "id", "_id", "username", "channel", "province", "portal", "portal_port", "mscgip", "password", "password_set"
+            "id", "_id", "username", "channel", "province", "portal", "portal_port", "mscgip", "password", "password_dpapi", "password_set"
         };
         na_json_write_extra(w, previous_account(previous, a->id), previous->source,
                             known, sizeof(known) / sizeof(*known));
@@ -461,7 +518,7 @@ static char* serialize(const struct na_config* cfg, bool redact, const struct pr
         static const char* const known[] = {
             "api_version", "revision", "_revision", "selected_account_id", "client_id", "enabled", "auto_auth",
             "web_external_acc", "log_lv", "log_dir", "conn_timeout", "op_timeout", "web_port", "accounts",
-            "username", "channel", "province", "portal", "portal_port", "mscgip", "password", "password_set"
+            "username", "channel", "province", "portal", "portal_port", "mscgip", "password", "password_dpapi", "password_set"
         };
         na_json_write_extra(&w, previous->root, previous->source, known, sizeof(known) / sizeof(*known));
     }
@@ -523,7 +580,7 @@ bool na_config_save(const char* path, const struct na_config* cfg, char* err, si
     if (err != NULL && cap != 0) err[0] = '\0';
     if (path == NULL || cfg == NULL) return error(err, cap, "Missing configuration path or input");
     char* text = validated_disk(cfg, NULL);
-    const bool ok = text != NULL && na_pf_file_replace(path, text, strlen(text));
+    const bool ok = text != NULL && na_pf_file_replace_private(path, text, strlen(text));
     free(text);
     return ok || error(err, cap, "Cannot serialize or write configuration file");
 }

@@ -252,7 +252,9 @@ public static class UpdateService
         "rules.default.txt",
         "bypass_processes.default.txt",
         "使用说明.txt",
-        "SHA256SUMS.txt"
+        "SHA256SUMS.txt",
+        "LICENSE",
+        "THIRD-PARTY-NOTICES.txt"
     ];
 
     public static readonly IReadOnlyList<string> RequiredPackageFiles =
@@ -267,6 +269,7 @@ public static class UpdateService
     private static readonly HashSet<string> ProtectedExactNames = new(StringComparer.OrdinalIgnoreCase)
     {
         "config.json",
+        "links.jsonl",
         "proxy.json",
         "gui-settings.json",
         "wifi.json",
@@ -285,6 +288,76 @@ public static class UpdateService
     {
         WriteIndented = true
     };
+
+    // Both helpers wait for the newly launched GUI to confirm host and UI readiness.
+    // A missing target, a failed launch, or timeout retains all recoverable backups.
+    private const string StartAndConfirm = """
+        $ready = $null
+        $newProcess = $null
+        try {
+            $ErrorActionPreference = 'Stop'
+            if (!$targetExe -or !(Test-Path -LiteralPath $targetExe -PathType Leaf)) {
+                throw '找不到更新后的程序文件'
+            }
+            $nonce = [Guid]::NewGuid().ToString('N')
+            $ready = [System.Threading.EventWaitHandle]::new($false, [System.Threading.EventResetMode]::ManualReset, ('Local\ESNetauth_Pro_Ready_' + $nonce))
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = $targetExe
+            $psi.WorkingDirectory = $workDir
+            $psi.Arguments = '--update-ready=' + $nonce
+            $psi.UseShellExecute = $false
+            $psi.CreateNoWindow = $true
+            foreach ($key in @($psi.EnvironmentVariables.Keys)) {
+                if ($key -like 'ESN_UPD_*') { $psi.EnvironmentVariables.Remove($key) }
+            }
+            $newProcess = [System.Diagnostics.Process]::Start($psi)
+            if (!$newProcess) { throw '新版进程未创建' }
+            $deadline = [DateTime]::UtcNow.AddSeconds($timeoutSec)
+            while (!$ready.WaitOne(200)) {
+                if ($newProcess.HasExited) { throw ('新版提前退出，退出码 ' + $newProcess.ExitCode) }
+                if ([DateTime]::UtcNow -ge $deadline) { throw '等待新版界面及核心服务就绪超时' }
+            }
+        } catch {
+            $reason = $_.Exception.Message
+            $ErrorActionPreference = 'SilentlyContinue'
+            $note = '未确认新版启动，已保留旧版备份。' + $reason
+            try { [IO.File]::AppendAllText((Join-Path $workDir 'update-trace.log'), ([DateTime]::Now.ToString('s') + ' [Restart] ' + $note + [Environment]::NewLine)) } catch {}
+            if ($showDialogOnTimeout) {
+                try {
+                    $ws = New-Object -ComObject WScript.Shell
+                    [void]$ws.Popup($note, 30, "ESNetauth_Pro 更新提示", 48)
+                } catch {}
+            }
+            exit 4
+        } finally {
+            if ($null -ne $ready) { $ready.Dispose() }
+            if ($null -ne $newProcess) { $newProcess.Dispose() }
+            $ErrorActionPreference = 'SilentlyContinue'
+        }
+        foreach ($bf in $backupFiles) {
+            if ($bf -and (Test-Path -LiteralPath $bf -PathType Leaf)) {
+                Remove-Item -LiteralPath $bf -Force -ErrorAction SilentlyContinue
+            }
+        }
+        """;
+
+    internal static bool SignalReady(string[] args)
+    {
+        if (!OperatingSystem.IsWindows()) return false;
+        const string prefix = "--update-ready=";
+        var arg = args.FirstOrDefault(x => x.StartsWith(prefix, StringComparison.Ordinal));
+        if (arg is null || !Guid.TryParseExact(arg[prefix.Length..], "N", out var nonce)) return false;
+        try
+        {
+            using var ready = EventWaitHandle.OpenExisting($@"Local\ESNetauth_Pro_Ready_{nonce:N}");
+            return ready.Set();
+        }
+        catch (Exception ex)
+        {
+            AppendUpdateTrace(AppContext.BaseDirectory, "SignalReady", "无法确认重启就绪", ex);
+            return false;
+        }
+    }
 
     private const string StaticRestartHelperScript = """
         param(
@@ -397,25 +470,7 @@ public static class UpdateService
 
         Start-Sleep -Milliseconds 250
 
-        # Best-effort cleanup of .old-upd-* backups
-        foreach ($bf in $backupFiles) {
-            if ($bf -and (Test-Path -LiteralPath $bf)) {
-                Remove-Item -LiteralPath $bf -Force -ErrorAction SilentlyContinue
-            }
-        }
-
-        # Launch updated ESNetauth_Pro.exe (inherits elevated token, no UAC prompt; ProcessStartInfo avoids PS wildcard issues with [brackets])
-        if ($targetExe -and (Test-Path -LiteralPath $targetExe)) {
-            $psi = New-Object System.Diagnostics.ProcessStartInfo
-            $psi.FileName = $targetExe
-            $psi.UseShellExecute = $true
-            if ($workDir -and (Test-Path -LiteralPath $workDir)) {
-                $psi.WorkingDirectory = $workDir
-            }
-            [void][System.Diagnostics.Process]::Start($psi)
-        }
-
-        Start-Sleep -Milliseconds 500
+        """ + "\r\n" + StartAndConfirm + "\r\n" + """
         Remove-CleanupDir -DirPath $cleanupDir
         exit 0
         """;
@@ -438,7 +493,11 @@ public static class UpdateService
         } else {
             $timeoutSec = 45
         }
-        $showDialog = ($env:ESN_UPD_SHOW_DIALOG -ne '0')
+        $showDialogOnTimeout = ($env:ESN_UPD_SHOW_DIALOG -ne '0')
+        $backupFiles = @()
+        if ($env:ESN_UPD_BACKUPS) {
+            $backupFiles = @($env:ESN_UPD_BACKUPS | ConvertFrom-Json)
+        }
 
         $stillRunning = $false
         if ($waitPid -gt 0) {
@@ -484,7 +543,7 @@ public static class UpdateService
             if ($cleanupDir -and (Test-Path -LiteralPath $cleanupDir)) {
                 Remove-Item -LiteralPath $cleanupDir -Recurse -Force -ErrorAction SilentlyContinue
             }
-            if ($showDialog) {
+            if ($showDialogOnTimeout) {
                 try {
                     $ws = New-Object -ComObject WScript.Shell
                     [void]$ws.Popup("ESNetauth_Pro 旧进程在 $timeoutSec 秒内未能退出，已放弃自动重启。`r`n请手动关闭旧版本后重新启动程序。", 30, "ESNetauth_Pro 更新提示", 48)
@@ -494,16 +553,7 @@ public static class UpdateService
         }
 
         Start-Sleep -Milliseconds 250
-        if ($targetExe -and (Test-Path -LiteralPath $targetExe)) {
-            $psi = New-Object System.Diagnostics.ProcessStartInfo
-            $psi.FileName = $targetExe
-            $psi.UseShellExecute = $true
-            if ($workDir -and (Test-Path -LiteralPath $workDir)) {
-                $psi.WorkingDirectory = $workDir
-            }
-            [void][System.Diagnostics.Process]::Start($psi)
-        }
-        Start-Sleep -Milliseconds 500
+        """ + "\r\n" + StartAndConfirm + "\r\n" + """
         if ($cleanupDir -and (Test-Path -LiteralPath $cleanupDir)) {
             Remove-Item -LiteralPath $cleanupDir -Recurse -Force -ErrorAction SilentlyContinue
         }
@@ -659,6 +709,8 @@ public static class UpdateService
 
     public static void ValidateRemoteUrl(Uri uri, string contextLabel = "远程更新地址", bool disallowHttpEvenIfLoopback = false)
     {
+        if (!string.IsNullOrEmpty(uri.UserInfo))
+            throw new FormatException($"{contextLabel}不能包含用户名或密码。");
         if (uri.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
             return;
 
@@ -842,6 +894,7 @@ public static class UpdateService
                 using var resp = await SendWithSafeRedirectsAsync(
                     client, initialUri, effectivePerRead, totalCts.Token, ct).ConfigureAwait(false);
                 resp.EnsureSuccessStatusCode();
+                source = resp.RequestMessage?.RequestUri?.AbsoluteUri ?? source;
                 if (resp.Content.Headers.ContentLength is > MaxManifestBytes)
                     throw new InvalidDataException($"更新清单体积过大（超过 {MaxManifestBytes / 1024} KB）");
 
@@ -1544,36 +1597,7 @@ public static class UpdateService
 
         var helperWriter = writeRestartHelperOverride ?? WriteRestartHelperFiles;
 
-        // 3. Best-effort pre-write restart.ps1 + initial restart-params.json BEFORE replacing files,
-        //    so even if post-apply finalization encounters a transient I/O error, valid helper files already exist.
-        var preScriptPath = string.Empty;
-        var preParamsPath = string.Empty;
-        try
-        {
-            (preScriptPath, preParamsPath) = helperWriter(
-                prepared.WorkDir,
-                pid,
-                startTicks,
-                procName,
-                targetExe,
-                prepared.DestDir,
-                Array.Empty<string>(),
-                effectiveTimeout,
-                showDialogOnTimeout);
-            AppendUpdateTrace(
-                prepared.DestDir,
-                "PreWriteRestartHelperFiles",
-                $"Pre-wrote helper files: script={preScriptPath}, params={preParamsPath}");
-        }
-        catch (Exception ex)
-        {
-            AppendUpdateTrace(
-                prepared.DestDir,
-                "PreWriteRestartHelperFiles",
-                "Best-effort pre-write failed before file replacement; will retry after ApplyStagedUpdate",
-                ex);
-        }
-
+        // The helper is written only after replacement, when its complete backup list is known.
         try
         {
             progress?.Report(new UpdateProgress("applying", null, "正在替换程序文件（保留所有用户配置与数据）…"));
@@ -1583,7 +1607,7 @@ public static class UpdateService
             AppendUpdateTrace(prepared.DestDir, "ProgressReport.Applying", "Non-fatal progress callback error", ex);
         }
 
-        // 4. Replace whitelisted program files with full rollback protection.
+        // 3. Replace whitelisted program files with full rollback protection.
         IReadOnlyList<string> replaced;
         IReadOnlyList<string> backups;
         try
@@ -1605,14 +1629,14 @@ public static class UpdateService
         // Never throw or claim rollback from here on; log any post-apply issue and degrade gracefully.
         var postApplyWarnings = new List<string>();
 
-        // 5. Reclaim extracted staging files immediately (best-effort).
+        // 4. Reclaim extracted staging files immediately (best-effort).
         var stagingDir = Path.Combine(prepared.WorkDir, "staging");
         if (!TryDeleteDirectory(stagingDir, prepared.DestDir, "CleanupStagingDir"))
         {
             postApplyWarnings.Add("清理 staging 临时目录失败（将在重启后继续清理）");
         }
 
-        // 6. Finalize restart.ps1 + restart-params.json with actual backup file paths.
+        // 5. Finalize restart.ps1 + restart-params.json with actual backup file paths.
         var scriptPath = string.Empty;
         var paramsPath = string.Empty;
         try
@@ -1641,18 +1665,7 @@ public static class UpdateService
                 ex);
             postApplyWarnings.Add($"写入重启辅助文件失败：{FormatExceptionForUi(ex)}");
 
-            if (!string.IsNullOrWhiteSpace(preScriptPath) &&
-                !string.IsNullOrWhiteSpace(preParamsPath) &&
-                File.Exists(preScriptPath) &&
-                File.Exists(preParamsPath))
-            {
-                scriptPath = preScriptPath;
-                paramsPath = preParamsPath;
-                AppendUpdateTrace(
-                    prepared.DestDir,
-                    "WriteRestartHelperFiles.Fallback",
-                    "Reusing pre-written restart.ps1 and restart-params.json so automatic restart can still proceed");
-            }
+            // A partial file is unusable. Leave the helper paths empty to select the fallback.
         }
 
         try
@@ -1837,7 +1850,8 @@ public static class UpdateService
             workingDirectory: destDir,
             cleanupDir: result.TempWorkDir,
             timeoutSeconds: result.RestartTimeoutSeconds,
-            showDialogOnTimeout: result.ShowDialogOnTimeout);
+            showDialogOnTimeout: result.ShowDialogOnTimeout,
+            backupFiles: result.BackupPaths);
 
         AppendUpdateTrace(
             traceDir,
@@ -1857,7 +1871,8 @@ public static class UpdateService
         string workingDirectory,
         string? cleanupDir = null,
         int timeoutSeconds = 45,
-        bool showDialogOnTimeout = true)
+        bool showDialogOnTimeout = true,
+        IReadOnlyList<string>? backupFiles = null)
     {
         if (string.IsNullOrWhiteSpace(targetExePath) || !File.Exists(targetExePath))
             throw new FileNotFoundException($"目标重启程序不存在：{targetExePath}", targetExePath);
@@ -1883,6 +1898,7 @@ public static class UpdateService
         psi.Environment["ESN_UPD_CLEANUP_DIR"] = cleanupDir ?? string.Empty;
         psi.Environment["ESN_UPD_TIMEOUT"] = (timeoutSeconds > 0 ? timeoutSeconds : 45).ToString(CultureInfo.InvariantCulture);
         psi.Environment["ESN_UPD_SHOW_DIALOG"] = showDialogOnTimeout ? "1" : "0";
+        psi.Environment["ESN_UPD_BACKUPS"] = JsonSerializer.Serialize(backupFiles ?? []);
 
         psi.ArgumentList.Add("-NoProfile");
         psi.ArgumentList.Add("-ExecutionPolicy");
@@ -1897,31 +1913,22 @@ public static class UpdateService
             throw new InvalidOperationException("无法启动兜底自动重启辅助进程");
     }
 
-    public static void CleanupOldUpdateBackups(string? directory, TimeSpan? staleWorkDirMinAge = null)
+    public static void CleanupStaleWorkDirectories(string? directory, TimeSpan? staleWorkDirMinAge = null)
     {
         if (string.IsNullOrWhiteSpace(directory) || !Directory.Exists(directory))
             return;
 
         try
         {
-            foreach (var file in Directory.EnumerateFiles(directory, $"*{OldBackupMarker}*"))
-            {
-                try
-                {
-                    File.Delete(file);
-                }
-                catch
-                {
-                    // Ignore locked or inaccessible backup files
-                }
-            }
-
-            var minAge = staleWorkDirMinAge ?? TimeSpan.FromMinutes(2);
+            // Only the helper that observed successful startup may delete its exact backup set.
+            var minAge = staleWorkDirMinAge ?? TimeSpan.FromDays(7);
             var cutoffUtc = DateTime.UtcNow - minAge;
             foreach (var subDir in Directory.EnumerateDirectories(directory, $"{UpdateWorkDirPrefix}*"))
             {
                 try
                 {
+                    if (!Guid.TryParseExact(Path.GetFileName(subDir)[UpdateWorkDirPrefix.Length..], "N", out _) ||
+                        File.GetAttributes(subDir).HasFlag(FileAttributes.ReparsePoint)) continue;
                     var lastWriteUtc = Directory.GetLastWriteTimeUtc(subDir);
                     if (lastWriteUtc <= cutoffUtc)
                         Directory.Delete(subDir, recursive: true);
@@ -1942,6 +1949,7 @@ public static class UpdateService
     {
         var handler = new HttpClientHandler
         {
+            UseCookies = false,
             AllowAutoRedirect = false
         };
         var client = new HttpClient(handler, disposeHandler: true)
@@ -1985,6 +1993,9 @@ public static class UpdateService
 
             var location = resp.Headers.Location;
             resp.Dispose();
+            if (req.Headers.Authorization is not null || req.Headers.Contains("X-ESNetauth-Token") ||
+                req.Headers.Contains("Cookie") || req.Headers.ProxyAuthorization is not null)
+                throw new InvalidOperationException("禁止转发带有凭据的更新请求。");
 
             if (redirectCount >= MaxRedirects)
                 throw new InvalidOperationException($"更新源重定向次数过多（超过 {MaxRedirects} 次），已中止");

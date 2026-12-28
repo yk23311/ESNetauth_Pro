@@ -1,5 +1,6 @@
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <winhttp.h>
 #include <iphlpapi.h>
@@ -20,6 +21,7 @@ BOOL WINAPI InternetSetOptionW(HINTERNET hInternet, DWORD dwOption, LPVOID lpBuf
 
 #include "websrv.h"
 #include "proxy.h"
+#include "links.h"
 #include "mihomo_dll.h"
 
 #include "adapter_win32.h"
@@ -43,7 +45,10 @@ BOOL WINAPI InternetSetOptionW(HINTERNET hInternet, DWORD dwOption, LPVOID lpBuf
 #define PROXY_RULES_DEFAULT_FILE "rules.default.txt"
 #define PROXY_SUB_FILE "proxy-subscription.yaml"
 #define PROXY_NODES_FILE "proxy-nodes.yaml"
+#define PROXY_ROUTES_FILE "proxy-links.yaml"
+#define PROXY_ROUTES_DEBOUNCE_MS 350u
 #define PROXY_CONFIG_FILE "proxy-mihomo.yaml"
+#define PROXY_JOURNAL_FILE "proxy.na-tmp-provider"
 #define PROXY_LOG_FILE "proxy-mihomo.log"
 #define PROXY_SUB_LIMIT (4u * 1024u * 1024u)
 #define PROXY_BYPASS_LIMIT (256u * 1024u)
@@ -62,6 +67,18 @@ struct bypass_list {
     size_t count;
 };
 
+struct proxy_job;
+/* Cancellation detaches the owner immediately. A worker inside a synchronous
+ * WinHTTP call retains the sole slot until it has actually finished its I/O. */
+static volatile LONG g_worker_busy;
+
+struct route_config {
+    char* yaml;
+    uint64_t generation;
+    size_t count;
+    bool eth, wifi;
+};
+
 struct na_proxy {
     na_web_t* app;
     char dir[1024];
@@ -70,16 +87,28 @@ struct na_proxy {
     char rules_path[1100];
     char sub_path[1100];
     char nodes_path[1100];
+    char routes_path[1100];
+    struct route_config routes;
+    uint64_t routes_due;
+    uint64_t next_primary_check;
+    char bound_interface[sizeof ((na_adapter_t*)0)->name];
+    unsigned bound_type;
+    bool waiting_for_links;
+    bool pause_pending;
+    char journal_path[1100];
+    uint32_t provider_generation;
+    bool recovery_pending;
     char yaml_path[1100];
     char log_path[1100];
     char mihomo_path[1100];
+    bool credentials_locked;
     char secret[80];
 
     char sub_url[2048];
     char mode[16];
     bool want_system_proxy;
     bool want_tun;
-    bool link_aggregation; /* 链路聚合：直连/节点流量分摊到 eth+wifi */
+    bool link_aggregation; /* 直连和节点出站共用可用线路 */
     bool network_proxy;    /* 网络代理：使用订阅节点 */
     struct bypass_list bypass;
     char updated_at[40];
@@ -91,13 +120,21 @@ struct na_proxy {
     char rules_warning[300];
 
     bool prev_saved;
+    bool prev_enable_present;
+    bool prev_server_present;
     unsigned long prev_enable;
-    char prev_server[512];
-    char prev_override[512];
+    char prev_server[32768 * 3]; /* full REG_SZ in UTF-8 */
+    uint64_t next_restore;
+
+    struct proxy_job* job;
+    unsigned job_id;
+    char job_error[320];
+    char* job_result;
 
     DWORD pid;
     bool running;
     bool api_ready;
+    bool stop_unconfirmed;
     bool system_proxy_now;
     uint64_t next_api_probe;
     uint64_t next_retry;
@@ -109,6 +146,7 @@ typedef struct {
     CRITICAL_SECTION lock;
     HMODULE volatile mod;
     mihomo_set_log_file_fn set_log_file;
+    mihomo_validate_provider_fn validate_provider;
     mihomo_start_fn start;
     mihomo_stop_fn stop;
     mihomo_is_running_fn is_running;
@@ -203,6 +241,7 @@ static bool ensure_mihomo_dll(const char* dll_path, char* err, size_t errcap)
     }
 
     union { FARPROC raw; mihomo_set_log_file_fn fn; } p_log = { GetProcAddress(mod, "mihomo_set_log_file") };
+    union { FARPROC raw; mihomo_validate_provider_fn fn; } validate = { GetProcAddress(mod, "mihomo_validate_provider") };
     union { FARPROC raw; mihomo_start_fn fn; } p_start = { GetProcAddress(mod, "mihomo_start") };
     union { FARPROC raw; mihomo_stop_fn fn; } p_stop = { GetProcAddress(mod, "mihomo_stop") };
     union { FARPROC raw; mihomo_is_running_fn fn; } p_running = { GetProcAddress(mod, "mihomo_is_running") };
@@ -219,6 +258,7 @@ static bool ensure_mihomo_dll(const char* dll_path, char* err, size_t errcap)
 
     /* Publish all function pointers before atomically publishing g_mihomo.mod. */
     g_mihomo.set_log_file = p_log.fn;
+    g_mihomo.validate_provider = validate.fn;
     g_mihomo.start = p_start.fn;
     g_mihomo.stop = p_stop.fn;
     g_mihomo.is_running = p_running.fn;
@@ -255,9 +295,13 @@ typedef struct { char* data; size_t len, cap; bool failed; } abuf;
 static void abuf_add(abuf* b, const char* s, size_t n)
 {
     if (b->failed) return;
+    if (n >= SIZE_MAX - b->len) { b->failed = true; return; }
     if (b->len + n + 1 > b->cap) {
         size_t cap = b->cap ? b->cap : 256;
-        while (cap < b->len + n + 1) cap *= 2;
+        while (cap < b->len + n + 1) {
+            if (cap > SIZE_MAX / 2) { b->failed = true; return; }
+            cap *= 2;
+        }
         char* grown = (char*)realloc(b->data, cap);
         if (grown == NULL) { b->failed = true; return; }
         b->data = grown;
@@ -768,7 +812,9 @@ static void settings_make_secret(struct na_proxy* p)
 {
     unsigned char raw[16];
     if (!na_pf_random(raw, sizeof raw)) {
-        for (size_t i = 0; i < sizeof raw; ++i) raw[i] = (unsigned char)(GetTickCount() >> (i % 16));
+        p->credentials_locked = true;
+        na_web_log(p->app, NA_LOG_WARN, "无法生成代理凭据，已阻止代理启动");
+        return;
     }
     static const char hex[] = "0123456789abcdef";
     for (size_t i = 0; i < sizeof raw; ++i) {
@@ -781,8 +827,18 @@ static void settings_make_secret(struct na_proxy* p)
 static bool settings_save(struct na_proxy* p)
 {
     na_json_writer_t w = {0};
-    na_json_write(&w, "{\n\"subscription_url\":");
-    na_json_write_string(&w, p->sub_url);
+    if (p->credentials_locked) return false;
+    char* url = na_pf_protect_text(p->sub_url);
+    char* secret = na_pf_protect_text(p->secret);
+    if (!url || !secret) {
+        free(url);
+        free(secret);
+        na_web_log(p->app, NA_LOG_WARN, "无法保护代理凭据，已保留原配置");
+        return false;
+    }
+    na_json_write(&w, "{\n\"subscription_url_dpapi\":");
+    na_json_write_string(&w, url);
+    free(url);
     na_json_write(&w, ",\n\"mode\":");
     na_json_write_string(&w, p->mode);
     na_json_write(&w, ",\n\"system_proxy\":%s,\n\"tun\":%s,\n\"link_aggregation\":%s,\n\"network_proxy\":%s,\n\"enabled\":%s",
@@ -793,14 +849,16 @@ static bool settings_save(struct na_proxy* p)
     na_json_write(&w, ",\n\"upload\":%llu,\n\"download\":%llu,\n\"total\":%llu,\n\"expire\":%lld",
                   p->upload, p->download, p->total, p->expire);
     na_json_write(&w, ",\n\"node_count\":%d", p->node_count);
+    na_json_write(&w, ",\n\"provider_generation\":%u", (unsigned)p->provider_generation);
     na_json_write(&w, ",\n\"import_name\":");
     na_json_write_string(&w, p->import_name);
-    na_json_write(&w, ",\n\"secret\":");
-    na_json_write_string(&w, p->secret);
+    na_json_write(&w, ",\n\"secret_dpapi\":");
+    na_json_write_string(&w, secret);
+    free(secret);
     na_json_write(&w, ",\n\"prev_saved\":%s,\n\"prev_enable\":%lu,\n\"prev_server\":", jb(p->prev_saved), p->prev_enable);
     na_json_write_string(&w, p->prev_server);
-    na_json_write(&w, ",\n\"prev_override\":");
-    na_json_write_string(&w, p->prev_override);
+    na_json_write(&w, ",\n\"prev_enable_present\":%s,\n\"prev_server_present\":%s",
+                  jb(p->prev_enable_present), jb(p->prev_server_present));
     na_json_write(&w, "\n}\n");
     char* text = na_json_finish(&w);
     const bool ok = text != NULL && na_pf_file_replace_private(p->settings_path, text, strlen(text));
@@ -841,8 +899,12 @@ static void settings_load(struct na_proxy* p)
         }
         return;
     }
+    const bool migrate_credentials = na_json_get(j, "subscription_url") || na_json_get(j, "secret");
     const char* s = na_json_str(na_json_get(j, "subscription_url"));
-    if (s != NULL) set_text(p->sub_url, sizeof p->sub_url, s);
+    if (na_json_get(j, "subscription_url_dpapi")) {
+        if (!na_pf_unprotect_text(na_json_str(na_json_get(j, "subscription_url_dpapi")),
+                                  p->sub_url, sizeof p->sub_url)) p->credentials_locked = true;
+    } else if (s) set_text(p->sub_url, sizeof p->sub_url, s);
     s = na_json_str(na_json_get(j, "mode"));
     if (s != NULL && (strcmp(s, "rule") == 0 || strcmp(s, "global") == 0 || strcmp(s, "direct") == 0))
         set_text(p->mode, sizeof p->mode, s);
@@ -884,6 +946,8 @@ static void settings_load(struct na_proxy* p)
     s = na_json_str(na_json_get(j, "updated_at"));
     if (s != NULL) set_text(p->updated_at, sizeof p->updated_at, s);
     uint64_t v = 0;
+    if (na_json_uint64(na_json_get(j, "provider_generation"), &v) && v <= UINT32_MAX)
+        p->provider_generation = (uint32_t)v;
     if (na_json_uint64(na_json_get(j, "upload"), &v)) p->upload = v;
     if (na_json_uint64(na_json_get(j, "download"), &v)) p->download = v;
     if (na_json_uint64(na_json_get(j, "total"), &v)) p->total = v;
@@ -893,22 +957,32 @@ static void settings_load(struct na_proxy* p)
     s = na_json_str(na_json_get(j, "import_name"));
     if (s != NULL) set_text(p->import_name, sizeof p->import_name, s);
     s = na_json_str(na_json_get(j, "secret"));
-    if (s != NULL) set_text(p->secret, sizeof p->secret, s);
+    if (na_json_get(j, "secret_dpapi")) {
+        if (!na_pf_unprotect_text(na_json_str(na_json_get(j, "secret_dpapi")),
+                                  p->secret, sizeof p->secret)) p->credentials_locked = true;
+    } else if (s) set_text(p->secret, sizeof p->secret, s);
+    if (p->credentials_locked) {
+        p->want_system_proxy = p->want_tun = p->link_aggregation = p->network_proxy = false;
+        set_text(p->last_error, sizeof p->last_error, "无法读取代理凭据，请使用保存配置的 Windows 用户");
+        na_web_log(p->app, NA_LOG_WARN, p->last_error);
+    }
     p->prev_saved = na_json_bool(na_json_get(j, "prev_saved"), false);
     if (na_json_int(na_json_get(j, "prev_enable"), &lv)) p->prev_enable = (unsigned long)lv;
     s = na_json_str(na_json_get(j, "prev_server"));
     if (s != NULL) set_text(p->prev_server, sizeof p->prev_server, s);
-    s = na_json_str(na_json_get(j, "prev_override"));
-    if (s != NULL) set_text(p->prev_override, sizeof p->prev_override, s);
+    /* Legacy snapshots did not distinguish missing registry values. */
+    p->prev_enable_present = na_json_bool(na_json_get(j, "prev_enable_present"), true);
+    p->prev_server_present = na_json_bool(na_json_get(j, "prev_server_present"), p->prev_server[0] != '\0');
     na_json_free(j);
     free(raw);
 
-    if (migrated_bypass) {
+    if (migrated_bypass || migrate_credentials) {
         /* 剥离 proxy.json 中旧 bypass_processes 字段，避免删除 txt 后旧名单复活。 */
         if (!settings_save(p)) {
-            na_web_log(p->app, NA_LOG_WARN, "迁移直连进程名单后清理 proxy.json 旧字段失败");
+            na_web_log(p->app, NA_LOG_WARN, "迁移 proxy.json 旧字段失败");
         }
-    } else if (!bypass_txt_exists && ensure_bypass_file(p)) {
+    }
+    if (!migrated_bypass && !bypass_txt_exists && ensure_bypass_file(p)) {
         bypass_load_file(p);
     }
 }
@@ -922,22 +996,54 @@ typedef struct {
     char userinfo[512];
 } hresp;
 
+/* The worker only owns request/response data. It never dereferences na_proxy,
+ * touches the registry or commits files. The service loop is the sole writer. */
+struct proxy_job {
+    HANDLE thread;
+    HMODULE module;
+    volatile LONG refs;
+    volatile LONG cancelled;
+    ULONGLONG deadline;
+    char url[2048]; /* empty = local delay request */
+    char secret[80];
+    wchar_t* path;
+    const char* strip_prefix;
+    hresp response;
+    char error[256];
+};
+
+static bool job_expired(struct proxy_job* job)
+{
+    return job && (InterlockedCompareExchange(&job->cancelled, 0, 0) ||
+                   GetTickCount64() >= job->deadline);
+}
+
 static void hresp_free(hresp* r)
 {
     free(r->body);
     memset(r, 0, sizeof *r);
 }
 
-static bool winhttp_call(const wchar_t* host, uint16_t port, bool tls, const wchar_t* method,
+static bool request_time_left(HINTERNET req, struct proxy_job* job, ULONGLONG deadline, int max_wait)
+{
+    const ULONGLONG now = GetTickCount64();
+    if (job_expired(job) || now >= deadline) return false;
+    const int timeout = deadline - now < (ULONGLONG)max_wait ? (int)(deadline - now) : max_wait;
+    return WinHttpSetTimeouts(req, timeout, timeout, timeout, timeout) != FALSE;
+}
+
+static bool winhttp_call(struct proxy_job* job, const wchar_t* host, uint16_t port, bool tls, const wchar_t* method,
                          const wchar_t* path, const wchar_t* headers, const char* body, size_t body_len,
                          hresp* out, char* err, size_t errcap)
 {
     memset(out, 0, sizeof *out);
     bool ok = false;
+    const ULONGLONG deadline = job ? job->deadline : GetTickCount64() + 2000u;
     HINTERNET ses = WinHttpOpen(L"ESNetauth_Pro/1.0", WINHTTP_ACCESS_TYPE_NO_PROXY,
                                 WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (ses == NULL) { snprintf(err, errcap, "WinHttpOpen 失败 (%lu)", GetLastError()); return false; }
-    (void)WinHttpSetTimeouts(ses, 4000, 6000, 6000, 20000);
+    const int timeout = job ? (job->url[0] ? 10000 : 7500) : 1200;
+    (void)WinHttpSetTimeouts(ses, timeout, timeout, timeout, timeout);
     HINTERNET con = NULL, req = NULL;
     con = WinHttpConnect(ses, host, port, 0);
     if (con == NULL) { snprintf(err, errcap, "连接 %ls:%u 失败 (%lu)", host, (unsigned)port, GetLastError()); goto done; }
@@ -947,12 +1053,16 @@ static bool winhttp_call(const wchar_t* host, uint16_t port, bool tls, const wch
     if (headers != NULL) {
         (void)WinHttpAddRequestHeaders(req, headers, (DWORD)-1L, WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
     }
+    if (!request_time_left(req, job, deadline, timeout)) { snprintf(err, errcap, "代理操作已取消或超时"); goto done; }
     if (!WinHttpSendRequest(req, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
                             body != NULL ? (LPVOID)body : WINHTTP_NO_REQUEST_DATA, (DWORD)body_len, (DWORD)body_len, 0)) {
         snprintf(err, errcap, "发送请求失败 (%lu)", GetLastError());
         goto done;
     }
-    if (!WinHttpReceiveResponse(req, NULL)) { snprintf(err, errcap, "接收响应失败 (%lu)", GetLastError()); goto done; }
+    if (!request_time_left(req, job, deadline, timeout) || !WinHttpReceiveResponse(req, NULL)) {
+        snprintf(err, errcap, "接收响应失败或超时");
+        goto done;
+    }
     DWORD status = 0, status_size = sizeof status;
     if (!WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX,
                              &status, &status_size, WINHTTP_NO_HEADER_INDEX)) {
@@ -965,16 +1075,37 @@ static bool winhttp_call(const wchar_t* host, uint16_t port, bool tls, const wch
     if (WinHttpQueryHeaders(req, WINHTTP_QUERY_CUSTOM, L"subscription-userinfo", info, &info_size, NULL)) {
         WideCharToMultiByte(CP_UTF8, 0, info, -1, out->userinfo, sizeof out->userinfo, NULL, NULL);
     }
+    const size_t limit = job && job->url[0] ? PROXY_SUB_LIMIT : 32u * 1024u * 1024u;
+    DWORD declared = 0, length_size = sizeof declared;
+    const bool has_length = WinHttpQueryHeaders(req,
+            WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX,
+            &declared, &length_size, WINHTTP_NO_HEADER_INDEX) != FALSE;
+    if (has_length && declared > limit) { snprintf(err, errcap, "响应过大"); goto done; }
     abuf b = {0};
     for (;;) {
         char chunk[16384];
         DWORD got = 0;
-        if (!WinHttpReadData(req, chunk, sizeof chunk, &got)) break;
+        if (!request_time_left(req, job, deadline, timeout) ||
+            !WinHttpReadData(req, chunk, sizeof chunk, &got) || GetTickCount64() >= deadline) {
+            snprintf(err, errcap, "读取响应中断或超时");
+            free(b.data);
+            goto done;
+        }
         if (got == 0) break;
+        if (got > limit - b.len) {
+            snprintf(err, errcap, "响应过大");
+            free(b.data);
+            goto done;
+        }
         abuf_add(&b, chunk, got);
+        if (b.failed) break;
     }
-    if (b.failed) { snprintf(err, errcap, "内存不足"); abuf_add(&b, "", 0); goto done; }
     if (b.data == NULL) abuf_add(&b, "", 0);
+    if (b.failed || (has_length && declared != b.len)) {
+        snprintf(err, errcap, "未能完整读取响应");
+        free(b.data);
+        goto done;
+    }
     out->body = b.data;
     out->len = b.len;
     ok = true;
@@ -986,16 +1117,22 @@ done:
     return ok;
 }
 
-static bool api_request(struct na_proxy* p, const wchar_t* method, const wchar_t* path,
+static bool controller_request(struct proxy_job* job, const char* secret, const wchar_t* method, const wchar_t* path,
                         const char* body, size_t body_len, hresp* out)
 {
-    wchar_t* ws = na_win32_wide(p->secret);
+    wchar_t* ws = na_win32_wide(secret);
     wchar_t hdr[200];
     swprintf(hdr, sizeof hdr / sizeof hdr[0], L"Authorization: Bearer %ls\r\nContent-Type: application/json\r\n",
              ws != NULL ? ws : L"");
     free(ws);
     char err[200] = {0};
-    return winhttp_call(L"127.0.0.1", PROXY_API_PORT, false, method, path, hdr, body, body_len, out, err, sizeof err);
+    return winhttp_call(job, L"127.0.0.1", PROXY_API_PORT, false, method, path, hdr, body, body_len, out, err, sizeof err);
+}
+
+static bool api_request(struct na_proxy* p, const wchar_t* method, const wchar_t* path,
+                        const char* body, size_t body_len, hresp* out)
+{
+    return controller_request(NULL, p->secret, method, path, body, body_len, out);
 }
 
 static bool api_version_ok(struct na_proxy* p)
@@ -1110,58 +1247,106 @@ static void set_updated_now(struct na_proxy* p)
     if (localtime_s(&tm, &now) == 0) strftime(p->updated_at, sizeof p->updated_at, "%Y-%m-%d %H:%M", &tm);
 }
 
-static bool subscription_fetch(struct na_proxy* p, char* err, size_t errcap)
+static void job_release(struct proxy_job* job)
 {
-    bool tls = false;
-    wchar_t host[256], path[2048];
-    uint16_t port = 443;
-    if (!parse_sub_url(p->sub_url, &tls, host, sizeof host / sizeof host[0], &port, path,
-                       sizeof path / sizeof path[0])) {
-        snprintf(err, errcap, "订阅链接无效（需 http/https 地址）");
-        return false;
+    if (InterlockedDecrement(&job->refs) != 0) return;
+    hresp_free(&job->response);
+    free(job->path);
+    free(job);
+    InterlockedExchange(&g_worker_busy, 0);
+}
+
+static DWORD WINAPI job_run(LPVOID param)
+{
+    struct proxy_job* job = param;
+    HMODULE module = job->module;
+    char* err = job->error;
+    const size_t cap = sizeof job->error;
+    hresp* r = &job->response;
+    if (job->url[0]) {
+        bool tls;
+        wchar_t host[256], path[2048];
+        uint16_t port;
+        const wchar_t* hdr = L"User-Agent: " PROXY_SUB_UA L"\r\nAccept: */*\r\n";
+        if (!parse_sub_url(job->url, &tls, host, 256, &port, path, 2048)) {
+            snprintf(err, cap, "订阅链接无效（需 http/https 地址）");
+        } else if (winhttp_call(job, host, port, tls, L"GET", path, hdr, NULL, 0, r, err, cap)) {
+            if (r->status != 200) snprintf(err, cap, "订阅请求返回 HTTP %lu", (unsigned long)r->status);
+            else if (memchr(r->body, 0, r->len)) snprintf(err, cap, "订阅包含无效字符");
+        }
+    } else if (!controller_request(job, job->secret, L"GET", job->path, NULL, 0, r) || r->status != 200) {
+        snprintf(err, cap, "测速失败（HTTP %lu）", (unsigned long)r->status);
     }
-    hresp r;
-    const wchar_t* hdr = L"User-Agent: " PROXY_SUB_UA L"\r\nAccept: */*\r\n";
-    if (!winhttp_call(host, port, tls, L"GET", path, hdr, NULL, 0, &r, err, errcap)) return false;
-    if (r.status != 200) {
-        snprintf(err, errcap, "订阅请求返回 HTTP %lu", (unsigned long)r.status);
-        hresp_free(&r);
-        return false;
+    job_release(job);
+    /* Shutdown may have detached a worker during synchronous WinHTTP. Keep
+     * the host image loaded until this last thread has actually exited. */
+    if (module) FreeLibraryAndExitThread(module, 0);
+    return 0;
+}
+
+static void job_detach(struct na_proxy* p, const char* reason)
+{
+    struct proxy_job* job = p->job;
+    if (!job) return;
+    p->job = NULL;
+    if (reason) {
+        InterlockedExchange(&job->cancelled, 1);
+        set_text(p->job_error, sizeof p->job_error, reason);
     }
-    if (r.len < 64 || strstr(r.body, "proxies:") == NULL) {
-        snprintf(err, errcap, "订阅返回的不是 Clash 配置（可能是 UA 不符或链接失效）");
-        hresp_free(&r);
-        return false;
+    CloseHandle(job->thread);
+    job_release(job);
+}
+
+static void job_start(struct na_proxy* p, const char* url, wchar_t* path, const char* strip,
+                      na_http_reply_t* res)
+{
+    if (p->job) {
+        free(path);
+        na_web_error_detail(res, 409, "已有代理操作正在执行");
+        return;
     }
-    int ncount = 0;
-    char* nodes = extract_proxies_block(r.body, &ncount);
-    if (nodes == NULL) {
-        snprintf(err, errcap, "订阅缺少 proxies 节点列表");
-        hresp_free(&r);
-        return false;
+    struct proxy_job* job = calloc(1, sizeof *job);
+    if (!job) { free(path); na_web_error(res, 500); return; }
+    if (InterlockedCompareExchange(&g_worker_busy, 1, 0) != 0) {
+        free(job);
+        free(path);
+        na_web_error_detail(res, 409, "上一个代理任务正在结束，请稍后重试");
+        return;
     }
-    const bool wrote = na_pf_file_replace_private(p->sub_path, r.body, r.len) &&
-                       na_pf_file_replace_private(p->nodes_path, nodes, strlen(nodes));
-    free(nodes);
-    if (!wrote) {
-        snprintf(err, errcap, "无法写入订阅/节点文件");
-        hresp_free(&r);
-        return false;
+    job->path = path;
+    job->strip_prefix = strip;
+    set_text(job->url, sizeof job->url, url);
+    set_text(job->secret, sizeof job->secret, p->secret);
+    job->deadline = GetTickCount64() + (url ? 30000u : 10000u);
+    job->refs = 2;
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, (LPCWSTR)&g_mihomo, &job->module)) {
+        job->thread = CreateThread(NULL, 0, job_run, job, 0, NULL);
     }
-    p->node_count = ncount;
-    p->import_name[0] = '\0';
-    if (r.userinfo[0] != '\0') parse_userinfo(r.userinfo, p);
-    set_updated_now(p);
-    settings_save(p);
-    hresp_free(&r);
-    return true;
+    if (!job->thread) {
+        if (job->module) FreeLibrary(job->module);
+        job->refs = 1;
+        job_release(job);
+        na_web_error_detail(res, 500, "无法创建代理工作线程");
+        return;
+    }
+    p->job = job;
+    free(p->job_result);
+    p->job_result = NULL;
+    p->job_error[0] = '\0';
+    if (++p->job_id == 0) ++p->job_id;
+    na_json_writer_t w = {0};
+    na_json_write(&w, "{\"job_id\":%u}", p->job_id);
+    na_web_json(res, 202, na_json_finish(&w));
 }
 
 /* ------------------------------------------------------------------ config */
 
 struct nics {
-    char eth[256];
-    char wifi[256];
+    bool dynamic;
+    char eth[sizeof ((na_adapter_t*)0)->name];
+    char wifi[sizeof ((na_adapter_t*)0)->name];
+    char primary[sizeof ((na_adapter_t*)0)->name];
+    unsigned primary_type;
     int eth_rank;
     int wifi_rank;
     unsigned eth_metric;
@@ -1543,59 +1728,102 @@ static void emit_yaml_sq_str(abuf* out, const char* s, size_t len)
     }
 }
 
+/* Only a top-level block sequence of scalar rules can be rewritten safely here.
+ * Accept both YAML indentation styles. Reject ambiguous or unsupported syntax
+ * instead of falling through to MATCH,proxy-select. */
+static bool read_rule_scalar(abuf* out, const char* q, const char* end)
+{
+    if (q >= end || (size_t)(end - q) > 16384u) return false;
+    if (*q != '\'' && *q != '"') {
+        if (strchr("!|>&*[{", *q)) return false;
+        const char* comment = q;
+        while (comment < end && !(*comment == '#' &&
+               (comment == q || comment[-1] == ' ' || comment[-1] == '\t'))) ++comment;
+        while (comment > q && (comment[-1] == ' ' || comment[-1] == '\t')) --comment;
+        abuf_add(out, q, (size_t)(comment - q));
+    } else {
+        const char* first = q;
+        const char quote = *q++;
+        for (;;) {
+            if (q == end) return false;
+            if (*q == quote) {
+                if (quote == '\'' && q + 1 < end && q[1] == '\'') ++q;
+                else break;
+            } else if (quote == '"' && *q == '\\') {
+                if (++q == end) return false;
+            }
+            if (quote == '\'') abuf_add(out, q, 1);
+            ++q;
+        }
+        ++q;
+        if (quote == '"') {
+            const size_t len = (size_t)(q - first);
+            char* token = malloc(len + 1);
+            if (!token) return false;
+            memcpy(token, first, len);
+            token[len] = '\0';
+            na_json_t* parsed = na_json_parse(token, NULL, 0);
+            free(token);
+            const char* decoded = na_json_str(parsed);
+            if (decoded) abuf_adds(out, decoded);
+            na_json_free(parsed);
+        }
+        while (q < end && (*q == ' ' || *q == '\t')) ++q;
+        if (q < end && *q != '#') return false;
+    }
+    return !out->failed && out->len > 0 && !rule_part_has_ctrl(out->data);
+}
+
 static bool emit_rules(abuf* out, const char* sub, const char* direct_target, const char* proxy_target,
                        bool* out_has_match, char* err, size_t errcap)
 {
     if (out_has_match != NULL) *out_has_match = false;
-    const char* p = strstr(sub, "\nrules:");
-    if (p == NULL) p = strstr(sub, "rules:");
-    if (p == NULL) { snprintf(err, errcap, "订阅里没有 rules"); return false; }
-    p = strchr(p + 1, '\n');
-    if (p == NULL) { snprintf(err, errcap, "订阅 rules 为空"); return false; }
-    ++p;
-    int count = 0;
-    bool saw_match = false;
+    const char* p = sub;
+    if (strncmp(p, "\xef\xbb\xbf", 3) == 0) p += 3;
+    bool in_rules = false, seen_key = false, saw_match = false;
+    size_t indent = SIZE_MAX;
     abuf rbuf = {0};
     while (*p != '\0') {
-        const char* end = strchr(p, '\n');
-        size_t n = end != NULL ? (size_t)(end - p) : strlen(p);
-        while (n > 0 && p[n - 1] == '\r') --n;
-        if (n == 0) { p = end != NULL ? end + 1 : p + n; if (end == NULL) break; continue; }
-        if (p[0] != ' ' && p[0] != '\t') break;
-        if (saw_match) { p = end != NULL ? end + 1 : p + n; if (end == NULL) break; continue; }
-        const char* q = p;
-        const char* qe = p + n;
+        const char* line = p;
+        const char* qe = strchr(line, '\n');
+        if (qe == NULL) qe = line + strlen(line);
+        p = *qe == '\n' ? qe + 1 : qe;
+        while (qe > line && (qe[-1] == '\r' || qe[-1] == ' ' || qe[-1] == '\t')) --qe;
+        const char* q = line;
         while (q < qe && (*q == ' ' || *q == '\t')) ++q;
-        if (qe - q < 2 || q[0] != '-' || q[1] != ' ') { p = end != NULL ? end + 1 : qe; if (end == NULL) break; continue; }
+        if (q == qe || *q == '#') continue;
+        if (q == line && *q != '-') {
+            in_rules = false;
+            size_t keylen;
+            if (qe - q >= 5 && !memcmp(q, "rules", 5)) keylen = 5;
+            else if (qe - q >= 7 && (!memcmp(q, "'rules'", 7) || !memcmp(q, "\"rules\"", 7))) keylen = 7;
+            else continue;
+            q += keylen;
+            while (q < qe && (*q == ' ' || *q == '\t')) ++q;
+            if (q == qe || *q != ':') continue;
+            ++q;
+            if (seen_key) goto invalid;
+            seen_key = true;
+            while (q < qe && (*q == ' ' || *q == '\t')) ++q;
+            if (qe - q >= 2 && !memcmp(q, "[]", 2)) {
+                q += 2;
+                while (q < qe && (*q == ' ' || *q == '\t')) ++q;
+            } else in_rules = true;
+            if (q != qe && *q != '#') goto invalid;
+            continue;
+        }
+        if (!in_rules || saw_match) continue;
+        if (indent == SIZE_MAX) indent = (size_t)(q - line);
+        if (indent != (size_t)(q - line) || qe - q < 2 || q[0] != '-' ||
+            (q[1] != ' ' && q[1] != '\t')) goto invalid;
         q += 2;
         while (q < qe && (*q == ' ' || *q == '\t')) ++q;
         rbuf.len = 0;
-        rbuf.failed = false;
-        if (rbuf.data != NULL) rbuf.data[0] = '\0';
-        const size_t max_sub_rule = 16384u;
-        if (q < qe && (*q == '\'' || *q == '"')) {
-            const char quote = *q;
-            ++q;
-            const char* last = qe - 1;
-            while (last > q && (*last == ' ' || *last == '\t')) --last;
-            if (last < q || *last != quote) { p = end != NULL ? end + 1 : qe; if (end == NULL) break; continue; }
-            for (const char* s = q; s < last && rbuf.len < max_sub_rule; ++s) {
-                if (quote == '\'' && *s == '\'' && s + 1 < last && s[1] == '\'') { abuf_add(&rbuf, "'", 1); ++s; }
-                else abuf_add(&rbuf, s, 1);
-            }
-        } else {
-            const size_t raw_len = (size_t)(qe - q);
-            abuf_add(&rbuf, q, raw_len < max_sub_rule ? raw_len : max_sub_rule);
-        }
-        if (rbuf.failed || rbuf.data == NULL || rbuf.len == 0) {
-            p = end != NULL ? end + 1 : qe;
-            if (end == NULL) break;
-            continue;
-        }
+        if (!read_rule_scalar(&rbuf, q, qe)) goto invalid;
 
         char* rule = rbuf.data;
         char* first_comma = strchr(rule, ',');
-        if (first_comma == NULL) { p = end != NULL ? end + 1 : qe; if (end == NULL) break; continue; }
+        if (first_comma == NULL) goto invalid;
 
         /* Extract rule type (before first comma). */
         const char* ts = rule;
@@ -1603,21 +1831,23 @@ static bool emit_rules(abuf* out, const char* sub, const char* direct_target, co
         while (ts < te && (*ts == ' ' || *ts == '\t')) ++ts;
         while (te > ts && (te[-1] == ' ' || te[-1] == '\t')) --te;
         const size_t tlen = (size_t)(te - ts);
-        if (tlen == 0 || tlen >= 64u) { p = end != NULL ? end + 1 : qe; if (end == NULL) break; continue; }
+        if (tlen == 0 || tlen >= 64u) goto invalid;
         char type[64];
         memcpy(type, ts, tlen);
         type[tlen] = '\0';
 
-        /* Skip rule types requiring providers/sub-rules that build_config never emits. */
+        /* The generated profile has neither rule-providers nor sub-rules.
+         * Dropping one can silently change an explicit reject/direct into a proxy route. */
         if (strcmp(type, "RULE-SET") == 0 || strcmp(type, "SUB-RULE") == 0) {
-            p = end != NULL ? end + 1 : qe;
-            if (end == NULL) break;
-            continue;
+            free(rbuf.data);
+            snprintf(err, errcap, "订阅依赖不支持的 %s 规则，已拒绝更新", type);
+            return false;
         }
+        if (strcmp(type, "FINAL") && rule_type_reject_reason(type)) goto invalid;
 
         const bool is_match = strcmp(type, "MATCH") == 0 || strcmp(type, "FINAL") == 0;
         char* last_comma = strrchr(rule, ',');
-        if (last_comma == NULL) { p = end != NULL ? end + 1 : qe; if (end == NULL) break; continue; }
+        if (last_comma == NULL) goto invalid;
 
         const char* prefix = rule;
         size_t prefix_len = 0;
@@ -1628,9 +1858,7 @@ static bool emit_rules(abuf* out, const char* sub, const char* direct_target, co
 
         if (is_match) {
             if (first_comma != last_comma) {
-                p = end != NULL ? end + 1 : qe;
-                if (end == NULL) break;
-                continue;
+                goto invalid;
             }
             /* Normalize FINAL -> MATCH so mihomo never sees duplicate or legacy FINAL rules. */
             prefix = "MATCH,";
@@ -1639,7 +1867,7 @@ static bool emit_rules(abuf* out, const char* sub, const char* direct_target, co
             const char* ge = rule + rbuf.len;
             while (gs < ge && (*gs == ' ' || *gs == '\t')) ++gs;
             while (ge > gs && (ge[-1] == ' ' || ge[-1] == '\t')) --ge;
-            if (gs == ge) { p = end != NULL ? end + 1 : qe; if (end == NULL) break; continue; }
+            if (gs == ge) goto invalid;
             orig_target = gs;
             orig_target_len = (size_t)(ge - gs);
         } else {
@@ -1653,13 +1881,12 @@ static bool emit_rules(abuf* out, const char* sub, const char* direct_target, co
                                  (llen == 3 && memcmp(ls, "src", 3) == 0);
             if (has_opt) {
                 char* prev_comma = NULL;
-                for (char* c = last_comma - 1; c >= rule; --c) {
+                for (char* c = last_comma; c > rule;) {
+                    --c;
                     if (*c == ',') { prev_comma = c; break; }
                 }
                 if (prev_comma == NULL || prev_comma == first_comma) {
-                    p = end != NULL ? end + 1 : qe;
-                    if (end == NULL) break;
-                    continue;
+                    goto invalid;
                 }
                 prefix = rule;
                 prefix_len = (size_t)((prev_comma + 1) - rule);
@@ -1667,20 +1894,18 @@ static bool emit_rules(abuf* out, const char* sub, const char* direct_target, co
                 const char* ge = last_comma;
                 while (gs < ge && (*gs == ' ' || *gs == '\t')) ++gs;
                 while (ge > gs && (ge[-1] == ' ' || ge[-1] == '\t')) --ge;
-                if (gs == ge) { p = end != NULL ? end + 1 : qe; if (end == NULL) break; continue; }
+                if (gs == ge) goto invalid;
                 orig_target = gs;
                 orig_target_len = (size_t)(ge - gs);
                 suffix = last_comma;
                 suffix_len = (size_t)((rule + rbuf.len) - last_comma);
             } else {
                 if (last_comma == first_comma) {
-                    p = end != NULL ? end + 1 : qe;
-                    if (end == NULL) break;
-                    continue;
+                    goto invalid;
                 }
                 prefix = rule;
                 prefix_len = (size_t)((last_comma + 1) - rule);
-                if (ls == le) { p = end != NULL ? end + 1 : qe; if (end == NULL) break; continue; }
+                if (ls == le) goto invalid;
                 orig_target = ls;
                 orig_target_len = llen;
             }
@@ -1706,29 +1931,152 @@ static bool emit_rules(abuf* out, const char* sub, const char* direct_target, co
         emit_yaml_sq_str(out, new_target, new_target_len);
         if (suffix_len > 0) emit_yaml_sq_str(out, suffix, suffix_len);
         abuf_adds(out, "'\n");
-        ++count;
         if (is_match) {
             saw_match = true;
             if (out_has_match != NULL) *out_has_match = true;
         }
-        p = end != NULL ? end + 1 : qe;
-        if (end == NULL) break;
     }
     free(rbuf.data);
-    if (count == 0) { snprintf(err, errcap, "订阅 rules 解析失败"); return false; }
+    return !out->failed;
+
+invalid:
+    free(rbuf.data);
+    snprintf(err, errcap, "订阅 rules 格式不受支持，无法保证分流规则正确，已拒绝更新");
+    return false;
+}
+
+/* The links manager has already deduplicated interfaces and measured their
+ * readiness. Keep one copy of each name, even for very unequal weights. */
+struct route_item {
+    char name[sizeof ((na_adapter_t*)0)->name];
+    unsigned weight;
+    char kind;
+};
+struct route_list {
+    struct route_item* items;
+    size_t count, cap, total;
+    unsigned divisor;
+    bool failed;
+};
+struct route_slot {
+    size_t index;
+    unsigned ordinal, weight;
+};
+
+static void collect_route(void* ctx, const char* id, const char* name, unsigned weight, unsigned type)
+{
+    (void)id;
+    struct route_list* list = ctx;
+    if (list->failed) return;
+    if (!name || !*name || strlen(name) >= sizeof list->items[0].name || rule_part_has_ctrl(name) ||
+        !weight || weight > 100 || list->total > SIZE_MAX - weight) {
+        list->failed = true;
+        return;
+    }
+    if (list->count == list->cap) {
+        if (list->cap > SIZE_MAX / 2 / sizeof *list->items) { list->failed = true; return; }
+        const size_t cap = list->cap ? list->cap * 2 : 4;
+        struct route_item* items = realloc(list->items, cap * sizeof *items);
+        if (!items) { list->failed = true; return; }
+        list->items = items;
+        list->cap = cap;
+    }
+    struct route_item* item = &list->items[list->count++];
+    strcpy(item->name, name);
+    item->kind = type == NA_IF_TYPE_ETHERNET ? 'e' : type == NA_IF_TYPE_WIFI ? 'w' : 'o';
+    item->weight = weight;
+    list->total += weight;
+    while (weight) {
+        const unsigned rem = list->divisor % weight;
+        list->divisor = weight;
+        weight = rem;
+    }
+}
+
+/* Interleave each interface's slots by midpoint (2k+1)/(2w). Comparing
+ * fractions keeps equal weights deterministic without floating point. */
+static int compare_slots(const void* x, const void* y)
+{
+    const struct route_slot *a = x, *b = y;
+    const unsigned left = (2 * a->ordinal + 1) * b->weight;
+    const unsigned right = (2 * b->ordinal + 1) * a->weight;
+    if (left != right) return left < right ? -1 : 1;
+    return (a->index > b->index) - (a->index < b->index);
+}
+
+static bool render_routes(struct route_config* out, const struct route_list* list)
+{
+    if (list->failed || !list->count) return false;
+    const size_t n = list->total / list->divisor;
+    if (n > SIZE_MAX / sizeof(struct route_slot)) return false;
+    struct route_slot* slots = malloc(n * sizeof *slots);
+    if (!slots) return false;
+    size_t offset = 0;
+    for (size_t i = 0; i < list->count; ++i) {
+        const struct route_item* item = &list->items[i];
+        const unsigned weight = item->weight / list->divisor;
+        if (item->kind == 'e') out->eth = true;
+        if (item->kind == 'w') out->wifi = true;
+        for (unsigned j = 0; j < weight; ++j)
+            slots[offset++] = (struct route_slot){i, j, weight};
+    }
+    qsort(slots, n, sizeof *slots, compare_slots);
+    abuf b = {0};
+    abuf_adds(&b, "proxies:\n");
+    for (size_t i = 0; i < n && !b.failed; ++i) {
+        const struct route_slot* s = &slots[i];
+        const struct route_item* item = &list->items[s->index];
+        abuf_printf(&b, "  - name: na-%c-%zu-%u\n    type: direct\n    interface-name: ",
+                    item->kind, s->index, s->ordinal);
+        abuf_yaml_dq(&b, item->name);
+        abuf_adds(&b, "\n");
+    }
+    free(slots);
+    if (b.failed) { free(b.data); return false; }
+    out->yaml = b.data;
+    out->count = list->count;
     return true;
+}
+
+struct portal_rules {
+    abuf* out;
+    const char* legacy;
+    bool invalid;
+};
+
+static void emit_portal(void* ctx, const char* portal)
+{
+    struct portal_rules* rules = ctx;
+    if (!portal || !*portal || (rules->legacy && !strcmp(rules->legacy, portal))) return;
+    IN_ADDR v4;
+    IN6_ADDR v6;
+    char address[sizeof ((na_web_t*)0)->active.portal];
+    if (strlen(portal) >= sizeof address || rule_part_has_ctrl(portal) || strpbrk(portal, ", #")) {
+        rules->invalid = true;
+    } else if (InetPtonA(AF_INET, portal, &v4) == 1) {
+        abuf_printf(rules->out, "  - IP-CIDR,%s/32,DIRECT,no-resolve\n", portal);
+    } else if (strchr(portal, ':')) {
+        strcpy(address, portal);
+        address[strcspn(address, "%")] = '\0';
+        if (InetPtonA(AF_INET6, address, &v6) != 1) rules->invalid = true;
+        else abuf_printf(rules->out, "  - IP-CIDR6,%s/128,DIRECT,no-resolve\n", address);
+    } else {
+        abuf_printf(rules->out, "  - DOMAIN,%s,DIRECT\n", portal);
+    }
 }
 
 static char* build_config_with_nics(struct na_proxy* p, const struct nics* n, const char* sub,
                                     char* err, size_t errcap)
 {
     const bool la = p->link_aggregation;
+    const bool dynamic = la && n->dynamic;
     const bool np = p->network_proxy;
-    const bool main_is_wifi = p->app->main_nic == NA_NIC_WIFI;
-    const char* main_direct = main_is_wifi ? "wifi-direct" : "eth-direct";
-    const bool need_eth = la || !main_is_wifi;
+    const bool primary = !la && n->primary[0];
+    const bool main_is_wifi = primary ? n->primary_type == NA_IF_TYPE_WIFI : p->app->main_nic == NA_NIC_WIFI;
+    const bool need_eth = la || (primary ? n->primary_type == NA_IF_TYPE_ETHERNET : !main_is_wifi);
     const bool need_wifi = la || main_is_wifi;
-    if ((need_eth && n->eth[0] == '\0') || (need_wifi && n->wifi[0] == '\0')) {
+    const char* main_direct = need_wifi ? "wifi-direct" : need_eth ? "eth-direct" : "main-direct";
+    if (!dynamic && !primary && ((need_eth && n->eth[0] == '\0') || (need_wifi && n->wifi[0] == '\0'))) {
         snprintf(err, errcap, "%s",
                  la ? "需要已连接的以太网和 Wi-Fi 网卡"
                     : (main_is_wifi ? "需要已连接的 Wi-Fi 网卡" : "需要已连接的以太网网卡"));
@@ -1740,17 +2088,24 @@ static char* build_config_with_nics(struct na_proxy* p, const struct nics* n, co
                     "ipv6: false\nexternal-controller: 127.0.0.1:%d\nsecret: %s\nprofile:\n  store-selected: true\n"
                     "geo-auto-update: false\n\n",
                 PROXY_PORT, p->mode, PROXY_API_PORT, p->secret);
-    abuf_adds(&b, "proxies:");
-    if (need_eth) {
+    if (!dynamic) abuf_adds(&b, "proxies:");
+    if (primary) {
+        abuf_printf(&b, "\n  - name: %s\n    type: direct\n    interface-name: ", main_direct);
+        abuf_yaml_dq(&b, n->primary);
+    } else if (!dynamic && need_eth) {
         abuf_adds(&b, "\n  - name: eth-direct\n    type: direct\n    interface-name: ");
         abuf_yaml_dq(&b, n->eth);
     }
-    if (need_wifi) {
+    if (!primary && !dynamic && need_wifi) {
         abuf_adds(&b, "\n  - name: wifi-direct\n    type: direct\n    interface-name: ");
         abuf_yaml_dq(&b, n->wifi);
     }
+    if (np || dynamic) abuf_adds(&b, "\n\nproxy-providers:\n");
+    if (dynamic) {
+        abuf_adds(&b, "  na-links:\n    type: file\n    path: ./" PROXY_ROUTES_FILE
+                      "\n    health-check:\n      enable: false\n");
+    }
     if (np) {
-        abuf_adds(&b, "\n\nproxy-providers:\n");
         abuf_adds(&b, "  sub:\n    type: file\n    path: ./" PROXY_NODES_FILE "\n    health-check:\n      enable: true\n"
                       "      url: " PROXY_HEALTH_URL "\n      interval: 600\n    override:\n      dialer-proxy: ");
         abuf_adds(&b, la ? "dual-direct" : main_direct);
@@ -1766,18 +2121,26 @@ static char* build_config_with_nics(struct na_proxy* p, const struct nics* n, co
         abuf_adds(&b, "\nproxy-groups:\n"
                       "  - name: proxy-select\n    type: select\n    use: [sub]\n    proxies: [proxy-auto]\n"
                       "  - name: proxy-auto\n    type: url-test\n    use: [sub]\n    url: " PROXY_HEALTH_URL "\n    interval: 600\n    tolerance: 50\n");
-        if (need_eth) {
-            abuf_adds(&b, "  - name: delay-eth\n    type: url-test\n    use: [sub-delay-eth]\n    url: " PROXY_HEALTH_URL "\n"
-                          "    interval: 86400\n    lazy: true\n    hidden: true\n");
-        }
-        if (need_wifi) {
-            abuf_adds(&b, "  - name: delay-wifi\n    type: url-test\n    use: [sub-delay-wifi]\n    url: " PROXY_HEALTH_URL "\n"
-                          "    interval: 86400\n    lazy: true\n    hidden: true\n");
-        }
+        const char* checks = dynamic ? "" : "    url: " PROXY_HEALTH_URL "\n    interval: 86400\n";
+        if (need_eth)
+            abuf_printf(&b, "  - name: delay-eth\n    type: url-test\n    use: [sub-delay-eth]\n%s"
+                            "    lazy: true\n    hidden: true\n", checks);
+        if (need_wifi)
+            abuf_printf(&b, "  - name: delay-wifi\n    type: url-test\n    use: [sub-delay-wifi]\n%s"
+                            "    lazy: true\n    hidden: true\n", checks);
     } else if (la) {
         abuf_adds(&b, "\nproxy-groups:\n");
     }
-    if (la) {
+    if (dynamic) {
+        /* A file provider keeps the old group names stable across hotplug.
+         * No URL/interval here: readiness comes from the per-link workers. */
+        abuf_adds(&b, "  - name: dual-direct\n    type: load-balance\n    strategy: round-robin\n"
+                      "    use: [na-links]\n    empty-fallback: REJECT\n"
+                      "  - name: eth-direct\n    type: select\n    use: [na-links]\n"
+                      "    filter: '^na-e-[0-9]+-0$'\n    empty-fallback: REJECT\n    hidden: true\n"
+                      "  - name: wifi-direct\n    type: select\n    use: [na-links]\n"
+                      "    filter: '^na-w-[0-9]+-0$'\n    empty-fallback: REJECT\n    hidden: true\n");
+    } else if (la) {
         abuf_adds(&b, "  - name: dual-direct\n    type: load-balance\n    strategy: round-robin\n    proxies: [eth-direct, wifi-direct]\n"
                       "    url: http://connect.rom.miui.com/generate_204\n    interval: 20\n    lazy: false\n");
     }
@@ -1803,8 +2166,14 @@ static char* build_config_with_nics(struct na_proxy* p, const struct nics* n, co
             abuf_adds(&b, ",DIRECT'\n");
         }
     }
-    if (p->app->active.portal[0] != '\0') {
-        abuf_printf(&b, "  - IP-CIDR,%s/32,DIRECT,no-resolve\n", p->app->active.portal);
+    struct portal_rules portals = {.out = &b};
+    emit_portal(&portals, p->app->active.portal);
+    portals.legacy = p->app->active.portal;
+    if (p->app->links) na_links_portals(p->app, emit_portal, &portals);
+    if (portals.invalid) {
+        free(b.data);
+        snprintf(err, errcap, "认证门户地址无效");
+        return NULL;
     }
     bool has_match = false;
     emit_custom_rules(&b, p, la, np, need_eth, need_wifi, &has_match);
@@ -1813,9 +2182,12 @@ static char* build_config_with_nics(struct na_proxy* p, const struct nics* n, co
         const char* proxy_target = "proxy-select";
         abuf rt = {0};
         bool sub_has_match = false;
-        char sub_err[128] = {0};
-        if (emit_rules(&rt, sub, direct_target, proxy_target, &sub_has_match, sub_err, sizeof sub_err) &&
-            !rt.failed && rt.len > 0) {
+        if (!emit_rules(&rt, sub, direct_target, proxy_target, &sub_has_match, err, errcap)) {
+            free(rt.data);
+            free(b.data);
+            return NULL;
+        }
+        if (rt.len > 0) {
             abuf_add(&b, rt.data, rt.len);
             if (sub_has_match) has_match = true;
         }
@@ -1829,10 +2201,24 @@ static char* build_config_with_nics(struct na_proxy* p, const struct nics* n, co
     return b.data;
 }
 
-static char* build_config(struct na_proxy* p, const char* sub, char* err, size_t errcap)
+static char* build_config(struct na_proxy* p, bool dynamic, const char* sub, char* err, size_t errcap)
 {
-    struct nics n = {0};
-    (void)na_win32_visit_adapters(visit_nic, &n);
+    struct nics n = {.dynamic = dynamic};
+    if (dynamic) return build_config_with_nics(p, &n, sub, err, errcap);
+    if (!p->link_aggregation && p->app->links &&
+        na_links_primary(p->app, n.primary, sizeof n.primary, &n.primary_type)) {
+        if (!n.primary[0] || rule_part_has_ctrl(n.primary)) {
+            snprintf(err, errcap, "主网卡名称无效");
+            return NULL;
+        }
+        set_text(p->bound_interface, sizeof p->bound_interface, n.primary);
+        p->bound_type = n.primary_type;
+    } else {
+        (void)na_win32_visit_adapters(visit_nic, &n);
+        const bool wifi = p->app->main_nic == NA_NIC_WIFI;
+        set_text(p->bound_interface, sizeof p->bound_interface, wifi ? n.wifi : n.eth);
+        p->bound_type = wifi ? NA_IF_TYPE_WIFI : NA_IF_TYPE_ETHERNET;
+    }
     return build_config_with_nics(p, &n, sub, err, errcap);
 }
 
@@ -1859,32 +2245,52 @@ char* na_proxy_build_config_for_test(const struct na_proxy* proxy, bool link_agg
 
 #define IE_SETTINGS L"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings"
 
-static bool reg_dword_get(const wchar_t* name, DWORD* value)
+#define SYSTEM_PROXY_SERVER "127.0.0.1:7899"
+
+/* A missing value is a valid snapshot. Unsupported types and read errors are not. */
+static bool reg_read_enable(bool* present, DWORD* value)
 {
-    DWORD size = sizeof *value, type = 0;
-    return RegGetValueW(HKEY_CURRENT_USER, IE_SETTINGS, name, RRF_RT_REG_DWORD, &type, value, &size) == ERROR_SUCCESS;
+    DWORD size = sizeof *value;
+    const LONG rc = RegGetValueW(HKEY_CURRENT_USER, IE_SETTINGS, L"ProxyEnable",
+                                 RRF_RT_REG_DWORD, NULL, value, &size);
+    *present = rc == ERROR_SUCCESS;
+    return *present || rc == ERROR_FILE_NOT_FOUND;
 }
 
-static bool reg_string_get(const wchar_t* name, char* out, size_t cap)
+static bool reg_read_server(bool* present, char* out, size_t cap)
 {
-    wchar_t buf[512];
-    DWORD size = sizeof buf, type = 0;
-    if (RegGetValueW(HKEY_CURRENT_USER, IE_SETTINGS, name, RRF_RT_REG_SZ, &type, buf, &size) != ERROR_SUCCESS) return false;
-    wchar_t* w = buf;
-    char* u = na_win32_utf8(w);
-    if (u == NULL) return false;
-    set_text(out, cap, u);
-    free(u);
-    return true;
+    wchar_t* buf = malloc(32768u * sizeof *buf);
+    if (!buf) return false;
+    DWORD size = 32768u * sizeof *buf;
+    const LONG rc = RegGetValueW(HKEY_CURRENT_USER, IE_SETTINGS, L"ProxyServer",
+                                 RRF_RT_REG_SZ | RRF_NOEXPAND, NULL, buf, &size);
+    *present = rc == ERROR_SUCCESS;
+    char* utf8 = *present ? na_win32_utf8(buf) : NULL;
+    free(buf);
+    const bool ok = rc == ERROR_FILE_NOT_FOUND || (utf8 != NULL && strlen(utf8) < cap);
+    if (ok) set_text(out, cap, utf8);
+    free(utf8);
+    return ok;
 }
 
-static bool reg_set_value(const wchar_t* name, DWORD type, const void* data, DWORD size)
+static bool reg_write(const wchar_t* name, DWORD type, const void* data, DWORD size)
 {
     HKEY key = NULL;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, IE_SETTINGS, 0, KEY_SET_VALUE, &key) != ERROR_SUCCESS) return false;
-    const LONG rc = RegSetValueExW(key, name, 0, type, (const BYTE*)data, size);
+    const LONG rc = data ? RegSetValueExW(key, name, 0, type, (const BYTE*)data, size)
+                         : RegDeleteValueW(key, name);
     RegCloseKey(key);
-    return rc == ERROR_SUCCESS;
+    return rc == ERROR_SUCCESS || (!data && rc == ERROR_FILE_NOT_FOUND);
+}
+
+static bool reg_write_server(const char* value)
+{
+    wchar_t* wide = value ? na_win32_wide(value) : NULL;
+    if (value && !wide) return false;
+    const DWORD size = wide ? (DWORD)((wcslen(wide) + 1) * sizeof *wide) : 0;
+    const bool ok = reg_write(L"ProxyServer", REG_SZ, wide, size);
+    free(wide);
+    return ok;
 }
 
 static void notify_wininet(void)
@@ -1893,67 +2299,70 @@ static void notify_wininet(void)
     (void)InternetSetOptionW(NULL, INTERNET_OPTION_REFRESH, NULL, 0);
 }
 
-static bool system_proxy_enable(struct na_proxy* p)
-{
-    if (!p->prev_saved) {
-        DWORD en = 0;
-        if (reg_dword_get(L"ProxyEnable", &en)) p->prev_enable = (unsigned long)en;
-        if (!reg_string_get(L"ProxyServer", p->prev_server, sizeof p->prev_server)) p->prev_server[0] = '\0';
-        if (!reg_string_get(L"ProxyOverride", p->prev_override, sizeof p->prev_override)) p->prev_override[0] = '\0';
-        p->prev_saved = true;
-        settings_save(p);
-    }
-    const wchar_t* server = L"127.0.0.1:7899";
-    const DWORD en = 1;
-    bool ok = reg_set_value(L"ProxyEnable", REG_DWORD, &en, sizeof en);
-    ok = reg_set_value(L"ProxyServer", REG_SZ, server, (DWORD)((wcslen(server) + 1) * sizeof(wchar_t))) && ok;
-    if (p->prev_override[0] != '\0') {
-        wchar_t* wo = na_win32_wide(p->prev_override);
-        if (wo != NULL) {
-            ok = reg_set_value(L"ProxyOverride", REG_SZ, wo, (DWORD)((wcslen(wo) + 1) * sizeof(wchar_t))) && ok;
-            free(wo);
-        }
-    }
-    notify_wininet();
-    p->system_proxy_now = ok;
-    return ok;
-}
-
 static bool system_proxy_disable(struct na_proxy* p)
 {
-    bool ok = true;
-    if (p->prev_saved) {
-        const DWORD en = (DWORD)p->prev_enable;
-        ok = reg_set_value(L"ProxyEnable", REG_DWORD, &en, sizeof en) && ok;
-        if (p->prev_server[0] != '\0') {
-            wchar_t* ws = na_win32_wide(p->prev_server);
-            if (ws != NULL) {
-                ok = reg_set_value(L"ProxyServer", REG_SZ, ws, (DWORD)((wcslen(ws) + 1) * sizeof(wchar_t))) && ok;
-                free(ws);
-            } else {
-                ok = false;
-            }
-        }
-        if (p->prev_override[0] != '\0') {
-            wchar_t* wo = na_win32_wide(p->prev_override);
-            if (wo != NULL) {
-                ok = reg_set_value(L"ProxyOverride", REG_SZ, wo, (DWORD)((wcslen(wo) + 1) * sizeof(wchar_t))) && ok;
-                free(wo);
-            } else {
-                ok = false;
-            }
-        }
-        if (ok) {
-            p->prev_saved = false;
-            settings_save(p);
-        }
+    if (!p->prev_saved) return !p->system_proxy_now;
+    bool have_server = false, have_enable = false;
+    DWORD enabled = 0;
+    char current[sizeof p->prev_server];
+    if (!reg_read_server(&have_server, current, sizeof current) ||
+        !reg_read_enable(&have_enable, &enabled)) return false;
+
+    /* If another client took over, relinquish ownership without undoing its changes.
+     * Never touch ProxyOverride: this client does not need to modify exclusions. */
+    if (have_server && strcmp(current, SYSTEM_PROXY_SERVER) == 0) {
+        if (have_enable && enabled == 1 &&
+            !reg_write(L"ProxyEnable", REG_DWORD, p->prev_enable_present ? &p->prev_enable : NULL,
+                       sizeof p->prev_enable)) return false;
+        const bool ok = reg_write_server(p->prev_server_present ? p->prev_server : NULL);
+        notify_wininet();
+        if (!ok) return false;
     } else {
-        const DWORD en = 0;
-        ok = reg_set_value(L"ProxyEnable", REG_DWORD, &en, sizeof en) && ok;
+        /* The address was changed out of band, including during a crash.
+         * Do not immediately reapply our own address when the core starts. */
+        p->want_system_proxy = false;
+    }
+    p->system_proxy_now = false;
+    p->prev_saved = false;
+    if (!settings_save(p)) {
+        p->prev_saved = true; /* recover on the next tick or next launch */
+        return false;
+    }
+    return true;
+}
+
+static bool system_proxy_enable(struct na_proxy* p)
+{
+    if (p->system_proxy_now) return true;
+    if (p->prev_saved && !system_proxy_disable(p)) return false;
+    p->prev_enable = 0;
+    if (!reg_read_enable(&p->prev_enable_present, &p->prev_enable) ||
+        !reg_read_server(&p->prev_server_present, p->prev_server, sizeof p->prev_server)) return false;
+    p->prev_saved = true;
+    if (!settings_save(p)) {
+        p->prev_saved = false;
+        return false;
+    }
+    /* Save the address before enabling it, so partial writes can be identified and undone. */
+    const DWORD enabled = 1;
+    if (!reg_write_server(SYSTEM_PROXY_SERVER) ||
+        !reg_write(L"ProxyEnable", REG_DWORD, &enabled, sizeof enabled)) {
+        (void)system_proxy_disable(p);
+        return false;
     }
     notify_wininet();
-    if (ok) p->system_proxy_now = false;
-    return ok;
+    p->system_proxy_now = true;
+    return true;
+}
+
+static bool restore_system_proxy(struct na_proxy* p)
+{
+    if (!p->prev_saved && !p->system_proxy_now) return true;
+    if (system_proxy_disable(p)) return true;
+    set_text(p->last_error, sizeof p->last_error, "系统代理恢复未完成，已保留备份，将重试");
+    p->next_restore = GetTickCount64() + 3000;
+    na_web_log(p->app, NA_LOG_WARN, p->last_error);
+    return false;
 }
 
 /* ----------------------------------------------------------- core lifecycle */
@@ -1970,9 +2379,72 @@ static bool is_elevated(void)
     return result;
 }
 
+static bool proxy_terminate(struct na_proxy* p);
+static bool recover_provider(struct na_proxy* p);
+
+static void set_routes(struct na_proxy* p, struct route_config routes)
+{
+    free(p->routes.yaml);
+    p->routes = routes;
+    p->routes_due = 0;
+}
+
+static bool write_routes(struct na_proxy* p, const char* yaml, char* err, size_t cap)
+{
+    if (!g_mihomo.validate_provider || g_mihomo.validate_provider(yaml) != 0) {
+        snprintf(err, cap, "聚合线路校验失败，请检查配套版本的 mihomo.dll");
+        return false;
+    }
+    if (!na_pf_file_replace_private(p->routes_path, yaml, strlen(yaml))) {
+        snprintf(err, cap, "无法写入聚合线路配置");
+        return false;
+    }
+    return true;
+}
+
+static bool load_routes(struct na_proxy* p)
+{
+    hresp response = {0};
+    const bool ok = api_request(p, L"PUT", L"/providers/proxies/na-links", NULL, 0, &response)
+                 && (response.status == 204 || response.status == 200);
+    hresp_free(&response);
+    return ok;
+}
+
+/* The switches remain enabled while waiting. Never send WinINET traffic to
+ * a stopped core. A later route generation resumes startup automatically. */
+static void pause_routes(struct na_proxy* p)
+{
+    p->api_ready = false;
+    p->pause_pending = !restore_system_proxy(p) && p->system_proxy_now;
+    if (!p->pause_pending && p->running) (void)proxy_terminate(p);
+}
+
+static void wait_for_links(struct na_proxy* p, uint64_t generation)
+{
+    p->waiting_for_links = true;
+    set_routes(p, (struct route_config){.generation = generation});
+    set_text(p->last_error, sizeof p->last_error, "暂无可用于聚合的线路，线路恢复后将自动启动代理");
+    pause_routes(p);
+}
+
 static bool proxy_start(struct na_proxy* p, char* err, size_t errcap)
 {
+    if (p->credentials_locked) {
+        snprintf(err, errcap, "无法读取或创建代理凭据");
+        return false;
+    }
+    if (p->stop_unconfirmed && !proxy_terminate(p)) {
+        snprintf(err, errcap, "代理内核上次停止尚未确认");
+        return false;
+    }
+    if (p->pause_pending) {
+        snprintf(err, errcap, "正在还原系统代理，请稍后重试");
+        return false;
+    }
     if (p->running) return true;
+    p->waiting_for_links = false;
+    p->routes_due = 0;
     if (p->mihomo_path[0] == '\0' || !file_exists(p->mihomo_path)) {
         (void)detect_mihomo(p);
     }
@@ -1986,6 +2458,10 @@ static bool proxy_start(struct na_proxy* p, char* err, size_t errcap)
     char* sub = NULL;
     size_t sub_len = 0;
     if (p->network_proxy) {
+        if (p->recovery_pending && !recover_provider(p)) {
+            snprintf(err, errcap, "上次订阅更新未完成，无法恢复旧文件");
+            return false;
+        }
         char* nodes = NULL;
         size_t nodes_len = 0;
         bool have_nodes = na_pf_file_read(p->nodes_path, PROXY_SUB_LIMIT, &nodes, &nodes_len) && nodes_len > 0;
@@ -2008,30 +2484,59 @@ static bool proxy_start(struct na_proxy* p, char* err, size_t errcap)
             snprintf(err, errcap, "还没有节点数据，请先导入订阅或 Clash 配置");
             return false;
         }
-        (void)na_pf_file_read(p->sub_path, PROXY_SUB_LIMIT, &sub, &sub_len); /* 仅用作 rules 来源，可为空 */
+        if (file_exists(p->sub_path) &&
+            !na_pf_file_read(p->sub_path, PROXY_SUB_LIMIT, &sub, &sub_len)) {
+            snprintf(err, errcap, "已保存的订阅无法完整读取，已停止加载");
+            return false;
+        }
         if (sub_len == 0) { free(sub); sub = NULL; }
     }
-    char build_err[256] = {0};
-    char* cfg = build_config(p, sub, build_err, sizeof build_err);
+    struct route_list list = {0};
+    struct route_config routes = {0};
+    const bool dynamic = p->link_aggregation && p->app->links && na_links_routes(p->app, collect_route, &list);
+    if (dynamic) {
+        routes.generation = na_links_generation(p->app);
+        if (!list.failed && !list.count) {
+            free(sub);
+            free(list.items);
+            wait_for_links(p, routes.generation);
+            return true;
+        }
+        if (!render_routes(&routes, &list)) {
+            free(sub);
+            free(list.items);
+            snprintf(err, errcap, "无法生成聚合线路配置");
+            return false;
+        }
+    }
+    free(list.items);
+    char* cfg = build_config(p, dynamic, sub, err, errcap);
     free(sub);
-    if (cfg == NULL) { snprintf(err, errcap, "%s", build_err); return false; }
-    if (!na_pf_file_replace(p->yaml_path, cfg, strlen(cfg))) {
+    if (!cfg) { free(routes.yaml); return false; }
+    if (!na_pf_file_replace_private(p->yaml_path, cfg, strlen(cfg))) {
         snprintf(err, errcap, "无法写入代理配置");
         free(cfg);
+        free(routes.yaml);
         return false;
     }
     free(cfg);
     if (p->want_tun && !is_elevated()) {
         snprintf(err, errcap, "TUN 模式需要以管理员身份运行 ESNetauth_Pro.exe");
+        free(routes.yaml);
         return false;
     }
-    if (!ensure_mihomo_dll(p->mihomo_path, err, errcap)) {
+    if (!ensure_mihomo_dll(p->mihomo_path, err, errcap) ||
+        (dynamic && !write_routes(p, routes.yaml, err, errcap))) {
+        free(routes.yaml);
         return false;
     }
     if (g_mihomo.set_log_file != NULL) {
         (void)g_mihomo.set_log_file(p->log_path);
     }
-    if (g_mihomo.start(p->dir, p->yaml_path) != 0) {
+    const int start_rc = g_mihomo.start(p->dir, p->yaml_path);
+    if (start_rc != 0) {
+        free(routes.yaml);
+        if (start_rc == 2) p->stop_unconfirmed = true;
         char dll_err[256] = {0};
         fetch_mihomo_error(dll_err, sizeof dll_err);
         if (g_mihomo.set_log_file != NULL) {
@@ -2044,8 +2549,17 @@ static bool proxy_start(struct na_proxy* p, char* err, size_t errcap)
         }
         return false;
     }
-    p->pid = GetCurrentProcessId();
     p->running = true;
+    /* ApplyConfig logs provider initialization errors without failing startup.
+     * Check the specific provider before making this instance available. */
+    if (dynamic && !load_routes(p)) {
+        free(routes.yaml);
+        snprintf(err, errcap, "代理内核无法加载聚合线路");
+        (void)proxy_terminate(p);
+        return false;
+    }
+    p->pid = GetCurrentProcessId();
+    set_routes(p, routes);
     p->api_ready = false;
     p->next_api_probe = (uint64_t)GetTickCount64();
     p->last_error[0] = '\0';
@@ -2088,62 +2602,135 @@ static bool proxy_terminate(struct na_proxy* p)
         p->api_ready = false;
         p->pid = 0;
     }
+    p->stop_unconfirmed = !stopped;
+    if (!stopped) {
+        p->next_retry = GetTickCount64() + 3000;
+        set_text(p->last_error, sizeof p->last_error, "代理内核停止尚未确认，将继续检查");
+    }
     return stopped;
 }
 
 static bool proxy_stop_for_restart(struct na_proxy* p, char* err, size_t errcap)
 {
-    if (proxy_terminate(p)) return true;
-    if (!p->running) {
-        /* Core already stopped despite stop() returning an error; warning has been logged. */
-        return true;
+    if (p->pause_pending) {
+        snprintf(err, errcap, "正在还原系统代理，请稍后重试");
+        return false;
     }
+    if (proxy_terminate(p)) return true;
+    if (!p->running) (void)restore_system_proxy(p);
     snprintf(err, errcap, "停止旧代理内核失败，无法重启");
     return false;
 }
 
-static void set_global_selection(struct na_proxy* p)
+static bool change_mode(struct na_proxy* p, const char* mode)
 {
-    if (strcmp(p->mode, "global") == 0) {
-        char body[256];
-        na_json_writer_t w = {0};
+    hresp r = {0};
+    /* Set the selector before changing mode so a rejected selector does not
+     * expose the previous global target. */
+    if (strcmp(mode, "global") == 0) {
         const char* pick = p->network_proxy ? "proxy-select" : (p->link_aggregation ? "dual-direct" : "DIRECT");
-        na_json_write(&w, "{\"name\":");
-        na_json_write_string(&w, pick);
-        na_json_write(&w, "}");
-        char* text = na_json_finish(&w);
-        if (text != NULL) {
-            hresp r;
-            if (api_request(p, L"PUT", L"/proxies/GLOBAL", text, strlen(text), &r)) hresp_free(&r);
-            free(text);
-        }
-        (void)body;
+        char selection[64];
+        snprintf(selection, sizeof selection, "{\"name\":\"%s\"}", pick);
+        const bool selected = api_request(p, L"PUT", L"/proxies/GLOBAL", selection, strlen(selection), &r)
+                           && (r.status == 200 || r.status == 204);
+        hresp_free(&r);
+        if (!selected) return false;
     }
-}
-
-static void patch_mode(struct na_proxy* p)
-{
     char payload[64];
-    snprintf(payload, sizeof payload, "{\"mode\":\"%s\"}", p->mode);
-    hresp r;
-    if (api_request(p, L"PATCH", L"/configs", payload, strlen(payload), &r)) hresp_free(&r);
+    snprintf(payload, sizeof payload, "{\"mode\":\"%s\"}", mode);
+    const bool ok = api_request(p, L"PATCH", L"/configs", payload, strlen(payload), &r)
+                 && (r.status == 200 || r.status == 204);
+    hresp_free(&r);
+    return ok;
 }
 
 static void after_ready(struct na_proxy* p)
 {
+    if (!change_mode(p, p->mode)) {
+        set_text(p->last_error, sizeof p->last_error, "代理模式设置失败，将重新尝试");
+        (void)restore_system_proxy(p);
+        p->next_api_probe = GetTickCount64() + 3000;
+        return;
+    }
+    p->api_ready = true;
+    p->last_error[0] = '\0';
     na_web_log(p->app, NA_LOG_INFO, "代理内核已就绪");
-    if (p->want_system_proxy && !p->system_proxy_now) (void)system_proxy_enable(p);
-    patch_mode(p);
-    set_global_selection(p);
+    if (p->want_system_proxy && !p->system_proxy_now && !system_proxy_enable(p)) {
+        set_text(p->last_error, sizeof p->last_error, "未能启用系统代理，请检查权限后重试");
+    }
 }
 
+static bool start_or_restore(struct na_proxy* p, char* err, size_t cap)
+{
+    if (proxy_start(p, err, cap)) return true;
+    set_text(p->last_error, sizeof p->last_error, err);
+    p->next_retry = GetTickCount64() + 10000;
+    (void)restore_system_proxy(p);
+    return false;
+}
+
+static void job_poll(struct na_proxy* p);
+
 /* --------------------------------------------------------------------- tick */
+
+static bool refresh_routes(struct na_proxy* p, uint64_t now)
+{
+    const uint64_t generation = na_links_generation(p->app);
+    if (generation == p->routes.generation) return true;
+    struct route_list list = {0};
+    struct route_config routes = {.generation = generation};
+    char err[256] = {0};
+    const bool dynamic = na_links_routes(p->app, collect_route, &list);
+    if (dynamic && !list.failed && !list.count) {
+        free(list.items);
+        wait_for_links(p, generation);
+        return false;
+    }
+    /* Coalesce arrivals/speed changes, but never extend this window on new
+     * samples. A drop in live route count bypasses the debounce. */
+    if (!p->routes_due) p->routes_due = now + PROXY_ROUTES_DEBOUNCE_MS;
+    if (list.count >= p->routes.count && now < p->routes_due) { free(list.items); return false; }
+    const bool valid = dynamic && render_routes(&routes, &list);
+    free(list.items);
+    if (!valid) {
+        snprintf(err, sizeof err, "无法生成聚合线路配置");
+    } else if (!strcmp(p->routes.yaml, routes.yaml)) {
+        set_routes(p, routes);
+        return true;
+    } else if (write_routes(p, routes.yaml, err, sizeof err)) {
+        if (load_routes(p)) {
+            set_routes(p, routes);
+            return true;
+        }
+        /* A file watcher can have applied the replacement even if PUT failed.
+         * Restore the known file and pause rather than keep stale exits live. */
+        const bool restored = na_pf_file_replace_private(p->routes_path, p->routes.yaml, strlen(p->routes.yaml));
+        snprintf(err, sizeof err, "%s", restored ? "更新聚合线路失败，已还原配置" : "更新和还原聚合线路配置均失败");
+    }
+    free(routes.yaml);
+    set_text(p->last_error, sizeof p->last_error, err);
+    na_web_log(p->app, NA_LOG_WARN, err);
+    p->next_retry = now + 10000;
+    pause_routes(p);
+    return false;
+}
 
 void na_proxy_tick(na_web_t* app)
 {
     struct na_proxy* p = app->proxy;
     if (p == NULL || app->shutdown_state != NA_SHUTDOWN_NONE) return;
+    job_poll(p);
     const uint64_t now = (uint64_t)GetTickCount64();
+    if (p->pause_pending) {
+        if (now >= p->next_restore) pause_routes(p);
+        return;
+    }
+    if (p->prev_saved && (!p->running || !p->system_proxy_now || !p->want_system_proxy) &&
+        now >= p->next_restore) (void)restore_system_proxy(p);
+    if (p->stop_unconfirmed) {
+        if (now < p->next_retry || !proxy_terminate(p)) return;
+        p->last_error[0] = '\0';
+    }
     if (p->running) {
         if (!mihomo_dll_loaded() || g_mihomo.is_running == NULL || g_mihomo.is_running() == 0) {
             char dll_err[220] = {0};
@@ -2157,7 +2744,7 @@ void na_proxy_tick(na_web_t* app)
                 snprintf(p->last_error, sizeof p->last_error, "mihomo 内核已停止");
             }
             na_web_log(app, NA_LOG_WARN, p->last_error);
-            if (p->system_proxy_now) system_proxy_disable(p);
+            (void)restore_system_proxy(p);
             if (proxy_core_needed(p) || p->want_system_proxy || p->want_tun) {
                 p->link_aggregation = false;
                 p->network_proxy = false;
@@ -2165,19 +2752,35 @@ void na_proxy_tick(na_web_t* app)
                 p->want_tun = false;
                 settings_save(p);
             }
-        } else if (!p->api_ready && now >= p->next_api_probe) {
+        } else if (p->routes.yaml && !refresh_routes(p, now)) {
+            return;
+        } else if (!p->link_aggregation && app->links && now >= p->next_primary_check) {
+            /* Network-proxy-only mode may have used the legacy interface
+             * before the selected card's first online probe completed. */
+            p->next_primary_check = now + 1000;
+            char name[sizeof p->bound_interface];
+            unsigned type;
+            if (na_links_primary(app, name, sizeof name, &type) &&
+                (strcmp(name, p->bound_interface) || type != p->bound_type)) {
+                char err[320] = {0};
+                if (!na_proxy_on_main_nic_changed(app, err, sizeof err)) na_web_log(app, NA_LOG_WARN, err);
+                return;
+            }
+        }
+        if (p->running && !p->api_ready && now >= p->next_api_probe) {
             p->next_api_probe = now + 400;
             if (api_version_ok(p)) {
-                p->api_ready = true;
                 after_ready(p);
             }
         }
-    } else if (proxy_core_needed(p) && now >= p->next_retry) {
+    } else if (proxy_core_needed(p)) {
+        if (p->waiting_for_links && p->link_aggregation && app->links) {
+            if (na_links_generation(app) == p->routes.generation) return;
+            if (!p->routes_due) p->routes_due = now + PROXY_ROUTES_DEBOUNCE_MS;
+            if (now < p->routes_due) return;
+        } else if (now < p->next_retry) return;
         char err[256] = {0};
-        if (!proxy_start(p, err, sizeof err)) {
-            snprintf(p->last_error, sizeof p->last_error, "%s", err);
-            p->next_retry = now + 10000;
-        }
+        (void)start_or_restore(p, err, sizeof err);
     }
 }
 
@@ -2231,13 +2834,25 @@ bool na_proxy_init(na_web_t* app)
     join_path(p->rules_path, sizeof p->rules_path, p->dir, PROXY_RULES_FILE);
     join_path(p->sub_path, sizeof p->sub_path, p->dir, PROXY_SUB_FILE);
     join_path(p->nodes_path, sizeof p->nodes_path, p->dir, PROXY_NODES_FILE);
+    join_path(p->routes_path, sizeof p->routes_path, p->dir, PROXY_ROUTES_FILE);
+    join_path(p->journal_path, sizeof p->journal_path, p->dir, PROXY_JOURNAL_FILE);
     join_path(p->yaml_path, sizeof p->yaml_path, p->dir, PROXY_CONFIG_FILE);
     join_path(p->log_path, sizeof p->log_path, p->dir, PROXY_LOG_FILE);
+    const char* sensitive[] = {p->settings_path, p->yaml_path, p->nodes_path, p->sub_path, p->journal_path, p->routes_path};
+    for (size_t i = 0; i < sizeof sensitive / sizeof sensitive[0]; ++i) {
+        if (file_exists(sensitive[i]) && !na_pf_file_protect(sensitive[i]))
+            na_web_log(app, NA_LOG_WARN, "无法限制旧代理配置的读取权限，请检查文件权限");
+    }
     settings_load(p);
+    if (!recover_provider(p)) {
+        set_text(p->last_error, sizeof p->last_error, "上次订阅更新未完成，无法恢复旧文件");
+        na_web_log(app, NA_LOG_WARN, p->last_error);
+    }
     (void)ensure_rules_file(p);
     if (p->secret[0] == '\0') settings_make_secret(p);
     (void)detect_mihomo(p);
-    if (p->prev_saved && (!p->want_system_proxy || !proxy_core_needed(p))) system_proxy_disable(p);
+    if (!proxy_core_needed(p)) p->want_tun = p->want_system_proxy = false;
+    if (p->prev_saved) (void)restore_system_proxy(p);
     return true;
 }
 
@@ -2247,6 +2862,7 @@ void na_proxy_cleanup_for_shutdown(struct na_proxy* p, bool* sys_closed, bool* t
     bool tun_ok = true;
     bool proc_ok = true;
     if (p != NULL) {
+        job_detach(p, "客户端正在退出，代理操作已取消");
         /* 1) Close system proxy and restore original settings. */
         if (p->system_proxy_now || p->prev_saved) {
             sys_ok = system_proxy_disable(p);
@@ -2254,7 +2870,8 @@ void na_proxy_cleanup_for_shutdown(struct na_proxy* p, bool* sys_closed, bool* t
 
         /* 2) Stop in-process mihomo DLL core (synchronously closes TUN, listeners,
          *    ExternalController, and runs executor.Shutdown). */
-        if (p->running || (mihomo_dll_loaded() && g_mihomo.is_running != NULL && g_mihomo.is_running() != 0)) {
+        if (p->running || p->stop_unconfirmed ||
+            (mihomo_dll_loaded() && g_mihomo.is_running != NULL && g_mihomo.is_running() != 0)) {
             proc_ok = proxy_terminate(p);
             if (!proc_ok && p->want_tun) tun_ok = false;
         }
@@ -2264,11 +2881,11 @@ void na_proxy_cleanup_for_shutdown(struct na_proxy* p, bool* sys_closed, bool* t
     if (mihomo_stopped != NULL) *mihomo_stopped = proc_ok;
 }
 
-bool na_proxy_on_main_nic_changed(na_web_t* app, char* err, size_t errcap)
+static bool restart_after_change(na_web_t* app, char* err, size_t errcap)
 {
     if (err != NULL && errcap > 0) err[0] = '\0';
     struct na_proxy* p = app->proxy;
-    if (p == NULL || !p->running) return true;
+    if (p == NULL || !p->running || p->pause_pending) return true;
     char stop_err[256] = {0};
     if (!proxy_stop_for_restart(p, stop_err, sizeof stop_err)) {
         snprintf(p->last_error, sizeof p->last_error, "%s", stop_err);
@@ -2276,19 +2893,34 @@ bool na_proxy_on_main_nic_changed(na_web_t* app, char* err, size_t errcap)
         return false;
     }
     char start_err[256] = {0};
-    if (!proxy_start(p, start_err, sizeof start_err)) {
-        snprintf(p->last_error, sizeof p->last_error, "%s", start_err);
-        if (p->system_proxy_now) (void)system_proxy_disable(p);
+    if (!start_or_restore(p, start_err, sizeof start_err)) {
         if (err != NULL && errcap > 0) snprintf(err, errcap, "代理内核重启失败：%s", start_err);
         return false;
     }
     return true;
 }
 
+bool na_proxy_on_main_nic_changed(na_web_t* app, char* err, size_t errcap)
+{
+    if (app->proxy && app->proxy->link_aggregation && app->proxy->routes.yaml) {
+        if (err && errcap) err[0] = '\0';
+        return true;
+    }
+    return restart_after_change(app, err, errcap);
+}
+
+void na_proxy_on_portal_changed(na_web_t* app)
+{
+    char err[320] = {0};
+    if (!restart_after_change(app, err, sizeof err)) na_web_log(app, NA_LOG_WARN, err);
+}
+
 void na_proxy_shutdown(struct na_proxy* p)
 {
     if (p == NULL) return;
     na_proxy_cleanup_for_shutdown(p, NULL, NULL, NULL);
+    free(p->routes.yaml);
+    free(p->job_result);
     free(p);
 }
 
@@ -2308,8 +2940,23 @@ static char* status_json(struct na_proxy* p)
                   jb(p->link_aggregation), jb(p->network_proxy), jb(proxy_core_needed(p)),
                   na_web_nic_name(p->app->main_nic));
     na_json_write(&w, "\"proxy_port\":%d,\"api_port\":%d,", PROXY_PORT, PROXY_API_PORT);
-    na_json_write(&w, "\"subscription_url\":");
-    na_json_write_string(&w, p->sub_url);
+    na_json_write(&w, "\"stop_unconfirmed\":%s,", jb(p->stop_unconfirmed));
+    na_json_write(&w, "\"waiting_for_links\":%s,\"aggregation_count\":%zu,",
+                  jb(p->waiting_for_links && p->link_aggregation), p->running ? p->routes.count : 0);
+    na_json_write(&w, "\"tun_now\":%s,\"mode_now\":", jb(p->running && p->want_tun));
+    na_json_write_string(&w, p->api_ready ? p->mode : "");
+    na_json_write(&w, ",\"subscription_url\":\"\",\"subscription_configured\":%s,\"subscription_host\":",
+                  jb(p->sub_url[0] != '\0'));
+    /* Do not expose userinfo, path, query, or fragment in routine polls. */
+    const char* authority = strstr(p->sub_url, "://");
+    char host[256] = {0};
+    if (authority) {
+        authority += 3;
+        size_t len = strcspn(authority, "/?#@\\");
+        if (len < sizeof host && authority[len] != '@' && authority[len] != '\\')
+            memcpy(host, authority, len);
+    }
+    na_json_write_string(&w, host);
     na_json_write(&w, ",\"updated_at\":");
     na_json_write_string(&w, p->updated_at);
     na_json_write(&w, ",\"node_count\":%d,\"upload\":%llu,\"download\":%llu,\"total\":%llu,\"expire\":%lld,",
@@ -2349,6 +2996,7 @@ static const char* body_string(const na_json_t* body, const char* key)
 
 static bool proxy_mutation_allowed(const na_web_t* app, na_http_reply_t* res)
 {
+    if (!app->proxy) { na_web_error(res, 500); return false; }
     if (app->shutdown_state != NA_SHUTDOWN_NONE || app->session_reinit_pending) {
         na_web_error_detail(res, 409, "正在执行退出清理或会话切换，请稍后重试");
         return false;
@@ -2356,55 +3004,302 @@ static bool proxy_mutation_allowed(const na_web_t* app, na_http_reply_t* res)
     return true;
 }
 
+/* Snapshot the files before stopping a working core. Never overwrite an
+ * existing file we could not read back for rollback. */
+struct proxy_backup { const char* path; char* data; size_t len; bool written; };
+
+static bool backup_input(struct proxy_backup* b)
+{
+    wchar_t* w = na_win32_wide(b->path);
+    if (!w) return false;
+    const DWORD attrs = GetFileAttributesW(w);
+    const DWORD why = GetLastError();
+    free(w);
+    if (attrs == INVALID_FILE_ATTRIBUTES) return why == ERROR_FILE_NOT_FOUND;
+    return !(attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) &&
+           na_pf_file_read(b->path, PROXY_SUB_LIMIT, &b->data, &b->len);
+}
+
+static bool rollback_input(const struct proxy_backup* b)
+{
+    if (!b->written) return true;
+    return b->data ? na_pf_file_replace_private(b->path, b->data, b->len) : na_pf_file_delete(b->path);
+}
+
+/* A single private write-ahead image keeps the two provider files consistent
+ * across power loss. The generation in proxy.json is the commit record. No
+ * filenames from disk are ever used as restore destinations. */
+#define JOURNAL_MAGIC UINT32_C(0x3158504e)
+#define JOURNAL_ABSENT UINT32_MAX
+
+static bool journal_begin(struct na_proxy* p, uint32_t generation,
+                          const struct proxy_backup* sub, const struct proxy_backup* nodes)
+{
+    const uint32_t fields[4] = {
+        JOURNAL_MAGIC, generation,
+        sub->data ? (uint32_t)sub->len : JOURNAL_ABSENT,
+        nodes->data ? (uint32_t)nodes->len : JOURNAL_ABSENT
+    };
+    const size_t len = sizeof fields + sub->len + nodes->len;
+    char* raw = malloc(len);
+    if (!raw) return false;
+    memcpy(raw, fields, sizeof fields);
+    if (sub->len) memcpy(raw + sizeof fields, sub->data, sub->len);
+    if (nodes->len) memcpy(raw + sizeof fields + sub->len, nodes->data, nodes->len);
+    const bool saved = na_pf_file_replace_private(p->journal_path, raw, len);
+    free(raw);
+    return saved;
+}
+
+static bool journal_end(struct na_proxy* p)
+{
+    p->recovery_pending = !na_pf_file_delete(p->journal_path);
+    return !p->recovery_pending;
+}
+
+static bool recover_provider(struct na_proxy* p)
+{
+    p->recovery_pending = true;
+    wchar_t* w = na_win32_wide(p->journal_path);
+    if (!w) return false;
+    const DWORD attrs = GetFileAttributesW(w);
+    const DWORD rc = GetLastError();
+    free(w);
+    if (attrs == INVALID_FILE_ATTRIBUTES) {
+        p->recovery_pending = rc != ERROR_FILE_NOT_FOUND && rc != ERROR_PATH_NOT_FOUND;
+        return !p->recovery_pending;
+    }
+    if (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) return false;
+    char* raw = NULL;
+    size_t len = 0;
+    uint32_t fields[4];
+    if (!na_pf_file_read(p->journal_path, sizeof fields + 2 * PROXY_SUB_LIMIT, &raw, &len)) return false;
+    bool ok = false;
+    if (len < sizeof fields) goto done;
+    memcpy(fields, raw, sizeof fields);
+    if (fields[0] != JOURNAL_MAGIC || !fields[1]) goto done;
+    const size_t slen = fields[2] == JOURNAL_ABSENT ? 0 : fields[2];
+    const size_t nlen = fields[3] == JOURNAL_ABSENT ? 0 : fields[3];
+    if (slen > PROXY_SUB_LIMIT || nlen > PROXY_SUB_LIMIT || len != sizeof fields + slen + nlen) goto done;
+    if (p->provider_generation != fields[1]) {
+        struct proxy_backup sub = {
+            p->sub_path, fields[2] == JOURNAL_ABSENT ? NULL : raw + sizeof fields, slen, true
+        };
+        struct proxy_backup nodes = {
+            p->nodes_path, fields[3] == JOURNAL_ABSENT ? NULL : raw + sizeof fields + slen, nlen, true
+        };
+        if (!rollback_input(&nodes) || !rollback_input(&sub)) goto done;
+    }
+    ok = journal_end(p);
+done:
+    free(raw);
+    return ok;
+}
+
+/* For a local import only the provider changes. Subscription metadata, files
+ * and update time are published together, after validation and successful start. */
+static bool commit_provider(struct na_proxy* p, const char* text, const char* url,
+                            const char* userinfo, const char* import_name, char* err, size_t cap)
+{
+    int count = 0;
+    char* nodes = extract_proxies_block(text, &count);
+    if (!nodes || strlen(nodes) > PROXY_SUB_LIMIT) {
+        free(nodes);
+        snprintf(err, cap, "Clash 节点列表缺失或过大");
+        return false;
+    }
+    struct proxy_backup sub = {.path = p->sub_path}, provider = {.path = p->nodes_path};
+    struct na_proxy* candidate = malloc(sizeof *candidate);
+    const bool restart = p->running && p->network_proxy;
+    bool ok = false;
+    if (!candidate) { snprintf(err, cap, "内存不足"); goto done; }
+    if (!recover_provider(p)) { snprintf(err, cap, "未能完成上次订阅恢复"); goto done; }
+    *candidate = *p;
+    if (++candidate->provider_generation == 0) candidate->provider_generation = 1;
+    if (!mihomo_dll_loaded() && !p->mihomo_path[0]) (void)detect_mihomo(p);
+    if (!mihomo_dll_loaded() && p->mihomo_path[0] &&
+        !ensure_mihomo_dll(p->mihomo_path, err, cap)) goto done;
+    if (!mihomo_dll_loaded() || !g_mihomo.validate_provider) {
+        snprintf(err, cap, "节点校验器不可用，请安装配套版本的 mihomo.dll");
+        goto done;
+    }
+    if (g_mihomo.validate_provider(nodes) != 0) {
+        snprintf(err, cap, "Clash 节点配置无效，请检查 YAML 格式、节点名称和类型");
+        goto done;
+    }
+    if (url) {
+        abuf rules = {0};
+        const bool valid = emit_rules(&rules, text, "DIRECT", "proxy-select", NULL, err, cap);
+        free(rules.data);
+        if (!valid) {
+            if (!*err) snprintf(err, cap, "订阅分流规则无法解析");
+            goto done;
+        }
+        set_text(candidate->sub_url, sizeof candidate->sub_url, url);
+        candidate->upload = candidate->download = candidate->total = 0;
+        candidate->expire = 0;
+        if (userinfo) parse_userinfo(userinfo, candidate);
+    }
+    if (!backup_input(&sub) || !backup_input(&provider)) {
+        snprintf(err, cap, "无法备份旧订阅和节点，未更新");
+        goto done;
+    }
+    set_text(candidate->import_name, sizeof candidate->import_name, import_name);
+    candidate->node_count = count;
+    set_updated_now(candidate);
+    if (restart) {
+        char* preview = build_config(candidate, p->routes.yaml != NULL, url ? text : sub.data, err, cap);
+        if (!preview) goto done;
+        free(preview);
+    }
+    if (!journal_begin(p, candidate->provider_generation, &sub, &provider)) {
+        snprintf(err, cap, "无法创建订阅恢复文件，未更新");
+        goto done;
+    }
+    if (restart && !proxy_stop_for_restart(p, err, cap)) {
+        (void)journal_end(p);
+        goto done;
+    }
+    if (url) sub.written = na_pf_file_replace_private(sub.path, text, strlen(text));
+    if (!url || sub.written)
+        provider.written = na_pf_file_replace_private(provider.path, nodes, strlen(nodes));
+    if (!provider.written) {
+        snprintf(err, cap, "无法写入订阅或节点文件");
+        goto rollback;
+    }
+    if (restart && !proxy_start(p, err, cap)) goto rollback;
+    /* Startup can now enter the no-routes wait and release WinINET ownership.
+     * Do not write the preview's old recovery flag back over that change. */
+    candidate->prev_saved = p->prev_saved;
+    candidate->want_system_proxy = p->want_system_proxy;
+    if (!settings_save(candidate)) {
+        snprintf(err, cap, "代理配置保存失败");
+        if (restart && !proxy_stop_for_restart(p, err, cap)) (void)restore_system_proxy(p);
+        goto rollback;
+    }
+    set_text(p->sub_url, sizeof p->sub_url, candidate->sub_url);
+    set_text(p->updated_at, sizeof p->updated_at, candidate->updated_at);
+    set_text(p->import_name, sizeof p->import_name, candidate->import_name);
+    p->node_count = count;
+    p->upload = candidate->upload;
+    p->download = candidate->download;
+    p->total = candidate->total;
+    p->expire = candidate->expire;
+    p->provider_generation = candidate->provider_generation;
+    if (!journal_end(p)) na_web_log(p->app, NA_LOG_WARN, "订阅已保存，待清理恢复文件");
+    ok = true;
+    goto done;
+
+rollback: {
+        const bool restored_nodes = rollback_input(&provider);
+        const bool restored_rules = rollback_input(&sub);
+        if (restored_nodes && restored_rules) (void)journal_end(p);
+        else p->recovery_pending = true;
+        if (!restored_nodes || !restored_rules) {
+            snprintf(err, cap, "恢复旧订阅文件失败，已尝试还原系统代理，请重新导入");
+            p->network_proxy = false;
+            p->want_system_proxy = false;
+            if (!p->link_aggregation) p->want_tun = false;
+            (void)restore_system_proxy(p);
+            (void)settings_save(p);
+        } else if (restart && !p->running) {
+            char retry[256] = {0};
+            if (!start_or_restore(p, retry, sizeof retry)) {
+                snprintf(err, cap, "新旧配置均未启动，已尝试恢复系统代理，请检查日志");
+            }
+        }
+    }
+done:
+    free(provider.data);
+    free(sub.data);
+    free(candidate);
+    free(nodes);
+    return ok;
+}
+
+static void job_poll(struct na_proxy* p)
+{
+    struct proxy_job* job = p->job;
+    if (!job) return;
+    if (job_expired(job)) {
+        job_detach(p, "代理操作超时");
+        return;
+    }
+    if (WaitForSingleObject(job->thread, 0) != WAIT_OBJECT_0) return;
+    if (job->error[0]) {
+        set_text(p->job_error, sizeof p->job_error, job->error);
+    } else if (job->url[0]) {
+        if (!commit_provider(p, job->response.body, job->url, job->response.userinfo, NULL,
+                             p->job_error, sizeof p->job_error))
+            set_text(p->last_error, sizeof p->last_error, p->job_error);
+    } else {
+        if (job->strip_prefix) {
+            p->job_result = na_proxy_remap_delay_keys(job->response.body, job->strip_prefix);
+        } else {
+            p->job_result = job->response.body;
+            job->response.body = NULL;
+        }
+        if (!p->job_result || p->job_result[0] != '{') {
+            free(p->job_result);
+            p->job_result = NULL;
+            set_text(p->job_error, sizeof p->job_error, "测速响应格式无效");
+        }
+    }
+    job_detach(p, NULL);
+}
+
+void na_proxy_api_job(const na_http_request_in_t* req, na_http_reply_t* res, void* ctx)
+{
+    na_web_t* app = ctx;
+    if (!na_web_guard(app, req, res, false)) return;
+    struct na_proxy* p = app->proxy;
+    if (!p) { na_web_error(res, 500); return; }
+    na_json_writer_t w = {0};
+    na_json_write(&w, "{\"job_id\":%u,\"pending\":%s,\"error\":", p->job_id, jb(p->job != NULL));
+    na_json_write_string(&w, p->job_error);
+    na_json_write(&w, ",\"result\":%s}", p->job_result ? p->job_result : "{}");
+    na_web_json(res, 200, na_json_finish(&w));
+}
+
+void na_proxy_api_job_cancel(const na_http_request_in_t* req, na_http_reply_t* res, void* ctx)
+{
+    na_web_t* app = ctx;
+    if (!na_web_guard(app, req, res, true)) return;
+    struct na_proxy* p = app->proxy;
+    na_json_t* body = na_web_parse_body(req);
+    uint64_t id = 0;
+    const bool valid = na_json_uint64(na_json_get(body, "job_id"), &id);
+    na_json_free(body);
+    if (!valid || !p || !p->job || id != p->job_id) {
+        na_web_error_detail(res, 409, "代理操作不存在或已结束");
+        return;
+    }
+    job_detach(p, "代理操作已取消");
+    na_web_json(res, 200, _strdup("{}"));
+}
+
 void na_proxy_api_subscribe(const na_http_request_in_t* req, na_http_reply_t* res, void* ctx)
 {
-    na_web_t* app = (na_web_t*)ctx;
-    if (!na_web_guard(app, req, res, true)) return;
-    if (!proxy_mutation_allowed(app, res)) return;
+    na_web_t* app = ctx;
+    if (!na_web_guard(app, req, res, true) || !proxy_mutation_allowed(app, res)) return;
     struct na_proxy* p = app->proxy;
     na_json_t* body = na_web_parse_body(req);
     const char* url = body_string(body, "url");
     if (url == NULL || *url == '\0' || strlen(url) >= sizeof p->sub_url) {
-        if (body != NULL) na_json_free(body);
         na_web_error_detail(res, 400, "订阅链接为空或过长");
-        return;
-    }
-    set_text(p->sub_url, sizeof p->sub_url, url);
-    char err[256] = {0};
-    const bool ok = subscription_fetch(p, err, sizeof err);
-    if (body != NULL) na_json_free(body);
-    if (!ok) { na_web_error_detail(res, 400, err); return; }
-    if (p->running && p->network_proxy) {
-        char err2[256] = {0};
-        if (!proxy_stop_for_restart(p, err2, sizeof err2) || !proxy_start(p, err2, sizeof err2)) {
-            snprintf(p->last_error, sizeof p->last_error, "%s", err2);
-            na_web_error_detail(res, 500, err2);
-            return;
-        }
     } else {
-        settings_save(p);
+        job_start(p, url, NULL, NULL, res);
     }
-    reply_status(p, res);
+    na_json_free(body);
 }
 
 void na_proxy_api_refresh(const na_http_request_in_t* req, na_http_reply_t* res, void* ctx)
 {
-    na_web_t* app = (na_web_t*)ctx;
-    if (!na_web_guard(app, req, res, true)) return;
-    if (!proxy_mutation_allowed(app, res)) return;
+    na_web_t* app = ctx;
+    if (!na_web_guard(app, req, res, true) || !proxy_mutation_allowed(app, res)) return;
     struct na_proxy* p = app->proxy;
     if (p->sub_url[0] == '\0') { na_web_error_detail(res, 400, "还没有订阅链接"); return; }
-    char err[256] = {0};
-    if (!subscription_fetch(p, err, sizeof err)) { na_web_error_detail(res, 400, err); return; }
-    if (p->running && p->network_proxy) {
-        char err2[256] = {0};
-        if (!proxy_stop_for_restart(p, err2, sizeof err2) || !proxy_start(p, err2, sizeof err2)) {
-            snprintf(p->last_error, sizeof p->last_error, "%s", err2);
-            na_web_error_detail(res, 500, err2);
-            return;
-        }
-    }
-    reply_status(p, res);
+    job_start(p, p->sub_url, NULL, NULL, res);
 }
 
 void na_proxy_api_settings(const na_http_request_in_t* req, na_http_reply_t* res, void* ctx)
@@ -2456,8 +3351,13 @@ void na_proxy_api_settings(const na_http_request_in_t* req, na_http_reply_t* res
     const bool old_la = p->link_aggregation, old_np = p->network_proxy;
     const struct bypass_list old_bypass = p->bypass;
 
-    const bool flags_changed = new_la != old_la || new_np != old_np;
+    const bool retry_close = !new_la && !new_np && (p->stop_unconfirmed || p->prev_saved);
+    const bool flags_changed = new_la != old_la || new_np != old_np || retry_close;
     const bool mode_changed = new_mode[0] != '\0' && strcmp(new_mode, p->mode) != 0;
+    if (mode_changed && p->running && !p->api_ready) {
+        na_web_error_detail(res, 409, "代理内核尚未就绪，请稍后切换模式");
+        return;
+    }
     const bool bypass_changed = has_bypass &&
         (!bypass_list_equal(&new_bypass, &old_bypass) || !bypass_disk_matches(p, &new_bypass));
 
@@ -2510,18 +3410,26 @@ void na_proxy_api_settings(const na_http_request_in_t* req, na_http_reply_t* res
                 snprintf(p->last_error, sizeof p->last_error, "%s", err);
                 if ((old_la || old_np) && !p->running) {
                     char e2[256] = {0};
-                    if (!proxy_start(p, e2, sizeof e2) && p->system_proxy_now) (void)system_proxy_disable(p);
+                    (void)start_or_restore(p, e2, sizeof e2);
                 }
                 na_web_error_detail(res, 400, err);
                 return;
             }
         } else {
-            if (p->want_system_proxy) { p->want_system_proxy = false; if (p->system_proxy_now) (void)system_proxy_disable(p); }
+            p->want_system_proxy = false;
             p->want_tun = false;
-            (void)proxy_terminate(p);
+            if (p->waiting_for_links) p->last_error[0] = '\0';
+            p->waiting_for_links = false;
+            const bool restored = restore_system_proxy(p);
+            if (restored) p->pause_pending = false;
+            if (!proxy_terminate(p) || !restored) {
+                free(prev_bp_raw);
+                (void)settings_save(p);
+                na_web_error_detail(res, 500, "关闭代理未完成，请查看日志并重试");
+                return;
+            }
             na_web_log(app, NA_LOG_INFO, "链路聚合/网络代理已全部关闭，内核已停止");
         }
-        settings_save(p);
     } else if (bypass_changed) {
         if (p->running && p->network_proxy) {
             char err[256] = {0};
@@ -2540,25 +3448,49 @@ void na_proxy_api_settings(const na_http_request_in_t* req, na_http_reply_t* res
                 snprintf(p->last_error, sizeof p->last_error, "%s", err);
                 if (!p->running) {
                     char e2[256] = {0};
-                    if (!proxy_start(p, e2, sizeof e2) && p->system_proxy_now) (void)system_proxy_disable(p);
+                    (void)start_or_restore(p, e2, sizeof e2);
                 }
                 na_web_error_detail(res, 400, err);
                 return;
             }
-        } else if (mode_changed && p->api_ready) {
-            patch_mode(p);
-            set_global_selection(p);
+        } else if (mode_changed && p->api_ready && !change_mode(p, p->mode)) {
+            set_text(p->mode, sizeof p->mode, old_mode);
+            p->bypass = old_bypass;
+            if (wrote_bypass && prev_bp_raw) (void)na_pf_file_replace(p->bypass_path, prev_bp_raw, prev_bp_len);
+            else if (wrote_bypass && !prev_bp_existed) (void)na_pf_file_delete(p->bypass_path);
+            free(prev_bp_raw);
+            na_web_error_detail(res, 502, "代理内核拒绝切换模式");
+            return;
         }
-        if (mode_changed) settings_save(p);
     } else if (mode_changed) {
-        if (p->api_ready) {
-            patch_mode(p);
-            set_global_selection(p);
+        if (p->api_ready && !change_mode(p, p->mode)) {
+            set_text(p->mode, sizeof p->mode, old_mode);
+            free(prev_bp_raw);
+            na_web_error_detail(res, 502, "代理内核拒绝切换模式");
+            return;
         }
-        settings_save(p);
     }
     free(prev_bp_raw);
+    if ((flags_changed || mode_changed) && !settings_save(p)) {
+        snprintf(p->last_error, sizeof p->last_error,
+                 "设置未保存到磁盘，当前内核%s，链路聚合%s，网络代理%s，生效模式 %s",
+                 p->running ? "运行中" : "已停止", p->link_aggregation ? "开" : "关",
+                 p->network_proxy ? "开" : "关", p->api_ready ? p->mode : "待确认");
+        na_web_error_detail(res, 500, p->last_error);
+        return;
+    }
     reply_status(p, res);
+}
+
+static bool read_enabled(const na_http_request_in_t* req, na_http_reply_t* res, bool* enabled)
+{
+    na_json_t* body = na_web_parse_body(req);
+    const na_json_t* field = na_json_get(body, "enabled");
+    const bool valid = na_json_is_object(body) && na_json_is_bool(field);
+    if (valid) *enabled = na_json_bool(field, false);
+    else na_web_error_detail(res, 400, "必须提供布尔类型的 enabled");
+    na_json_free(body);
+    return valid;
 }
 
 void na_proxy_api_system_proxy(const na_http_request_in_t* req, na_http_reply_t* res, void* ctx)
@@ -2567,18 +3499,25 @@ void na_proxy_api_system_proxy(const na_http_request_in_t* req, na_http_reply_t*
     if (!na_web_guard(app, req, res, true)) return;
     if (!proxy_mutation_allowed(app, res)) return;
     struct na_proxy* p = app->proxy;
-    na_json_t* body = na_web_parse_body(req);
-    const bool enabled = na_json_bool(na_json_get(body, "enabled"), false);
-    na_json_free(body);
+    bool enabled;
+    if (!read_enabled(req, res, &enabled)) return;
     if (enabled) {
         if (!p->api_ready) { na_web_error_detail(res, 400, "请先开启「链路聚合」或「网络代理」再开启系统代理"); return; }
         if (!system_proxy_enable(p)) { na_web_error_detail(res, 500, "写入系统代理设置失败"); return; }
         p->want_system_proxy = true;
     } else {
         p->want_system_proxy = false;
-        if (p->system_proxy_now) system_proxy_disable(p);
+        if (!restore_system_proxy(p)) {
+            na_web_error_detail(res, 500, "系统代理恢复未完成，已保留备份");
+            return;
+        }
     }
-    settings_save(p);
+    if (!settings_save(p)) {
+        p->want_system_proxy = false;
+        (void)restore_system_proxy(p);
+        na_web_error_detail(res, 500, "系统代理设置保存失败");
+        return;
+    }
     reply_status(p, res);
 }
 
@@ -2588,16 +3527,24 @@ void na_proxy_api_tun(const na_http_request_in_t* req, na_http_reply_t* res, voi
     if (!na_web_guard(app, req, res, true)) return;
     if (!proxy_mutation_allowed(app, res)) return;
     struct na_proxy* p = app->proxy;
-    na_json_t* body = na_web_parse_body(req);
-    const bool enabled = na_json_bool(na_json_get(body, "enabled"), false);
-    na_json_free(body);
+    bool enabled;
+    if (!read_enabled(req, res, &enabled)) return;
+    if (enabled && (!p->api_ready || !p->running || !proxy_core_needed(p))) {
+        na_web_error_detail(res, 409, "请先启动链路聚合或网络代理，等待内核就绪");
+        return;
+    }
     if (enabled && !is_elevated()) {
         na_web_error_detail(res, 400, "TUN 模式需要以管理员身份运行 ESNetauth_Pro.exe");
         return;
     }
     const bool was = p->want_tun;
+    if (enabled == was) { reply_status(p, res); return; }
     p->want_tun = enabled;
-    settings_save(p);
+    if (!settings_save(p)) {
+        p->want_tun = was;
+        na_web_error_detail(res, 500, "TUN 设置保存失败");
+        return;
+    }
     if (p->running) {
         char err[256] = {0};
         if (!proxy_stop_for_restart(p, err, sizeof err) || !proxy_start(p, err, sizeof err)) {
@@ -2605,7 +3552,7 @@ void na_proxy_api_tun(const na_http_request_in_t* req, na_http_reply_t* res, voi
             settings_save(p);
             if (proxy_core_needed(p) && !p->running) {
                 char err2[256] = {0};
-                (void)proxy_start(p, err2, sizeof err2);
+                (void)start_or_restore(p, err2, sizeof err2);
             }
             na_web_error_detail(res, 500, err);
             return;
@@ -2622,11 +3569,13 @@ void na_proxy_api_nodes(const na_http_request_in_t* req, na_http_reply_t* res, v
     if (!p->api_ready) { na_web_error_detail(res, 409, "代理未运行"); return; }
     hresp a, b;
     if (!api_request(p, L"GET", L"/proxies", NULL, 0, &a) || a.status != 200) {
+        hresp_free(&a);
         na_web_error_detail(res, 502, "读取 mihomo 节点失败");
         return;
     }
     if (!api_request(p, L"GET", L"/providers/proxies", NULL, 0, &b) || b.status != 200) {
         hresp_free(&a);
+        hresp_free(&b);
         na_web_error_detail(res, 502, "读取 mihomo provider 失败");
         return;
     }
@@ -2865,7 +3814,16 @@ void na_proxy_api_delay(const na_http_request_in_t* req, na_http_reply_t* res, v
     const char* group = body_string(body, "group");
     char gcopy[64];
     if (group == NULL || group[0] == '\0' || strcmp(group, "proxy-auto") == 0 || strcmp(group, "main") == 0) {
-        set_text(gcopy, sizeof gcopy, app->main_nic == NA_NIC_WIFI ? "delay-wifi" : "delay-eth");
+        const char* target = app->main_nic == NA_NIC_WIFI ? "delay-wifi" : "delay-eth";
+        if (p->routes.yaml) {
+            if (!p->routes.eth && !p->routes.wifi) target = "proxy-auto";
+            else if (!p->routes.eth) target = "delay-wifi";
+            else if (!p->routes.wifi) target = "delay-eth";
+        } else if (!p->link_aggregation) {
+            target = p->bound_type == NA_IF_TYPE_WIFI ? "delay-wifi" :
+                     p->bound_type == NA_IF_TYPE_ETHERNET ? "delay-eth" : "proxy-auto";
+        }
+        set_text(gcopy, sizeof gcopy, target);
     } else {
         set_text(gcopy, sizeof gcopy, group);
     }
@@ -2884,29 +3842,8 @@ void na_proxy_api_delay(const na_http_request_in_t* req, na_http_reply_t* res, v
     if (path.failed) { free(path.data); na_web_error(res, 500); return; }
     wchar_t* wp = na_win32_wide(path.data);
     free(path.data);
-    hresp r;
-    bool ok = false;
-    if (wp != NULL) ok = api_request(p, L"GET", wp, NULL, 0, &r);
-    free(wp);
-    if (!ok) { na_web_error_detail(res, 502, "测速请求失败"); return; }
-    if (r.status != 200) {
-        char msg[128];
-        snprintf(msg, sizeof msg, "测速失败（HTTP %lu）", (unsigned long)r.status);
-        hresp_free(&r);
-        na_web_error_detail(res, 502, msg);
-        return;
-    }
-    if (strip_prefix != NULL && r.body != NULL) {
-        char* remapped = na_proxy_remap_delay_keys(r.body, strip_prefix);
-        if (remapped != NULL) {
-            hresp_free(&r);
-            na_web_json(res, 200, remapped);
-            return;
-        }
-    }
-    na_web_json(res, 200, r.body);
-    r.body = NULL;
-    hresp_free(&r);
+    if (!wp) { na_web_error(res, 500); return; }
+    job_start(p, NULL, wp, strip_prefix, res);
 }
 
 void na_proxy_api_import(const na_http_request_in_t* req, na_http_reply_t* res, void* ctx)
@@ -2933,20 +3870,11 @@ void na_proxy_api_import(const na_http_request_in_t* req, na_http_reply_t* res, 
         na_web_error_detail(res, 400, "配置文件过大");
         return;
     }
-    int count = 0;
-    char* nodes = extract_proxies_block(text, &count);
-    if (nodes == NULL) {
+    if (p->job) {
         na_json_free(body);
-        na_web_error_detail(res, 400, "没有找到 Clash 配置的 proxies 节点（仅支持 Clash/Mihomo YAML）");
+        na_web_error_detail(res, 409, "已有代理操作正在执行");
         return;
     }
-    if (!na_pf_file_replace_private(p->nodes_path, nodes, strlen(nodes))) {
-        free(nodes);
-        na_json_free(body);
-        na_web_error_detail(res, 500, "无法写入节点文件");
-        return;
-    }
-    free(nodes);
     char nm[260];
     if (name != NULL && name[0] != '\0') {
         const char* p1 = strrchr(name, '\\');
@@ -2960,19 +3888,9 @@ void na_proxy_api_import(const na_http_request_in_t* req, na_http_reply_t* res, 
     } else {
         set_text(nm, sizeof nm, "imported.yaml");
     }
-    set_text(p->import_name, sizeof p->import_name, nm);
-    p->node_count = count;
-    set_updated_now(p);
+    char err[320] = {0};
+    const bool imported = commit_provider(p, text, NULL, NULL, nm, err, sizeof err);
     na_json_free(body);
-    settings_save(p);
-    if (p->running && p->network_proxy) {
-        char err[256] = {0};
-        if (!proxy_stop_for_restart(p, err, sizeof err) || !proxy_start(p, err, sizeof err)) {
-            snprintf(p->last_error, sizeof p->last_error, "%s", err);
-            if (p->system_proxy_now && !p->running) system_proxy_disable(p);
-            na_web_error_detail(res, 400, err);
-            return;
-        }
-    }
+    if (!imported) { na_web_error_detail(res, 400, err); return; }
     reply_status(p, res);
 }

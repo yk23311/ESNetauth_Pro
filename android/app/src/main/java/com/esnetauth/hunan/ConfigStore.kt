@@ -4,11 +4,11 @@ import android.content.Context
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
-import java.io.FileOutputStream
 import java.nio.charset.StandardCharsets
 
 data class AppConfig(
     val enabled: Boolean = false,
+    val autoAuth: Boolean = true,
     val username: String = "",
     val password: String = "",
     val portal: String = DEFAULT_PORTAL,
@@ -66,19 +66,13 @@ object ConfigStore {
         ensureInitialized(context)
     }
 
-    fun isAuthEnabled(context: Context): Boolean = synchronized(ioLock) {
-        val file = configFile(context)
-        if (!file.exists()) return false
-        return loadLocked(context).enabled
-    }
-
     fun isMacPreferLocal(context: Context): Boolean = synchronized(ioLock) {
         val file = configFile(context)
         if (!file.exists()) return AppConfig.DEFAULT_MAC_PREFER_LOCAL
         return loadLocked(context).macPreferLocal
     }
 
-    fun save(context: Context, config: AppConfig): Result<AppConfig> = synchronized(ioLock) {
+    fun save(context: Context, config: AppConfig, create: ((File) -> Long)? = null): Result<Long> = synchronized(ioLock) {
         runCatching {
             val dir = logsDir(context)
             if (!dir.exists()) {
@@ -90,8 +84,7 @@ object ConfigStore {
                 province = config.province.trim().ifEmpty { AppConfig.DEFAULT_PROVINCE },
                 logDir = dir.absolutePath,
             )
-            saveLocked(context, normalized, incrementRevision = true)
-            normalized
+            saveLocked(context, normalized, incrementRevision = true, create = create)
         }
     }
 
@@ -131,6 +124,7 @@ object ConfigStore {
 
         return AppConfig(
             enabled = enabled,
+            autoAuth = root.optBoolean("auto_auth", true),
             username = username,
             password = password,
             portal = portal,
@@ -144,7 +138,9 @@ object ConfigStore {
         )
     }
 
-    private fun saveLocked(context: Context, config: AppConfig, incrementRevision: Boolean) {
+    private fun saveLocked(
+        context: Context, config: AppConfig, incrementRevision: Boolean, create: ((File) -> Long)? = null,
+    ): Long {
         val file = configFile(context)
         val existing = readJsonObjectOrNull(file)
         val root = existing ?: JSONObject()
@@ -186,6 +182,7 @@ object ConfigStore {
             root.put("client_id", "")
         }
         root.put("enabled", config.enabled)
+        root.put("auto_auth", config.autoAuth)
         root.put("mac_prefer_local", config.macPreferLocal)
         if (!root.has("web_external_acc") || root.isNull("web_external_acc")) {
             root.put("web_external_acc", false)
@@ -207,7 +204,13 @@ object ConfigStore {
         root.remove("mscgip")
 
         val payload = (root.toString(2) + "\n").toByteArray(StandardCharsets.UTF_8)
-        writeAtomic(file, payload)
+        if (!incrementRevision) return commitConfig(file, payload)
+        return commitConfig(
+            file, payload,
+            validate = { NativeClient.validateConfig(it.absolutePath) },
+            create = create,
+            destroy = { NativeClient.destroy(it) },
+        )
     }
 
     private fun updateAccountJson(acc: JSONObject, accountId: String, config: AppConfig) {
@@ -243,30 +246,6 @@ object ConfigStore {
             if (text.isBlank()) null else JSONObject(text)
         } catch (_: Exception) {
             null
-        }
-    }
-
-    private fun writeAtomic(target: File, bytes: ByteArray) {
-        val parent = target.parentFile ?: throw IllegalStateException("Missing parent directory")
-        if (!parent.exists()) {
-            parent.mkdirs()
-        }
-        val tmp = File(parent, "${target.name}.tmp.${System.nanoTime()}")
-        try {
-            FileOutputStream(tmp).use { out ->
-                out.write(bytes)
-                out.fd.sync()
-            }
-            if (!tmp.renameTo(target)) {
-                FileOutputStream(target).use { out ->
-                    out.write(bytes)
-                    out.fd.sync()
-                }
-                tmp.delete()
-            }
-        } catch (e: Exception) {
-            tmp.delete()
-            throw e
         }
     }
 

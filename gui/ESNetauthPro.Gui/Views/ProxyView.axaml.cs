@@ -3,7 +3,6 @@ using System.Diagnostics;
 using System.Text;
 using Avalonia.Controls;
 using Avalonia.Interactivity;
-using Avalonia.Media;
 using Avalonia.Platform.Storage;
 using ESNetauthPro.Gui.Models;
 using ESNetauthPro.Gui.Services;
@@ -12,17 +11,6 @@ namespace ESNetauthPro.Gui.Views;
 
 public partial class ProxyView : UserControl
 {
-    private static readonly IBrush GreenBg = new SolidColorBrush(Color.Parse("#DCFCE7"));
-    private static readonly IBrush GreenFg = new SolidColorBrush(Color.Parse("#16A34A"));
-    private static readonly IBrush AmberBg = new SolidColorBrush(Color.Parse("#FEF3C7"));
-    private static readonly IBrush AmberFg = new SolidColorBrush(Color.Parse("#D97706"));
-    private static readonly IBrush RedBg = new SolidColorBrush(Color.Parse("#FEE2E2"));
-    private static readonly IBrush RedFg = new SolidColorBrush(Color.Parse("#DC2626"));
-    private static readonly IBrush GrayBg = new SolidColorBrush(Color.Parse("#F3F4F6"));
-    private static readonly IBrush GrayFg = new SolidColorBrush(Color.Parse("#6B7280"));
-    private static readonly IBrush SuccessTextFg = new SolidColorBrush(Color.Parse("#15803D"));
-    private static readonly IBrush ErrorTextFg = new SolidColorBrush(Color.Parse("#B91C1C"));
-
     private const long MaxImportFileBytes = 3 * 1024 * 1024;
     private const string DefaultEmptyNodesHint = "暂无节点数据（请确认代理内核已就绪并完成订阅或导入）";
 
@@ -45,10 +33,11 @@ public partial class ProxyView : UserControl
     private bool _canUseProxyNodes;
     private bool _isTestingDelay;
     private bool _isSwitchingNode;
-    private string _lastServerSubscriptionUrl = string.Empty;
+    private bool _canApplyProxy;
+    private bool _subscriptionConfigured;
+    private CancellationTokenSource? _jobCancellation;
     private string? _lastServerBypassText;
     private string _mainNic = "ethernet";
-    private string _secondaryNicLabel = "Wi‑Fi";
     private int _lastAutoNodeCount;
 
     public ProxyView()
@@ -73,30 +62,31 @@ public partial class ProxyView : UserControl
         _appCt = appCt;
     }
 
-    public void UpdateSessionsConfig(SessionsConfigDto cfg)
-    {
-        var newMain = string.Equals(cfg.MainNic, "wifi", StringComparison.OrdinalIgnoreCase) ? "wifi" : "ethernet";
-        HandleMainNicChanged(newMain);
+    private void OnKernelDetails(object? sender, RoutedEventArgs e) => KernelDetails.IsVisible = !KernelDetails.IsVisible;
 
-        _secondaryNicLabel = newMain == "wifi" ? "以太网" : "Wi‑Fi";
-        var secAuth = string.Equals(cfg.SecondaryAuth, "mobile", StringComparison.OrdinalIgnoreCase) ? "移动端" : "Windows 端";
-        SecondarySessionTitleText.Text = $"{_secondaryNicLabel} 副会话（{secAuth}）";
-        CheckWifiEnable.Content = $"启用 {_secondaryNicLabel} 副会话";
+    private void OnTab(object? sender, RoutedEventArgs e)
+    {
+        if (sender is Button { Tag: string tag } && int.TryParse(tag, out var index)) SelectPage(index);
     }
 
-    private string MainLegDisplayName => string.Equals(_mainNic, "wifi", StringComparison.Ordinal) ? "Wi‑Fi" : "以太网";
+    private void SelectPage(int index)
+    {
+        Button[] tabs = [Tab0, Tab1, Tab2, Tab3];
+        Control[] pages = [Page0, Page1, Page2, Page3];
+        for (var i = 0; i < tabs.Length; i++)
+        {
+            tabs[i].Classes.Set("active", i == index);
+            pages[i].IsVisible = i == index;
+        }
+        PageScroll.Offset = default;
+        FeedbackBanner.IsVisible = false;
+    }
 
     private void UpdateNodesHintText()
     {
-        if (!_canUseProxyNodes)
-        {
-            NodesHintText.Text = "点击任意节点即可切换 proxy-select 当前出口";
-            return;
-        }
-
         NodesHintText.Text = _lastAutoNodeCount > 0
-            ? $"共 {_nodes.Count} 项（含 proxy-auto 与 {_lastAutoNodeCount} 个节点）· 测速仅走主会话腿（{MainLegDisplayName}）"
-            : $"点击任意节点即可切换 proxy-select 当前出口 · 测速仅走主会话腿（{MainLegDisplayName}）";
+            ? $"共 {_nodes.Count} 项，含自动选择与 {_lastAutoNodeCount} 个节点。点击节点切换出口。"
+            : "点击节点切换出口。";
     }
 
     private void HandleMainNicChanged(string newMain)
@@ -105,7 +95,6 @@ public partial class ProxyView : UserControl
             return;
 
         _mainNic = newMain;
-        _secondaryNicLabel = newMain == "wifi" ? "以太网" : "Wi‑Fi";
         _measuredDelays.Clear();
         _timedOutNodes.Clear();
         foreach (var item in _nodes)
@@ -125,12 +114,21 @@ public partial class ProxyView : UserControl
         {
             ToggleLinkAggregation.IsChecked = status.LinkAggregation;
             ToggleNetworkProxy.IsChecked = status.NetworkProxy;
-            CheckSystemProxy.IsChecked = status.SystemProxy;
+            _canApplyProxy = status.Running && status.ApiReady;
             _lastElevated = status.Elevated;
+            CheckSystemProxy.IsChecked = status.SystemProxy;
+            CheckSystemProxy.IsEnabled = !_isProxyMutating && (_canApplyProxy || status.SystemProxy || status.SystemProxyNow);
             CheckTun.IsChecked = status.Tun;
-            CheckTun.IsEnabled = !_isProxyMutating && status.Elevated;
-            ToolTip.SetTip(CheckTun, status.Elevated ? "启用 TUN 虚拟网卡模式" : "需要管理员");
-            TunAdminHint.IsVisible = !status.Elevated;
+            CheckTun.IsEnabled = !_isProxyMutating && status.Elevated && (_canApplyProxy || status.Tun);
+            ToolTip.SetTip(CheckTun, !status.Elevated ? "需要管理员" : !_canApplyProxy
+                ? "请先启动代理内核并等待 API 就绪" : "切换 TUN 虚拟网卡模式");
+            static string Describe(bool requested, bool actual)
+                => requested == actual ? (actual ? "已开启" : "已关闭")
+                    : requested ? "待开启" : "仍在运行，待关闭";
+            EffectiveSettingsText.Text =
+                $"系统代理{Describe(status.SystemProxy, status.SystemProxyNow)} · TUN {Describe(status.Tun, status.TunNow)}" +
+                (string.Equals(status.Mode, status.ModeNow, StringComparison.OrdinalIgnoreCase)
+                    ? "" : $" · 分流模式 {status.Mode} 待生效");
 
             var modeIndex = status.Mode?.ToLowerInvariant() switch
             {
@@ -143,12 +141,11 @@ public partial class ProxyView : UserControl
                 ComboMode.SelectedIndex = modeIndex;
             BypassGlobalModeWarning.IsVisible = string.Equals(status.Mode, "global", StringComparison.OrdinalIgnoreCase);
 
-            if (!TxtSubscriptionUrl.IsFocused &&
-                !string.Equals(_lastServerSubscriptionUrl, status.SubscriptionUrl, StringComparison.Ordinal))
-            {
-                TxtSubscriptionUrl.Text = status.SubscriptionUrl;
-                _lastServerSubscriptionUrl = status.SubscriptionUrl;
-            }
+            _subscriptionConfigured = status.SubscriptionConfigured;
+            TxtSubscriptionUrl.PlaceholderText = _subscriptionConfigured
+                ? $"已保存订阅 {status.SubscriptionHost}，输入新地址可替换"
+                : "请输入 Clash 订阅地址 URL…";
+            BtnRefreshSub.IsEnabled = !_isProxyMutating && _subscriptionConfigured;
 
             if (status.BypassProcesses is not null)
             {
@@ -167,7 +164,7 @@ public partial class ProxyView : UserControl
         }
 
         var statusMainNic = string.Equals(status.MainNic, "wifi", StringComparison.OrdinalIgnoreCase) ? "wifi" : "ethernet";
-        _canUseProxyNodes = status.Running && status.NetworkProxy;
+        _canUseProxyNodes = _canApplyProxy && status.NetworkProxy;
         HandleMainNicChanged(statusMainNic);
         if (!_canUseProxyNodes)
         {
@@ -182,43 +179,22 @@ public partial class ProxyView : UserControl
         }
         UpdateTestDelayButtonState();
 
-        // Kernel badges
-        if (status.Running)
+        KernelRunningText.Text = status.Running ? "●  代理内核运行中" : "●  代理内核未启动";
+        KernelRunningText.Classes.Set("good", status.Running);
+        KernelStateValue.Text = status.Running ? "运行中" : "已停止";
+        ApiReadyText.Text = status.ApiReady ? "API 就绪" : "API 初始化中";
+        ApiReadyText.IsVisible = status.Running;
+        ApiReadyText.Classes.Set("good", status.ApiReady);
+        SystemHint.Text = _canApplyProxy ? "将系统代理指向本机代理端口" : "需先开启网络代理或链路聚合";
+        TunAdminHint.Text = status.Elevated ? "通过虚拟网卡转发流量" : "需要管理员权限";
+        if (!_canUseProxyNodes || _nodes.Count == 0)
         {
-            KernelRunningText.Text = "运行中";
-            KernelRunningText.Foreground = GreenFg;
-            KernelRunningBadge.Background = GreenBg;
-            KernelStateValue.Text = "运行中";
-        }
-        else
-        {
-            KernelRunningText.Text = "已停止";
-            KernelRunningText.Foreground = GrayFg;
-            KernelRunningBadge.Background = GrayBg;
-            KernelStateValue.Text = "已停止";
-        }
-
-        if (status.ApiReady)
-        {
-            ApiReadyText.Text = "API 就绪";
-            ApiReadyText.Foreground = GreenFg;
-            ApiReadyBadge.Background = GreenBg;
-        }
-        else if (status.Running)
-        {
-            ApiReadyText.Text = "API 重启中…";
-            ApiReadyText.Foreground = AmberFg;
-            ApiReadyBadge.Background = AmberBg;
-        }
-        else
-        {
-            ApiReadyText.Text = "API 未就绪";
-            ApiReadyText.Foreground = GrayFg;
-            ApiReadyBadge.Background = GrayBg;
+            NodeTitle.Text = status.NetworkProxy ? "等待代理节点" : "网络代理未开启";
+            NodeDetail.Text = status.NetworkProxy ? "请检查订阅或导入配置" : "开启后可选择节点";
         }
 
         KernelPidValue.Text = status.Pid > 0 ? status.Pid.ToString() : "—";
-        KernelModeValue.Text = string.IsNullOrWhiteSpace(status.Mode) ? "—" : status.Mode;
+        KernelModeValue.Text = string.IsNullOrWhiteSpace(status.ModeNow) ? "—" : status.ModeNow;
         KernelPortValue.Text = status.ProxyPort > 0 ? $"{status.ProxyPort} / {status.ApiPort}" : "—";
 
         if (!string.IsNullOrWhiteSpace(status.LastError))
@@ -266,59 +242,11 @@ public partial class ProxyView : UserControl
             TrafficProgressBar.Value = 0;
         }
 
-        var expireStr = status.Expire > 0
+        var expireStr = status.Expire is > 0 and <= 253402300799L
             ? DateTimeOffset.FromUnixTimeSeconds(status.Expire).ToLocalTime().ToString("yyyy-MM-dd")
             : "—";
         var updatedStr = string.IsNullOrWhiteSpace(status.UpdatedAt) ? "—" : status.UpdatedAt;
         TrafficExpireText.Text = $"到期 {expireStr} · 更新 {updatedStr}";
-    }
-
-    public void UpdateWifiStatus(WifiStatusDto wifi)
-    {
-        _isSyncingUi = true;
-        try
-        {
-            CheckWifiEnable.IsChecked = wifi.Enabled;
-        }
-        finally
-        {
-            _isSyncingUi = false;
-        }
-
-        var state = string.IsNullOrWhiteSpace(wifi.State) ? (wifi.Enabled ? "空闲" : "未启用") : wifi.State;
-        WifiStateText.Text = wifi.ForceLogoutPending ? $"{state}（强制注销中）" : state;
-
-        if (wifi.Online || state.Contains("已认证", StringComparison.Ordinal))
-        {
-            WifiStateText.Foreground = GreenFg;
-            WifiStateBadge.Background = GreenBg;
-        }
-        else if (!wifi.Enabled)
-        {
-            WifiStateText.Foreground = GrayFg;
-            WifiStateBadge.Background = GrayBg;
-        }
-        else if (!wifi.LinkUp || !string.IsNullOrWhiteSpace(wifi.LastError))
-        {
-            WifiStateText.Foreground = RedFg;
-            WifiStateBadge.Background = RedBg;
-        }
-        else
-        {
-            WifiStateText.Foreground = AmberFg;
-            WifiStateBadge.Background = AmberBg;
-        }
-
-        WifiIpText.Text = string.IsNullOrWhiteSpace(wifi.Ip) ? "" : $"IP：{wifi.Ip}";
-        if (!string.IsNullOrWhiteSpace(wifi.LastError))
-        {
-            WifiLastErrorText.Text = $"{_secondaryNicLabel} 错误：{wifi.LastError}";
-            WifiLastErrorText.IsVisible = true;
-        }
-        else
-        {
-            WifiLastErrorText.IsVisible = false;
-        }
     }
 
     private void ClearProxyNodes(string emptyMessage)
@@ -343,14 +271,14 @@ public partial class ProxyView : UserControl
         _isProxyMutating = busy;
         ToggleLinkAggregation.IsEnabled = !busy;
         ToggleNetworkProxy.IsEnabled = !busy;
-        CheckSystemProxy.IsEnabled = !busy;
-        CheckTun.IsEnabled = !busy && _lastElevated;
+        CheckSystemProxy.IsEnabled = !busy && (_canApplyProxy || CheckSystemProxy.IsChecked == true);
+        CheckTun.IsEnabled = !busy && _lastElevated && (_canApplyProxy || CheckTun.IsChecked == true);
         ComboMode.IsEnabled = !busy;
         TxtBypassProcesses.IsEnabled = !busy;
         BtnSaveBypassProcesses.IsEnabled = !busy;
         TxtSubscriptionUrl.IsEnabled = !busy;
         BtnSaveSubscribe.IsEnabled = !busy;
-        BtnRefreshSub.IsEnabled = !busy;
+        BtnRefreshSub.IsEnabled = !busy && _subscriptionConfigured;
         BtnImportClash.IsEnabled = !busy;
         BtnRefreshNodes.IsEnabled = !busy;
         NodesItemsControl.IsEnabled = !busy && !_isSwitchingNode;
@@ -365,7 +293,8 @@ public partial class ProxyView : UserControl
             return;
         }
 
-        BypassFeedbackText.Foreground = isError ? ErrorTextFg : SuccessTextFg;
+        BypassFeedbackText.Classes.Set("problem", isError);
+        BypassFeedbackText.Classes.Set("good", !isError);
         BypassFeedbackText.Text = message;
         BypassFeedbackText.IsVisible = true;
     }
@@ -391,6 +320,9 @@ public partial class ProxyView : UserControl
             ? "当前：—"
             : $"当前：{snapshot.CurrentNode}";
 
+        NodeTitle.Text = string.IsNullOrWhiteSpace(snapshot.CurrentNode) ? "未选择节点" : snapshot.CurrentNode;
+        NodeDetail.Text = snapshot.CurrentNode == "proxy-auto" && snapshot.AutoCurrentNode.Length > 0
+            ? $"自动选择 · {snapshot.AutoCurrentNode}" : $"共 {snapshot.SelectNodes.Count} 个可选出口";
         _lastAutoNodeCount = snapshot.AutoNodes.Count;
         var existingByName = _nodes.ToDictionary(n => n.Name, StringComparer.Ordinal);
         var orderChanged = _nodes.Count != snapshot.SelectNodes.Count;
@@ -472,7 +404,6 @@ public partial class ProxyView : UserControl
 
         FeedbackBanner.Classes.Set("banner-error", isError);
         FeedbackBanner.Classes.Set("banner-success", !isError);
-        FeedbackText.Foreground = isError ? ErrorTextFg : SuccessTextFg;
         FeedbackText.Text = message;
         FeedbackBanner.IsVisible = true;
     }
@@ -592,6 +523,13 @@ public partial class ProxyView : UserControl
         {
             _markMutation?.Invoke();
             ShowFeedback(string.Empty, false);
+            if (enabled && !await Confirm.AskAsync(this, "启用系统代理", "将修改 Windows 系统代理设置，使用系统代理的应用会通过本机代理端口连接。", "启用"))
+            {
+                _isSyncingUi = true;
+                try { CheckSystemProxy.IsChecked = previous; }
+                finally { _isSyncingUi = false; }
+                return;
+            }
             await _api.SetSystemProxyAsync(enabled, _appCt);
             _markMutation?.Invoke();
             ShowFeedback($"系统代理已{(enabled ? "启用" : "关闭")}", false);
@@ -640,9 +578,16 @@ public partial class ProxyView : UserControl
         {
             _markMutation?.Invoke();
             ShowFeedback(string.Empty, false);
+            if (enabled && !await Confirm.AskAsync(this, "启用 TUN 模式", "将使用虚拟网卡转发流量，可能暂时中断已有连接。", "启用"))
+            {
+                _isSyncingUi = true;
+                try { CheckTun.IsChecked = previous; }
+                finally { _isSyncingUi = false; }
+                return;
+            }
             await _api.SetTunAsync(enabled, _appCt);
             _markMutation?.Invoke();
-            ShowFeedback($"TUN 模式已{(enabled ? "启用" : "关闭")}", false);
+            ShowFeedback($"已提交 TUN {(enabled ? "开启" : "关闭")}请求，请查看实际状态。", false);
             if (_refreshStatusRequested is not null)
                 await _refreshStatusRequested();
         }
@@ -674,7 +619,7 @@ public partial class ProxyView : UserControl
     private async void OnModeSelectionChanged(object? sender, SelectionChangedEventArgs e)
     {
         if (!_isInitialized || _isSyncingUi || _api is null || ComboMode is null || _appCt.IsCancellationRequested) return;
-        if (ComboMode.SelectedItem is not ComboBoxItem item || item.Tag is not string mode)
+        if (ComboMode.SelectedItem is not ListBoxItem item || item.Tag is not string mode)
             return;
 
         var newIndex = ComboMode.SelectedIndex;
@@ -694,9 +639,11 @@ public partial class ProxyView : UserControl
             var updated = await _api.UpdateProxySettingsAsync(mode: mode, ct: _appCt);
             _lastModeIndex = newIndex;
             _markMutation?.Invoke();
-            ShowFeedback(string.Equals(mode, "global", StringComparison.OrdinalIgnoreCase)
-                ? "代理模式已切换为 global（注意：全局模式跳过 rules，直连进程名单不生效）"
-                : $"代理模式已切换为 {mode}", false);
+            ShowFeedback(!string.Equals(mode, updated.ModeNow, StringComparison.OrdinalIgnoreCase)
+                ? $"已保存模式 {mode}，等待内核生效。"
+                : string.Equals(mode, "global", StringComparison.OrdinalIgnoreCase)
+                    ? "已切换为 global，全局模式会跳过直连进程名单。"
+                    : $"已切换为 {mode}", false);
             UpdateProxyStatus(updated);
             if (_refreshStatusRequested is not null)
                 await _refreshStatusRequested();
@@ -864,6 +811,29 @@ public partial class ProxyView : UserControl
         }
     }
 
+    private void OnCancelJobClick(object? sender, RoutedEventArgs e)
+    {
+        BtnCancelJob.IsEnabled = false;
+        _jobCancellation?.Cancel();
+    }
+
+    private async Task<T> RunJobAsync<T>(Func<CancellationToken, Task<T>> action)
+    {
+        if (_jobCancellation is not null) throw new InvalidOperationException("请先等待当前任务完成。");
+        using var job = CancellationTokenSource.CreateLinkedTokenSource(_appCt);
+        _jobCancellation = job;
+        BtnCancelJob.IsEnabled = BtnCancelJob.IsVisible = true;
+        try
+        {
+            return await action(job.Token);
+        }
+        finally
+        {
+            BtnCancelJob.IsVisible = false;
+            _jobCancellation = null;
+        }
+    }
+
     private async void OnSaveSubscribeClick(object? sender, RoutedEventArgs e)
     {
         if (_api is null || _isProxyMutating || _appCt.IsCancellationRequested) return;
@@ -880,8 +850,8 @@ public partial class ProxyView : UserControl
         {
             _markMutation?.Invoke();
             ShowFeedback(string.Empty, false);
-            await _api.SubscribeProxyAsync(url, _appCt);
-            _lastServerSubscriptionUrl = url;
+            await RunJobAsync(async ct => { await _api.SubscribeProxyAsync(url, ct); return true; });
+            TxtSubscriptionUrl.Text = string.Empty;
             _measuredDelays.Clear();
             _timedOutNodes.Clear();
             _markMutation?.Invoke();
@@ -892,6 +862,10 @@ public partial class ProxyView : UserControl
         catch (OperationCanceledException) when (_appCt.IsCancellationRequested)
         {
             return;
+        }
+        catch (OperationCanceledException)
+        {
+            ShowFeedback("已取消等待代理任务，请查看最新状态。", false);
         }
         catch (Exception ex)
         {
@@ -913,7 +887,7 @@ public partial class ProxyView : UserControl
         {
             _markMutation?.Invoke();
             ShowFeedback(string.Empty, false);
-            await _api.RefreshSubscriptionAsync(_appCt);
+            await RunJobAsync(async ct => { await _api.RefreshSubscriptionAsync(ct); return true; });
             _measuredDelays.Clear();
             _timedOutNodes.Clear();
             _markMutation?.Invoke();
@@ -924,6 +898,10 @@ public partial class ProxyView : UserControl
         catch (OperationCanceledException) when (_appCt.IsCancellationRequested)
         {
             return;
+        }
+        catch (OperationCanceledException)
+        {
+            ShowFeedback("已取消等待代理任务，请查看最新状态。", false);
         }
         catch (Exception ex)
         {
@@ -1059,11 +1037,11 @@ public partial class ProxyView : UserControl
         try
         {
             ShowFeedback(string.Empty, false);
-            var delays = await _api.TestProxyDelayAsync(ct: _appCt);
+            var delays = await RunJobAsync(ct => _api.TestProxyDelayAsync(ct: ct));
 
             if (!string.Equals(_mainNic, testedMainNic, StringComparison.Ordinal))
             {
-                ShowFeedback("测速期间主会话已切换，已丢弃旧链路测速结果", false);
+                ShowFeedback("测速期间出口已切换，已丢弃旧链路测速结果", false);
                 return;
             }
 
@@ -1107,11 +1085,15 @@ public partial class ProxyView : UserControl
 
             var totalCount = handled.Count > 0 ? handled.Count : delays.Count;
             var okCount = delays.Count(kv => kv.Value > 0);
-            ShowFeedback($"测速完成（主会话腿·{MainLegDisplayName}）：共 {totalCount} 个节点，{okCount} 个可用", false);
+            ShowFeedback($"测速完成：共 {totalCount} 个节点，{okCount} 个可用", false);
         }
         catch (OperationCanceledException) when (_appCt.IsCancellationRequested)
         {
             return;
+        }
+        catch (OperationCanceledException)
+        {
+            ShowFeedback("已取消等待代理任务，请查看最新状态。", false);
         }
         catch (Exception ex)
         {
@@ -1120,7 +1102,7 @@ public partial class ProxyView : UserControl
         finally
         {
             _isTestingDelay = false;
-            BtnTestDelay.Content = "测速所有节点";
+            BtnTestDelay.Content = "全部测速";
             UpdateTestDelayButtonState();
         }
     }
@@ -1162,87 +1144,6 @@ public partial class ProxyView : UserControl
             SetProxyMutationBusy(false);
         }
     }
-
-    private async void OnWifiEnableChanged(object? sender, RoutedEventArgs e)
-    {
-        if (!_isInitialized || _isSyncingUi || _api is null || CheckWifiEnable is null || _appCt.IsCancellationRequested) return;
-        var enabled = CheckWifiEnable.IsChecked == true;
-        var previous = !enabled;
-        CheckWifiEnable.IsEnabled = false;
-        try
-        {
-            _markMutation?.Invoke();
-            ShowFeedback(string.Empty, false);
-            await _api.SetWifiEnabledAsync(enabled, _appCt);
-            _markMutation?.Invoke();
-            ShowFeedback($"{_secondaryNicLabel} 副会话已{(enabled ? "启用" : "停用")}", false);
-            if (_refreshStatusRequested is not null)
-                await _refreshStatusRequested();
-        }
-        catch (OperationCanceledException) when (_appCt.IsCancellationRequested)
-        {
-            return;
-        }
-        catch (Exception ex)
-        {
-            _isSyncingUi = true;
-            try
-            {
-                CheckWifiEnable.IsChecked = previous;
-            }
-            finally
-            {
-                _isSyncingUi = false;
-            }
-            ShowFeedback($"设置 {_secondaryNicLabel} 副会话失败：{ex.Message}", true);
-            if (_refreshStatusRequested is not null)
-                await _refreshStatusRequested();
-        }
-        finally
-        {
-            CheckWifiEnable.IsEnabled = true;
-        }
-    }
-
-    private async Task RunWifiCommandAsync(Button trigger, string cmd, string label)
-    {
-        if (_api is null || _appCt.IsCancellationRequested) return;
-        trigger.IsEnabled = false;
-        try
-        {
-            _markMutation?.Invoke();
-            ShowFeedback(string.Empty, false);
-            await _api.PostWifiCommandAsync(cmd, _appCt);
-            _markMutation?.Invoke();
-            ShowFeedback($"已发送 {_secondaryNicLabel} {label}指令", false);
-            if (_refreshStatusRequested is not null)
-                await _refreshStatusRequested();
-        }
-        catch (OperationCanceledException) when (_appCt.IsCancellationRequested)
-        {
-            return;
-        }
-        catch (Exception ex)
-        {
-            ShowFeedback($"{_secondaryNicLabel} {label}失败：{ex.Message}", true);
-        }
-        finally
-        {
-            trigger.IsEnabled = true;
-        }
-    }
-
-    private async void OnWifiConnectClick(object? sender, RoutedEventArgs e)
-        => await RunWifiCommandAsync(BtnWifiConnect, "connect", "连接");
-
-    private async void OnWifiDisconnectClick(object? sender, RoutedEventArgs e)
-        => await RunWifiCommandAsync(BtnWifiDisconnect, "disconnect", "断开");
-
-    private async void OnWifiReauthClick(object? sender, RoutedEventArgs e)
-        => await RunWifiCommandAsync(BtnWifiReauth, "reauth", "重新认证");
-
-    private async void OnWifiForceLogoutClick(object? sender, RoutedEventArgs e)
-        => await RunWifiCommandAsync(BtnWifiForceLogout, "force_logout", "强制注销");
 
     private static string FormatBytes(long bytes)
     {

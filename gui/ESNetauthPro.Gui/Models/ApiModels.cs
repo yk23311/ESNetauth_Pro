@@ -2,7 +2,6 @@ using System.ComponentModel;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
 using System.Text.Json.Serialization;
-using Avalonia.Media;
 
 namespace ESNetauthPro.Gui.Models;
 
@@ -23,6 +22,15 @@ public sealed class SysStatusDto
     [JsonPropertyName("config_corrupt")]
     public bool ConfigCorrupt { get; set; }
 
+    [JsonPropertyName("active_revision")]
+    public int ActiveRevision { get; set; }
+
+    [JsonPropertyName("ip_changed")]
+    public bool IpChanged { get; set; }
+
+    [JsonPropertyName("apply_pending")]
+    public bool ApplyPending { get; set; }
+
     [JsonPropertyName("restart_pending")]
     public bool RestartPending { get; set; }
 
@@ -42,81 +50,6 @@ public sealed class SysStatusDto
     public bool ForceAuthPending { get; set; }
 }
 
-public sealed class AuthNetworkDto
-{
-    [JsonPropertyName("internet")]
-    public string Internet { get; set; } = string.Empty;
-
-    [JsonPropertyName("probe")]
-    public string Probe { get; set; } = string.Empty;
-
-    [JsonPropertyName("stale")]
-    public bool Stale { get; set; }
-}
-
-public sealed class AuthStatusDto
-{
-    [JsonPropertyName("status")]
-    public bool Status { get; set; }
-
-    [JsonPropertyName("reachable")]
-    public bool Reachable { get; set; }
-
-    [JsonPropertyName("offline")]
-    public bool Offline { get; set; }
-
-    [JsonPropertyName("logout_pending")]
-    public bool LogoutPending { get; set; }
-
-    [JsonPropertyName("force_logout_pending")]
-    public bool ForceLogoutPending { get; set; }
-
-    [JsonPropertyName("force_logout_ok")]
-    public bool ForceLogoutOk { get; set; }
-
-    [JsonPropertyName("probe")]
-    public string Probe { get; set; } = string.Empty;
-
-    [JsonPropertyName("network")]
-    public AuthNetworkDto? Network { get; set; }
-}
-
-public sealed class WifiStatusDto
-{
-    [JsonPropertyName("enabled")]
-    public bool Enabled { get; set; }
-
-    [JsonPropertyName("link_up")]
-    public bool LinkUp { get; set; }
-
-    [JsonPropertyName("inited")]
-    public bool Inited { get; set; }
-
-    [JsonPropertyName("online")]
-    public bool Online { get; set; }
-
-    [JsonPropertyName("nic")]
-    public string Nic { get; set; } = "wifi";
-
-    [JsonPropertyName("auth")]
-    public string Auth { get; set; } = "mobile";
-
-    [JsonPropertyName("force_logout_pending")]
-    public bool ForceLogoutPending { get; set; }
-
-    [JsonPropertyName("ip")]
-    public string Ip { get; set; } = string.Empty;
-
-    [JsonPropertyName("state")]
-    public string State { get; set; } = string.Empty;
-
-    [JsonPropertyName("status_code")]
-    public int StatusCode { get; set; }
-
-    [JsonPropertyName("last_error")]
-    public string LastError { get; set; } = string.Empty;
-}
-
 public sealed class ProxyStatusDto
 {
     [JsonPropertyName("available")]
@@ -133,6 +66,12 @@ public sealed class ProxyStatusDto
 
     [JsonPropertyName("mode")]
     public string Mode { get; set; } = "rule";
+
+    [JsonPropertyName("mode_now")]
+    public string ModeNow { get; set; } = string.Empty;
+
+    [JsonPropertyName("tun_now")]
+    public bool TunNow { get; set; }
 
     [JsonPropertyName("system_proxy")]
     public bool SystemProxy { get; set; }
@@ -164,8 +103,11 @@ public sealed class ProxyStatusDto
     [JsonPropertyName("api_port")]
     public int ApiPort { get; set; }
 
-    [JsonPropertyName("subscription_url")]
-    public string SubscriptionUrl { get; set; } = string.Empty;
+    [JsonPropertyName("subscription_configured")]
+    public bool SubscriptionConfigured { get; set; }
+
+    [JsonPropertyName("subscription_host")]
+    public string SubscriptionHost { get; set; } = string.Empty;
 
     [JsonPropertyName("updated_at")]
     public string UpdatedAt { get; set; } = string.Empty;
@@ -198,52 +140,10 @@ public sealed class ProxyStatusDto
     public string RulesWarning { get; set; } = string.Empty;
 }
 
-public sealed class SessionsAuthDto
-{
-    [JsonPropertyName("ethernet")]
-    public string Ethernet { get; set; } = "windows";
-
-    [JsonPropertyName("wifi")]
-    public string Wifi { get; set; } = "mobile";
-}
-
-public sealed class SessionsConfigDto
-{
-    [JsonPropertyName("main_nic")]
-    public string MainNic { get; set; } = "ethernet";
-
-    [JsonPropertyName("secondary_nic")]
-    public string SecondaryNic { get; set; } = "wifi";
-
-    [JsonPropertyName("auth")]
-    public SessionsAuthDto Auth { get; set; } = new();
-
-    [JsonPropertyName("main_auth")]
-    public string MainAuth { get; set; } = "windows";
-
-    [JsonPropertyName("secondary_auth")]
-    public string SecondaryAuth { get; set; } = "mobile";
-
-    [JsonPropertyName("reinit_pending")]
-    public bool ReinitPending { get; set; }
-
-    [JsonPropertyName("last_error")]
-    public string LastError { get; set; } = string.Empty;
-
-    [JsonPropertyName("changed")]
-    public bool Changed { get; set; }
-
-    [JsonPropertyName("swapped")]
-    public bool Swapped { get; set; }
-
-    [JsonPropertyName("swap_message")]
-    public string SwapMessage { get; set; } = string.Empty;
-}
-
 public sealed class ShutdownStatusDto
 {
     [JsonPropertyName("state")]
-    public string State { get; set; } = "idle";
+    public string State { get; set; } = string.Empty;
 
     [JsonPropertyName("ok")]
     public bool Ok { get; set; }
@@ -291,16 +191,6 @@ public sealed class ProxyNodesSnapshot
 
 public sealed class ProxyNodeItem : INotifyPropertyChanged
 {
-    private static readonly IBrush GreenBrush = new SolidColorBrush(Color.Parse("#16A34A"));
-    private static readonly IBrush OrangeBrush = new SolidColorBrush(Color.Parse("#D97706"));
-    private static readonly IBrush RedBrush = new SolidColorBrush(Color.Parse("#DC2626"));
-    private static readonly IBrush GrayBrush = new SolidColorBrush(Color.Parse("#6B7280"));
-    private static readonly IBrush ActiveBgBrush = new SolidColorBrush(Color.Parse("#EFF6FF"));
-    private static readonly IBrush ActiveBorderBrush = new SolidColorBrush(Color.Parse("#2563EB"));
-    private static readonly IBrush NormalBgBrush = new SolidColorBrush(Color.Parse("#FFFFFF"));
-    private static readonly IBrush NormalBorderBrush = new SolidColorBrush(Color.Parse("#E5E7EB"));
-    private static readonly IBrush ActiveTextBrush = new SolidColorBrush(Color.Parse("#1D4ED8"));
-    private static readonly IBrush NormalTextBrush = new SolidColorBrush(Color.Parse("#1F2328"));
 
     private bool _isActive;
     private int? _delayMs;
@@ -309,6 +199,18 @@ public sealed class ProxyNodeItem : INotifyPropertyChanged
 
     public string Name { get; }
     public bool IsAutoGroup => string.Equals(Name, "proxy-auto", StringComparison.Ordinal);
+
+    public string Monogram => Name.Trim() switch
+    {
+        "proxy-auto" => "A",
+        var n when n.StartsWith("香港") => "HK",
+        var n when n.StartsWith("新加坡") => "SG",
+        var n when n.StartsWith("东京") || n.StartsWith("日本") => "JP",
+        var n when n.StartsWith("台北") || n.StartsWith("台湾") => "TW",
+        var n when n.StartsWith("美国") => "US",
+        var n => string.Concat(n.EnumerateRunes().Take(2)).ToUpperInvariant()
+    };
+    public bool IsFast => !_isTimedOut && _delayMs is > 0 and < 150;
 
     public string DisplayName => IsAutoGroup ? "proxy-auto（自动选择）" : Name;
 
@@ -334,10 +236,6 @@ public sealed class ProxyNodeItem : INotifyPropertyChanged
             if (_isActive == value) return;
             _isActive = value;
             OnPropertyChanged();
-            OnPropertyChanged(nameof(RowBackground));
-            OnPropertyChanged(nameof(RowBorderBrush));
-            OnPropertyChanged(nameof(NameForeground));
-            OnPropertyChanged(nameof(ActiveBadgeVisible));
         }
     }
 
@@ -350,7 +248,7 @@ public sealed class ProxyNodeItem : INotifyPropertyChanged
             _delayMs = value;
             OnPropertyChanged();
             OnPropertyChanged(nameof(DelayText));
-            OnPropertyChanged(nameof(DelayBrush));
+            OnPropertyChanged(nameof(IsFast));
         }
     }
 
@@ -363,7 +261,7 @@ public sealed class ProxyNodeItem : INotifyPropertyChanged
             _isTimedOut = value;
             OnPropertyChanged();
             OnPropertyChanged(nameof(DelayText));
-            OnPropertyChanged(nameof(DelayBrush));
+            OnPropertyChanged(nameof(IsFast));
         }
     }
 
@@ -380,27 +278,6 @@ public sealed class ProxyNodeItem : INotifyPropertyChanged
             return "—";
         }
     }
-
-    public IBrush DelayBrush
-    {
-        get
-        {
-            if (_isTimedOut)
-                return RedBrush;
-            if (_delayMs is null or <= 0)
-                return GrayBrush;
-            if (_delayMs.Value < 150)
-                return GreenBrush;
-            if (_delayMs.Value < 500)
-                return OrangeBrush;
-            return RedBrush;
-        }
-    }
-
-    public IBrush RowBackground => _isActive ? ActiveBgBrush : NormalBgBrush;
-    public IBrush RowBorderBrush => _isActive ? ActiveBorderBrush : NormalBorderBrush;
-    public IBrush NameForeground => _isActive ? ActiveTextBrush : NormalTextBrush;
-    public bool ActiveBadgeVisible => _isActive;
 
     public ProxyNodeItem(string name)
     {
@@ -590,12 +467,6 @@ public sealed class ConfigV2SaveRequestDto
 
 public sealed class AccountDraftItem : INotifyPropertyChanged
 {
-    private static readonly IBrush ActiveBg = new SolidColorBrush(Color.Parse("#EFF6FF"));
-    private static readonly IBrush ActiveBorder = new SolidColorBrush(Color.Parse("#2563EB"));
-    private static readonly IBrush NormalBg = new SolidColorBrush(Color.Parse("#FFFFFF"));
-    private static readonly IBrush NormalBorder = new SolidColorBrush(Color.Parse("#E5E7EB"));
-    private static readonly IBrush SelectedBadgeBg = new SolidColorBrush(Color.Parse("#DCFCE7"));
-    private static readonly IBrush SelectedBadgeFg = new SolidColorBrush(Color.Parse("#15803D"));
 
     private string _username = string.Empty;
     private string _province = "hunan";
@@ -740,12 +611,10 @@ public sealed class AccountDraftItem : INotifyPropertyChanged
             if (_isEditing == value) return;
             _isEditing = value;
             OnPropertyChanged();
-            OnPropertyChanged(nameof(RowBackground));
-            OnPropertyChanged(nameof(RowBorderBrush));
         }
     }
 
-    public string DisplayTitle => string.IsNullOrWhiteSpace(_username) ? $"{Id}（未填用户名）" : _username;
+    public string DisplayTitle => string.IsNullOrWhiteSpace(_username) ? $"{Id}（未填用户名）" : LinkPresentation.Mask(_username);
     public string Subtitle => $"{Id} · 湖南 · {PasswordStatusText}";
 
     public string PasswordStatusText
@@ -758,10 +627,6 @@ public sealed class AccountDraftItem : INotifyPropertyChanged
         }
     }
 
-    public IBrush RowBackground => _isEditing ? ActiveBg : NormalBg;
-    public IBrush RowBorderBrush => _isEditing ? ActiveBorder : NormalBorder;
-    public IBrush SelectedBadgeBackground => SelectedBadgeBg;
-    public IBrush SelectedBadgeForeground => SelectedBadgeFg;
 
     public AccountDraftItem(string id)
     {
@@ -816,6 +681,9 @@ public sealed class ApiErrorDto
 {
     [JsonPropertyName("error")]
     public string? Error { get; set; }
+
+    [JsonPropertyName("detail")]
+    public string? Detail { get; set; }
 
     [JsonPropertyName("message")]
     public string? Message { get; set; }

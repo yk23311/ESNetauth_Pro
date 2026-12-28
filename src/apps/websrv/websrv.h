@@ -26,6 +26,7 @@ typedef enum {
 typedef struct {
     na_http_server_t* server;
     const char* config_path;
+    const char* api_token;
     char* session_path;
     void* session_owner;
     struct na_config saved;
@@ -57,6 +58,8 @@ typedef struct {
     size_t saved_len;
     struct na_proxy* proxy;
     struct na_wifi* wifi;
+    struct na_links* links;
+    bool use_links;
     /* Optional secondary-link selector override (NULL uses Win32 adapter selection). */
     bool (*wifi_select_link)(void* ctx, const char* advertised_ipv4, na_link_t* out);
     void* wifi_link_ctx;
@@ -81,6 +84,8 @@ typedef struct {
     char shutdown_main_error[256];
     char shutdown_secondary_error[256];
     char shutdown_message[300];
+    bool shutdown_started;
+    bool cancel_after_shutdown;
     bool exit_after_shutdown;
     bool exit_requested;
     uint64_t exit_deadline_ms;

@@ -31,6 +31,9 @@ public final class NativeClient {
     /** 提供由 Java/Kotlin 侧采集的默认链路信息；缺失项可传空串或 0，供原生层记录具体缺失原因。 */
     public static native void setLinkInfo(String ipv4, String gateway, String mac, int ifindex, String ifname);
 
+    /** 仅在临时配置上运行核心校验。成功返回 null，失败返回校验说明。 */
+    public static native String validateConfig(String stagedPath);
+
     /** 创建引擎；configPath、logDir 必须是绝对路径。失败返回 0。 */
     public static native long create(String configPath, String logDir, String probeUrl);
 

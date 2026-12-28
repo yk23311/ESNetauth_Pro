@@ -1,8 +1,6 @@
 using Avalonia.Controls;
 using Avalonia.Interactivity;
-using Avalonia.Media;
 using Avalonia.Threading;
-using ESNetauthPro.Gui.Services;
 
 namespace ESNetauthPro.Gui.Views;
 
@@ -13,11 +11,8 @@ public enum ShutdownDialogResult
     Cancel
 }
 
-public partial class ShutdownProgressDialog : Window
+public partial class ShutdownProgressDialog : DialogWindow
 {
-    private static readonly IBrush ErrorFg = new SolidColorBrush(Color.Parse("#B91C1C"));
-    private static readonly IBrush NormalFg = new SolidColorBrush(Color.Parse("#374151"));
-
     private readonly Func<Action<string>, Task<(bool Ok, string Message)>> _runCleanup;
     private bool _isBusy;
     private ShutdownDialogResult _result = ShutdownDialogResult.Cancel;
@@ -27,11 +22,11 @@ public partial class ShutdownProgressDialog : Window
     {
     }
 
-    public ShutdownProgressDialog(Func<Action<string>, Task<(bool Ok, string Message)>> runCleanup)
+    public ShutdownProgressDialog(Func<Action<string>, Task<(bool Ok, string Message)>> runCleanup, bool updating = false)
     {
         InitializeComponent();
-        Icon = AppIconFactory.CreateIcon();
         _runCleanup = runCleanup;
+        if (updating) BtnForceExit.Content = "放弃更新并退出";
         Opened += async (_, _) => await ExecuteCleanupAsync();
         Closing += (_, e) =>
         {
@@ -49,6 +44,7 @@ public partial class ShutdownProgressDialog : Window
         }
         else
         {
+            ShowInTaskbar = true;
             WindowStartupLocation = WindowStartupLocation.CenterScreen;
             var tcs = new TaskCompletionSource();
             Closed += (_, _) => tcs.TrySetResult();
@@ -61,10 +57,10 @@ public partial class ShutdownProgressDialog : Window
     private async Task ExecuteCleanupAsync()
     {
         _isBusy = true;
-        BtnTitleClose.IsEnabled = false;
+        TitleBar.CanClose = false;
         TitleText.Text = "正在执行退出保护…";
-        DetailText.Foreground = NormalFg;
-        DetailText.Text = "正在关闭系统代理、TUN 虚拟网卡、代理内核并注销主/副会话…";
+        DetailText.Classes.Set("problem", false);
+        DetailText.Text = "正在关闭系统代理、TUN 虚拟网卡、代理内核并注销各网卡会话…";
         BusyBar.IsVisible = true;
         ActionPanel.IsVisible = false;
 
@@ -84,25 +80,25 @@ public partial class ShutdownProgressDialog : Window
             }
 
             TitleText.Text = "部分退出注销未确认";
-            DetailText.Foreground = ErrorFg;
+            DetailText.Classes.Set("problem", true);
             DetailText.Text = string.IsNullOrWhiteSpace(message)
-                ? "校园网会话注销未收到门户确认，您可以重试或选择仍要退出。"
-                : $"{message}\n代理和内核已尝试关闭，您可以重试注销或选择“仍要退出”。";
+                ? $"校园网会话注销未收到门户确认，您可以重试或选择“{BtnForceExit.Content}”。"
+                : $"{message}\n代理和内核已尝试关闭，您可以重试注销或选择“{BtnForceExit.Content}”。";
             BusyBar.IsVisible = false;
             ActionPanel.IsVisible = true;
         }
         catch (Exception ex)
         {
             TitleText.Text = "安全退出遇到错误";
-            DetailText.Foreground = ErrorFg;
-            DetailText.Text = $"清理过程异常：{ex.Message}\n您可以重试或选择“仍要退出”。";
+            DetailText.Classes.Set("problem", true);
+            DetailText.Text = $"清理过程异常：{ex.Message}\n您可以重试或选择“{BtnForceExit.Content}”。";
             BusyBar.IsVisible = false;
             ActionPanel.IsVisible = true;
         }
         finally
         {
             _isBusy = false;
-            BtnTitleClose.IsEnabled = true;
+            TitleBar.CanClose = true;
         }
     }
 

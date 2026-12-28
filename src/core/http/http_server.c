@@ -21,6 +21,7 @@ struct connection {
     na_http_request_in_t request;
     char* body;
     size_t body_received;
+    bool handling;
     char out_header[256];
     size_t out_len;
     size_t sent;
@@ -227,7 +228,9 @@ static void dispatch(na_http_server_t* s, struct connection* c, uint64_t now)
         if (strcmp(route->path, c->request.path) != 0) continue;
         known_path = true;
         if (strcmp(route->method, c->request.method) != 0) continue;
+        c->handling = true;
         route->handler(&c->request, &c->reply, route->ctx);
+        c->handling = false;
         prepare_reply(c, now);
         return;
     }
@@ -314,6 +317,7 @@ static unsigned parse_head(struct connection* c, size_t end)
         while (length > 0 && (text[length - 1] == ' ' || text[length - 1] == '\t')) text[--length] = '\0';
         const char** singleton = NULL;
         if (same_header(line, "host")) singleton = &c->request.host;
+        else if (same_header(line, "x-esnetauth-token")) singleton = &c->request.api_token;
         else if (same_header(line, "origin")) singleton = &c->request.origin;
         else if (same_header(line, "content-type")) singleton = &c->request.content_type;
         if (singleton != NULL) {
@@ -420,6 +424,7 @@ void na_http_server_poll(na_http_server_t* s)
     const uint64_t now = na_pf_monotonic_ms();
     for (size_t i = 0; i < HTTP_CLIENTS; ++i) {
         struct connection* c = &s->clients[i];
+        if (c->handling) continue;
         if (c->socket != NA_INVALID_SOCKET && now >= c->deadline) close_client(c);
         if (c->socket == NA_INVALID_SOCKET) {
             c->socket = accept_loopback(s);

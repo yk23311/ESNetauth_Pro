@@ -3,8 +3,8 @@ using System.Runtime.InteropServices;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Interactivity;
-using Avalonia.Media;
 using Avalonia.Threading;
+using Avalonia.Styling;
 using ESNetauthPro.Gui.Models;
 using ESNetauthPro.Gui.Services;
 using ESNetauthPro.Gui.Views;
@@ -13,10 +13,6 @@ namespace ESNetauthPro.Gui;
 
 public partial class MainWindow : Window
 {
-    private static readonly IBrush GreenDot = new SolidColorBrush(Color.Parse("#16A34A"));
-    private static readonly IBrush AmberDot = new SolidColorBrush(Color.Parse("#D97706"));
-    private static readonly IBrush RedDot = new SolidColorBrush(Color.Parse("#DC2626"));
-
     private const int PollTimeoutThreshold = 3;
 
     private readonly ApiClient _api = new();
@@ -38,6 +34,9 @@ public partial class MainWindow : Window
     private bool _isApplyingUpdate;
     private bool _hostStartFailed;
     private bool _isStartingCore;
+    private bool _shutdownCancelPending;
+    private bool _retryingShutdownCancel;
+    private bool _startupReported;
 
     public bool IsExitCompleted { get; private set; }
 
@@ -47,12 +46,21 @@ public partial class MainWindow : Window
         Icon = AppIconFactory.CreateIcon();
 
         _api.PortChanged += port =>
-            Dispatcher.UIThread.Post(() => SidebarApiEndpointText.Text = $"127.0.0.1:{port}");
-        SidebarApiEndpointText.Text = $"127.0.0.1:{_api.CurrentPort}";
+            Dispatcher.UIThread.Post(() =>
+            {
+                if (!_hostStartFailed && !_shutdownCancelPending && !_isExiting)
+                    SidebarApiEndpointText.Text = $"127.0.0.1:{port}";
+            });
+        SidebarApiEndpointText.Text = "等待核心服务";
 
+        UpdateThemeButton();
         OverviewPage.Initialize(_api, ForceRefreshStatusAsync, MarkUserMutation, _cts.Token, RetryStartCoreAsync);
+        SettingsPage.ConfigLoaded += OverviewPage.UpdateConfig;
+        OverviewPage.ChangeAutoAuth = SettingsPage.ChangeAutoAuthAsync;
+        OverviewPage.OpenAdapters = () => { SelectTab(3); SettingsPage.OpenAdapters(); };
         ProxyPage.Initialize(_api, ForceRefreshStatusAsync, ForceRefreshNodesAsync, MarkUserMutation, _cts.Token);
         LogsPage.Initialize(_api, _cts.Token);
+        SetHostControlsEnabled(false);
         SettingsPage.Initialize(_api, ForceRefreshStatusAsync, MarkUserMutation, _cts.Token, RequestUpdateRestartExitAsync);
 
         _pollTimer = new DispatcherTimer
@@ -79,6 +87,15 @@ public partial class MainWindow : Window
         Closing += OnWindowClosing;
         Closed += OnWindowClosed;
         UpdateWindowStateChrome();
+    }
+
+    private void SetHostControlsEnabled(bool available)
+    {
+        OverviewPage.SetCommandsEnabled(available);
+        ProxyPage.IsEnabled = LogsPage.IsEnabled = available;
+        SettingsPage.SetHostAvailable(available);
+        if (!available) SidebarApiEndpointText.Text = "核心服务不可用";
+        else SidebarApiEndpointText.Text = $"127.0.0.1:{_api.CurrentPort}";
     }
 
     public void StartBackgroundInitialization()
@@ -277,7 +294,7 @@ public partial class MainWindow : Window
                         var postNote = string.IsNullOrWhiteSpace(applyResult.PostApplyWarning)
                             ? string.Empty
                             : $"\n收尾阶段告警：{applyResult.PostApplyWarning}";
-                        ShowUpdateRestartWarning(
+                        await ShowUpdateRestartWarningAsync(
                             $"程序文件已成功更新至 v{prepared.Version}（共替换 {applyResult.ReplacedFiles.Count} 个文件），\n" +
                             $"但自动重启辅助进程启动失败：{UpdateService.FormatExceptionForUi(ex)}{postNote}\n\n" +
                             "详细诊断日志已写入程序目录下的 update-trace.log。\n" +
@@ -293,7 +310,14 @@ public partial class MainWindow : Window
             },
             onShutdownCancelled: () => UpdateService.CleanupWorkDirectory(prepared.WorkDir));
 
-        if (!exited && applyError is not null && !CoreServiceLauncher.IsHostRunning)
+        if (!exited)
+        {
+            UpdateService.CleanupWorkDirectory(prepared.WorkDir);
+            if (applyError is null && _hostStartFailed)
+                applyError = "核心服务停止未确认，已中止更新，程序文件保持原样。";
+        }
+
+        if (!exited && applyError is not null && !_hostStartFailed && !CoreServiceLauncher.IsHostRunning)
         {
             // Host was stopped before apply failed & rolled back; trigger core recovery in UI
             EnterHostStartFailedState("更新文件替换失败，核心服务已停止，请点击「重新启动核心服务」。");
@@ -302,8 +326,21 @@ public partial class MainWindow : Window
         return (exited, applyError);
     }
 
-    private static void ShowUpdateRestartWarning(string message)
+    private async Task ShowUpdateRestartWarningAsync(string message)
     {
+        try
+        {
+            if (IsVisible && WindowState != WindowState.Minimized)
+            {
+                await ConfirmDialog.UpdateNotice(message).ShowDialog<bool>(this);
+                return;
+            }
+        }
+        catch
+        {
+            // The update may have already replaced the UI files. Keep a native fallback.
+        }
+
         if (!OperatingSystem.IsWindows())
             return;
         try
@@ -326,11 +363,12 @@ public partial class MainWindow : Window
         Func<Task<bool>>? onBeforeCompleteShutdownAsync = null,
         Action? onShutdownCancelled = null)
     {
-        if (_isExiting)
+        if (_isExiting || (_isStartingCore && onBeforeCompleteShutdownAsync is not null))
             return false;
 
         _isExiting = true;
         _pollTimer.Stop();
+        SetHostControlsEnabled(false);
 
         if (!CoreServiceLauncher.IsHostRunning && _hostStartFailed)
         {
@@ -338,6 +376,8 @@ public partial class MainWindow : Window
             {
                 if (onBeforeCompleteShutdownAsync is not null)
                 {
+                    if (!await CoreServiceLauncher.StopAsync(TimeSpan.FromSeconds(5)))
+                        return false;
                     var proceed = await onBeforeCompleteShutdownAsync();
                     if (!proceed)
                         return false;
@@ -386,7 +426,7 @@ public partial class MainWindow : Window
                         }
 
                         reportProgress(string.IsNullOrWhiteSpace(st.Message)
-                            ? "正在关闭系统代理、TUN、代理内核并注销主/副会话…"
+                            ? "正在关闭系统代理、TUN、代理内核并注销各网卡会话…"
                             : st.Message);
                     }
                     catch (Exception ex)
@@ -398,25 +438,25 @@ public partial class MainWindow : Window
                 }
 
                 return (false, "等待注销结果超时（20 秒）");
-            });
+            }, updating: onBeforeCompleteShutdownAsync is not null);
 
             var result = await dialog.RunAsync(IsVisible ? this : null);
 
             if (result == ShutdownDialogResult.Cancel)
             {
                 onShutdownCancelled?.Invoke();
-                try
-                {
-                    await _api.PostShutdownAsync(cancel: true, timeout: TimeSpan.FromSeconds(3));
-                }
-                catch
-                {
-                    // Ignore cancel failures
-                }
-
+                _shutdownCancelPending = true;
+                await RetryShutdownCancelAsync();
                 if (!_cts.IsCancellationRequested)
                     _pollTimer.Start();
                 return false;
+            }
+
+            if (result == ShutdownDialogResult.ForceExit && onBeforeCompleteShutdownAsync is not null)
+            {
+                // A forced exit never implies permission to replace files during an incomplete cleanup.
+                onShutdownCancelled?.Invoke();
+                onBeforeCompleteShutdownAsync = null;
             }
 
             // User confirmed exit (either clean completion or "Force Exit")
@@ -429,14 +469,11 @@ public partial class MainWindow : Window
                 // Backend may already be stopping or unreachable
             }
 
-            // Stop the in-process native host thread cleanly before applying updates / shutting down GUI
-            try
+            var stopped = await CoreServiceLauncher.StopAsync(TimeSpan.FromSeconds(5));
+            if (onBeforeCompleteShutdownAsync is not null && (!stopped || CoreServiceLauncher.IsHostRunning))
             {
-                await CoreServiceLauncher.StopAsync(TimeSpan.FromSeconds(5));
-            }
-            catch
-            {
-                // Bounded wait so GUI can still exit cleanly
+                EnterHostStartFailedState("停止核心服务超时，已中止更新。请稍后重新启动核心服务。");
+                return false;
             }
 
             if (onBeforeCompleteShutdownAsync is not null)
@@ -465,6 +502,33 @@ public partial class MainWindow : Window
                     _pollTimer.Start();
             }
         }
+    }
+
+    private async Task RetryShutdownCancelAsync()
+    {
+        if (_retryingShutdownCancel || !_shutdownCancelPending) return;
+        _retryingShutdownCancel = true;
+        try
+        {
+            SetConnectionIndicator(null, "正在取消退出", "正在等待核心结束清理，确认后恢复操作…");
+            var status = await _api.PostShutdownAsync(cancel: true, timeout: TimeSpan.FromSeconds(3), ct: _cts.Token);
+            if (!string.Equals(status.State, "idle", StringComparison.OrdinalIgnoreCase) || status.ExitRequested)
+                return;
+
+            if (_cts.IsCancellationRequested || _hostStartFailed) return;
+            _shutdownCancelPending = false;
+            SetHostControlsEnabled(true);
+            SetConnectionIndicator(true, "核心服务已连接", "已取消退出，可以继续操作。");
+            OverviewPage.ShowFeedback(status.MainLogoutOk
+                ? "已取消退出，注销已确认。如需联网请重新连接。"
+                : $"已取消退出，部分线路注销未确认。{status.Message}", !status.MainLogoutOk);
+        }
+        catch (OperationCanceledException) when (_cts.IsCancellationRequested) { }
+        catch (Exception ex)
+        {
+            SetConnectionIndicator(false, "取消退出未确认", $"正在重试取消退出… {ex.Message}");
+        }
+        finally { _retryingShutdownCancel = false; }
     }
 
     private async Task CompleteHostRequestedExitAsync()
@@ -581,6 +645,8 @@ public partial class MainWindow : Window
             return;
 
         _isStartingCore = true;
+        _shutdownCancelPending = false;
+        SetHostControlsEnabled(false);
         _hostStartFailed = false;
         _pollTimer.Stop();
         OverviewPage.SetRetryCoreState(visible: false, enabled: false);
@@ -604,6 +670,7 @@ public partial class MainWindow : Window
             if (launch.Connected && launch.SysStatus is not null)
             {
                 _hostStartFailed = false;
+                SetHostControlsEnabled(true);
                 OverviewPage.SetRetryCoreState(visible: false);
                 OverviewPage.ShowFeedback(string.Empty, false);
 
@@ -619,7 +686,14 @@ public partial class MainWindow : Window
                 await SettingsPage.RefreshAsync();
 
                 if (!_cts.IsCancellationRequested && !_isExiting && !_hostStartFailed)
+                {
                     _pollTimer.Start();
+                    if (!_startupReported && CoreServiceLauncher.IsHostRunning)
+                    {
+                        _startupReported = true;
+                        UpdateService.SignalReady(Environment.GetCommandLineArgs());
+                    }
+                }
             }
             else
             {
@@ -644,6 +718,7 @@ public partial class MainWindow : Window
     private void EnterHostStartFailedState(string message)
     {
         _hostStartFailed = true;
+        SetHostControlsEnabled(false);
         _pollTimer.Stop();
         SetConnectionIndicator(false, "启动失败", message);
         OverviewPage.ShowFeedback(message, true);
@@ -677,6 +752,11 @@ public partial class MainWindow : Window
             return;
         }
 
+        if (_shutdownCancelPending)
+        {
+            await RetryShutdownCancelAsync();
+            return;
+        }
         _pollTickCount++;
         await PollStatusOnceAsync(force: false);
 
@@ -725,12 +805,9 @@ public partial class MainWindow : Window
             OverviewPage.UpdateSysStatus(sys);
             SetConnectionIndicator(true, "核心服务已连接", "核心服务已连接");
 
-            var authTask = TryAsync(() => _api.GetAuthStatusAsync(ct));
-            var wifiTask = TryAsync(() => _api.GetWifiStatusAsync(ct));
+            var linksTask = TryAsync(() => _api.GetLinksAsync(ct));
             var proxyTask = TryAsync(() => _api.GetProxyStatusAsync(ct));
-            var sessionsTask = TryAsync(() => _api.GetSessionsConfigAsync(ct));
-
-            await Task.WhenAll(authTask, wifiTask, proxyTask, sessionsTask);
+            await Task.WhenAll(linksTask, proxyTask);
 
             if (ct.IsCancellationRequested)
                 return;
@@ -739,20 +816,9 @@ public partial class MainWindow : Window
             if (Volatile.Read(ref _stateVersion) != startVersion)
                 return;
 
-            if (sessionsTask.Result is not null)
-            {
-                OverviewPage.UpdateSessionsConfig(sessionsTask.Result);
-                ProxyPage.UpdateSessionsConfig(sessionsTask.Result);
-            }
-
-            if (authTask.Result is not null)
-                OverviewPage.UpdateAuthStatus(authTask.Result);
-
-            if (wifiTask.Result is not null)
-            {
-                OverviewPage.UpdateWifiStatus(wifiTask.Result);
-                ProxyPage.UpdateWifiStatus(wifiTask.Result);
-            }
+            OverviewPage.UpdateLinks(linksTask.Result);
+            SettingsPage.UpdateLinks(linksTask.Result);
+            OverviewPage.UpdateProxy(proxyTask.Result);
 
             if (proxyTask.Result is not null)
             {
@@ -866,18 +932,40 @@ public partial class MainWindow : Window
 
     private void SetConnectionIndicator(bool? connected, string titleText, string overviewText)
     {
-        TitleStatusText.Text = titleText;
-        TitleStatusDot.Fill = connected switch
-        {
-            true => GreenDot,
-            false => RedDot,
-            null => AmberDot
-        };
+        TitleStatusText.Text = connected == true ? "核心运行中" : titleText;
+        ToolTip.SetTip(TitleStatusText, overviewText);
+        TitleStatusDot.Classes.Set("online", connected == true);
+        TitleStatusDot.Classes.Set("failed", connected == false);
         OverviewPage.SetServiceConnection(connected, overviewText);
+    }
+
+    private void UpdateThemeButton()
+    {
+        var dark = Application.Current?.RequestedThemeVariant == ThemeVariant.Dark;
+        ThemeLabel.Text = dark ? "浅色模式" : "深色模式";
+        Sun.IsVisible = dark;
+        Moon.IsVisible = !dark;
+    }
+
+    private void OnThemeClick(object? sender, RoutedEventArgs e)
+    {
+        if (Application.Current is not { } app) return;
+        var settings = GuiSettingsService.Load();
+        settings.DarkMode = app.RequestedThemeVariant != ThemeVariant.Dark;
+        if (!GuiSettingsService.Save(settings, out var error))
+        {
+            ThemeError.Text = $"外观保存失败，{error}";
+            ThemeError.IsVisible = true;
+            return;
+        }
+        ThemeError.IsVisible = false;
+        app.RequestedThemeVariant = settings.DarkMode ? ThemeVariant.Dark : ThemeVariant.Light;
+        UpdateThemeButton();
     }
 
     private void SelectTab(int index)
     {
+        PageTitle.Text = index switch { 1 => "代理管理", 2 => "运行日志", 3 => "系统设置", _ => "网络概览" };
         OverviewPage.IsVisible = index == 0;
         ProxyPage.IsVisible = index == 1;
         LogsPage.IsVisible = index == 2;
@@ -904,7 +992,7 @@ public partial class MainWindow : Window
     private async void OnNavLogsClick(object? sender, RoutedEventArgs e)
     {
         SelectTab(2);
-        await LogsPage.RefreshAsync();
+        if (LogsPage.IsEnabled) await LogsPage.RefreshAsync();
     }
 
     private async void OnNavSettingsClick(object? sender, RoutedEventArgs e)

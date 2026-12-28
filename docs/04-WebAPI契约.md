@@ -1,4 +1,4 @@
-# 本机 HTTP API 契约（P3 必须逐字段兼容）
+# 本机 HTTP API 契约 · Windows 3.0.1
 
 桌面 GUI 客户端调用以下 `/api/*` 接口（旧版 `portal/` WebUI 已移除）。
 
@@ -6,11 +6,13 @@
 
 Web 服务在同一端口监听 IPv4 回环 127.0.0.1 和 IPv6 回环 ::1。IPv6 绑定失败时继续提供 IPv4 服务。`web_external_acc` 仅在监听器绑定到非回环地址时放宽来源校验。当前版本仅绑定回环地址，开启此项后仍执行以下校验。
 
+- 从 2.3.0 起，所有 `/api/*` 调用须带当前实例的 `X-ESNetauth-Token`。宿主就绪后，GUI 读取 `esnetauth_host_port()` 和 `esnetauth_host_token()`。每次重启都会重新生成令牌，重复令牌头返回 400，缺失或不匹配返回 403。`GET /health` 仅用于回环自检，返回空对象。
+- 测试用独立 Web 进程将令牌存入仅当前用户可读的 `<配置文件>.api-token`，正常退出时删除。产品内嵌宿主仅通过进程内接口提供令牌。
 - HTTP/1.1 要求恰好一个非空 `Host`。重复的 `Host`、`Origin`、`Content-Type` 或 `Content-Length` 返回 400。标头值两端的空格和制表符会被移除。
 - 所有 HTTP 请求（包括 `/api/*` 与未注册路径）均要求 `Host` 为 `127.0.0.1`、`localhost`（大小写不敏感）或代表 IPv6 回环的括号字面量（如 `[::1]`），可带 1–65535 的数字端口。HTTP/1.0 缺少 `Host` 时也会被业务校验拒绝。
 - 有 `Origin` 时，其值必须是 `http://` 加请求 `Host` 的同一主机和端口，省略端口按 80 处理。`localhost:8888` 与 `127.0.0.1:8888` 是不同来源。
 - POST 路由要求媒体类型为 `application/json`，类型名大小写不敏感，可带参数，如 `application/json; charset=utf-8`。
-- 业务校验失败返回 `403 {"error":"forbidden"}`。本机回环接口无额外登录或配对流程。
+- 业务校验失败返回 `403 {"error":"forbidden"}`。
 
 ## 枚举
 
@@ -98,67 +100,65 @@ Web 服务在同一端口监听 IPv4 回环 127.0.0.1 和 IPv6 回环 ::1。IPv6
 
 两种请求均返回 200 和修订号加一的新投影。请求体不是有效 JSON 对象时返回 400，配置字段无效或磁盘配置无法解析时返回 422。修订号不匹配、已达上限，或本次加载后磁盘内容发生变化时返回 409。序列化或文件写入失败时返回 500。保存后调用应用接口可更新运行设置。
 
+Windows 保存账号密码时使用当前用户的 DPAPI，首次加载旧配置自动迁移，修订号不变。磁盘字段 `password_dpapi` 不进入 API 投影。配置、备份及暂存文件使用私有权限。门户仅支持 IPv4 地址和可解析为 IPv4 的主机名。
+
 ## POST /api/applyConfigs
 
-发送 `{"apply":true}`。204 表示已接受应用请求，应用操作由后续服务循环执行。请求体缺少 `apply: true` 时返回 400，已有操作排队或新端口无法绑定时返回 409，磁盘配置无效时返回 422。端口更改生效后使用新地址访问。
+发送 `{"apply":true}`。204 表示已接受应用请求，应用操作由后续服务循环执行。请求体缺少 `apply: true` 时返回 400，已有操作排队或新端口无法绑定时返回 409，磁盘配置无效时返回 422。端口更改生效后使用宿主报告的新地址访问。保存时若网卡仍占用要改名、删除或替换的账号，返回 409，请先断开对应认证或调整分配。修改密码后只重建引用该账号的会话。旧会话注销未确认时保留票据，运行设置仍可能是旧版本。`GET /api/status/sys` 中 `apply_pending` 降为假后核对 `active_revision` 是否为目标修订号。`restart_pending` 仍表示存在未应用的更新。
 
-## POST /api/connect、/api/disconnect、/api/restartAuth
+## GET /api/links
 
-声明 JSON 媒体类型并发送 `{}`。分别请求连接、断开并暂停自动重连、重新认证。204 表示命令已接收，可通过状态接口和日志查询结果。已有冲突操作时返回 409。认证停用时，连接或重新认证返回带原因的 409。
+返回网卡配置与实时状态。`revision` 独立于账号配置修订号。`primary_id` 指定主网卡，`show_virtual` 为展示偏好，`weight_mode` 可设为 `auto` 或 `manual`。`pending` 表示仍有配置等待生效，`error` 说明失败或保留原配置的原因。
 
-## GET /api/status/auth
+`links` 含已发现和暂时移除的网卡。按 `id` 标识同一接口，不能用列表位置或显示名代替。`physical`、`present`、`up` 分别表示硬件接口、仍可枚举、具有可用 IPv4。`enabled` 是客户端是否管理这条线路，切换它不会在 Windows 里禁用网卡。`speed_mbps` 来自系统协商速率。`effective_weight` 是本卡当前可供聚合使用的权重，零表示暂不参与，是否启用分流另看代理状态。
+
+| state | 处理方式 |
+| --- | --- |
+| `disabled` / `down` / `idle` | 已停用、无可用地址或等待连接 |
+| `probing` / `authenticating` / `stopping` | 正在探测、认证或注销，等待操作收尾 |
+| `open` | 显示“无需认证”，`online=true`、`no_auth=true`，不占账号名额 |
+| `online` | 校园认证会话可用 |
+| `auth_required` / `conflict` | 需要认证或该账号的同一端正在使用中 |
+| `retry` / `error` | 等待重试或需要处理，读取当卡 `error` |
+
+## POST /api/links
+
+每次使用最近一次 GET 的 `revision`，仅发送需修改的字段。示例假设第一次提交成功后没有其他写入。实际使用时从前一次操作完成后的快照读取新修订号。
 
 ```json
-{
-  "status": true,
-  "reachable": true,
-  "offline": false,
-  "logout_attempted": false,
-  "logout_confirmed": false,
-  "logout_pending": false,
-  "force_logout_pending": false,
-  "force_logout_ok": false,
-  "force_logout_store_delete_failed": false,
-  "probe": "ok",
-  "network": {
-    "internet": "up",
-    "probe": "ok",
-    "stale": false,
-    "configured": true,
-    "service_reachable": true
-  }
-}
+{"revision":4,"id":"card-wifi","mode":"campus","account_id":"A","auth":"mobile","enabled":true,"aggregate":true,"weight_mode":"manual","weight":30}
 ```
 
-- `probe`（同时位于顶层与 `network.probe`）取值：`ok` / `timeout` / `failed` / `stale`
-  - `ok`：最近一次探测收到了有效 HTTP 响应（主探测返回 204/302，或主探测超时/失败后通过内置 IP 直连回退收到任意 HTTP 响应）
-  - `timeout`：最近一次探测超时（主探测超时且全部 IP 直连回退均无响应）
-  - `failed`：最近一次探测连接/解析失败或返回非 204/302（且全部 IP 直连回退均无响应）
-  - `stale`：尚无探测结果或结果已过期（超过 2 倍状态轮询间隔）
-- **IP 直连探测回退**：当非回环主探测（默认 `http://connect.rom.miui.com/generate_204`）返回超时或失败时，客户端会使用相同的物理网卡绑定按顺序尝试 `http://223.5.5.5/`、`http://1.1.1.1/`、`http://119.29.29.29/`（单次超时 `min(3000 ms, 配置超时)`）。回退端点为纯 IP 字面量，不经过 DNS 解析，因此在代理/VPN 的 fake-IP TUN 模式下也能正常工作。回退响应中，只有 `302` 且 `Location` 的主机和端口匹配配置门户时判定为需要认证（`internet="captive"`、`probe="ok"`）并照常解析跳转参数；其他任意收到的 HTTP 状态码（`200`/`204`/`301`/`403`/`404`/`5xx` 或非门户 `302`）均判定为互联网可用（`internet="up"`、`probe="ok"`）；全部回退无响应时保留主探测的 `timeout`/`failed` 结果。
-- `internet` 取值：`up` / `down` / `captive`
-  - `up`：探测新鲜且返回直通（主探测 204 或 IP 直连回退收到非门户 HTTP 响应），**或**引擎处于在线（`status=true`）且会话存活（最近心跳 `KEEP` 在 2 倍心跳间隔内成功，或 `STATE` 在 2 倍状态轮询间隔内返回正常）；单次探测超时不会将存活会话误判为无网/离线
-  - `captive`：仅当探测新鲜且返回需要认证（302，含 IP 直连回退捕获到的配置门户 302）**且**引擎未处于在线状态时返回
-  - `down`：其他情况（包括离线时的探测超时/失败，或 `stale=true`）
-- 前端优先用 `network` 判定联网；缺失时回退到 `/api/status/online` 的状态码。当 `status=true` 且 `internet="up"` 但 `probe` 为 `timeout`/`failed` 时，界面显示“在线（探测超时）”/“在线（探测失败）”而非离线；`probe="stale"` 时保持“状态未知”。
-- `reachable=false` 时前端显示“认证服务不可达”。
-- `force_logout_pending` 表示最近的强制注销已排队、正在执行或在等待重试。`force_logout_ok` 表示门户确认且会话文件已清理。`force_logout_store_delete_failed` 表示门户确认注销后清理本机文件失败。服务接受新请求时重置两个结果字段。
+```json
+{"revision":5,"id":"card-lan","mode":"auto","account_id":"B","auth":"windows","enabled":true,"aggregate":true,"weight":70,"primary_id":"card-lan"}
+```
 
-## GET /api/status/online
+```json
+{"revision":6,"id":"card-usb","mode":"direct","enabled":true,"aggregate":true,"weight":20}
+```
 
-**返回 HTTP 状态码，不带 JSON**：
+- 全局字段 `show_virtual`、`weight_mode` 和 `primary_id` 可单独更新。网卡字段要求 `id`。手动权重为 1–100 的整数，表示新连接的相对比例。自动权重根据协商速率计算，最小 1、最大 100。现有连接不迁移。
+- `auto` 先探测，`campus` 启用时要求分配账号。两者都仅在可信校园门户要求认证时登录。`direct` 清空认证绑定，仅探测网络。`account_id` 可填账号 ID、`@default` 或空串。清空后不会发送登录请求。
+- `auth` 取 `windows` 或 `mobile`（安卓端）。跨网卡按用户名预留，每种端各一份。识别为无需认证的网络不占用名额。重复账号记录无法增加名额。
+- 200 表示已保存。202 表示正等待原会话注销，轮询到 `pending=false` 后检查修订号、实际分配和错误信息。注销失败会保留原分配。400 表示参数错误，404 表示无此网卡，409 表示并发修改、磁盘内容冲突或暂不可写。遇到超时先查询，不自动重放。
+- `links.jsonl` 保存分配、主网卡和展示偏好。旧主、副会话沿用 `session.json`、`session-wifi.json`，后续网卡的票据使用 `session-link-N.json`。这些文件应随用户数据保留。
 
-| 状态码 | 前端含义 |
-| --- | --- |
-| 204 | 互联网正常 |
-| 302 | 需要认证 |
-| 503 | 离线 |
+## POST /api/links/command
+
+示例 `{"id":"card-wifi","command":"connect"}`。命令支持 `connect`、`disconnect`、`reauth`、`force_logout`。202 表示命令已提交，最终状态请读取目标网卡。普通直连支持探测和暂停，无需重新认证或强制注销。原卡失联时保留票据；找回同一网卡、同一 IPv4 与原账号后才能向门户重试。清除过期本地记录不能证明门户已注销。
+
+## 旧版入口
+
+`GET /api/status/auth` 和 `GET /api/status/online` 按主网卡返回兼容状态。后者以 204、302、503 分别表示可用、需认证、暂不可用。`POST /api/connect`、`/api/disconnect`、`/api/restartAuth`、`/api/forceLogout` 映射到主网卡，`/api/wifi/*` 指向旧另一会话。成功投递命令返回 202。`GET /api/sessions/config` 仅供旧版查看迁移时的类型偏好。正式宿主拒绝 `POST /api/sessions/config` 并返回 409，分配请使用 `/api/links`，以免在多张同类网卡之间误切换。
 
 ## GET /api/status/sys
 
 ```json
 {
-  "version": "2.2.0",
+  "version": "3.0.1",
+  "active_revision": 4,
+  "apply_pending": false,
+  "ip_changed": false,
   "uptime_ms": 123456,
   "log_level": 4,
   "log_dir": "logs",
@@ -168,7 +168,7 @@ Web 服务在同一端口监听 IPv4 回环 127.0.0.1 和 IPv6 回环 ::1。IPv6
   "config_corrupt": false,
   "restart_pending": false,
   "account_count": 1,
-  "thread_count": 1,
+  "thread_count": 3,
   "portal_live": "175.12.104.1",
   "portal_live_port": 10001,
   "portal_source": "dhcp",
@@ -177,6 +177,8 @@ Web 服务在同一端口监听 IPv4 回环 127.0.0.1 和 IPv6 回环 ::1。IPv6
   "manual_offline": false
 }
 ```
+
+`ip_changed=true` 表示在用地址变化，原票据不可直接用于新地址。线程数统计宿主服务循环和网卡工作线程。
 
 ## GET /api/logs
 
@@ -192,26 +194,17 @@ Web 服务在同一端口监听 IPv4 回环 127.0.0.1 和 IPv6 回环 ::1。IPv6
 }
 ```
 
+`ip_changed=true` 表示在用地址变化，原票据不可直接用于新地址。线程数统计宿主服务循环和网卡工作线程。
+
 ## GET /api/logs?file=…
 
 文件名仅接受 `netauth.log` 或 `netauth.log.1`，支持百分号编码。成功返回 200 和 `text/plain; charset=utf-8`，正文为原始日志文本。文件不存在、不可读、超过 8 MiB 或参数无效时返回 404。
 
-## POST /api/forceLogout
-
-声明 JSON 媒体类型并发送 `{}`。`202 {"queued":true}` 表示请求已排队。服务每次循环至多尝试一次，最多尝试三次，失败后分别等待 1 秒和 2 秒。等待门户响应期间仍可读取状态。没有会话可注销，或已有强制注销或配置应用在处理时，返回带原因的 409。
-
-服务优先注销内存中的会话。读取磁盘 `session.json` 时，门户主机、端口和账号必须匹配运行配置。服务根据保存的 MAC 和 IPv4 重新查找唯一的当前网卡，并使用查到的接口索引。超过 24 小时的记录仅可通过手动强制注销重试。无法唯一确认网卡时保留文件并跳过发送。门户确认注销后暂停自动重连。结果见 `/api/status/auth` 和日志。`session.json` 含有门户票据，请勿分享。
-
-## GET / POST /api/sessions/config
-
-会话分配持久化在配置目录的 `sessions.json`（默认 `main_nic="ethernet"`，`auth.ethernet="windows"`，`auth.wifi="mobile"`）。
-
-- `GET /api/sessions/config` 返回当前主/副网卡与认证方式、`reinit_pending` 及 `last_error`。
-- `POST /api/sessions/config` 接收 `{main_nic?, auth?:{ethernet?, wifi?}, changed_nic?}`。若两张网卡认证方式相同，服务端自动交换另一张网卡并在响应中返回 `swapped: true` 与 `swap_message`；配置变更后异步尽力注销旧的主/副会话并用新网卡和通道重新初始化，仅在 `enabled=true && auto_auth=true` 时自动触发重新认证（否则仅完成重新初始化，需手动连接；若代理内核运行中同时重启以刷新主会话腿）。
-
 ## POST /api/shutdown 与 GET /api/shutdown/status
 
-- `POST /api/shutdown` 接收 `{exit?: bool, cancel?: bool}`。执行关闭保护顺序：1) 关闭并恢复系统代理；2) 关闭 TUN 虚拟网卡；3) 停止 mihomo；4) 尽力注销主会话与副会话。返回 `202` 后通过 `GET /api/shutdown/status` 轮询进度与 `ok` / 错误明细；确认退出时再发送 `{"exit": true}` 通知服务进程退出（或在未确认退出前发送 `{"cancel": true}` 取消）。
+- `POST /api/shutdown` 接收 `{exit?: bool, cancel?: bool}`。执行关闭保护顺序：1) 关闭并恢复系统代理；2) 关闭 TUN 虚拟网卡；3) 停止 mihomo；4) 并行注销所有网卡会话。返回 `202` 后通过 `GET /api/shutdown/status` 轮询进度与 `ok` / 错误明细；确认退出时再发送 `{"exit": true}` 通知服务进程退出（或在未确认退出前发送 `{"cancel": true}` 取消）。
+
+- 清理尚未开始时取消会立即返回 `idle`。进行中的注销会先安全收尾，取消请求返回 202，随后回到 `idle`。所有网卡的注销结果汇总在 main_logout_ok 和 main_logout_error。重试使用原卡、原账号与原地址，不发起新登录。确认进入 idle 前不要提交新连接。取消不撤销已完成的注销。已确认退出后再取消返回 409。
 
 ## GET /api/proxy/status 与 POST /api/proxy/settings（按进程直连与自定义分流规则）
 
@@ -225,7 +218,9 @@ Web 服务在同一端口监听 IPv4 回环 127.0.0.1 和 IPv6 回环 ::1。IPv6
 - **校验与转义安全**：格式非法、含控制字符、括号不匹配、第四段非 `no-resolve`/`src`、目标无效或在当前开关模式下不可用、以及位于 `MATCH` 之后的行均记录 `WARN` 日志并跳过（单文件最多读取 4096 条规则、单行最长 1024 字节）。所有写入 `proxy-mihomo.yaml` 的自定义规则均采用 YAML 单引号转义（`'` 转为 `''`），避免注入或语法破坏。
 - **无硬编码兜底**：代码中不再写死私网/本机直连规则与 TUN `100.64.0.0/10` 规则，均移至随包模板 `packaging/rules.txt`。当配置目录缺失 `rules.txt` 时不注入任何内置自定义规则，仅保留配置派生的门户 IP 直连与末尾自动 `MATCH` 兜底。
 
-- `GET /api/proxy/status` 返回代理运行态及配置，包含字符串数组 `bypass_processes`（来自 `bypass_processes.txt`）。
+- `GET /api/proxy/status` 返回运行态、配置和 `bypass_processes`。订阅地址只显示 `subscription_configured` 和 `subscription_host`，兼容字段 `subscription_url` 始终为空。实际状态看 `mode_now`、`tun_now` 和 `system_proxy_now`，发出命令后应检查 `api_ready`。
+- `POST /api/proxy/tun` 和 `POST /api/proxy/system_proxy` 仅接收带布尔字段 `enabled` 的 JSON 对象。缺少字段、类型错误、空请求或解析失败均返回 400，保留当前状态。仅当代理内核就绪时才能启用。
+- 系统代理开启前先保存旧的 `ProxyEnable` 与 `ProxyServer`，区分原值为空和注册表项不存在。保留 Windows 原有例外列表。启动时若检测到上次未清理的快照，先恢复再尝试启动代理。若其他程序已经更改服务器地址，客户端保留外部修改。
 - `POST /api/proxy/settings` 接收 `{link_aggregation?: bool, network_proxy?: bool, mode?: "rule"|"global"|"direct", bypass_processes?: string[]}`：
   - `bypass_processes` 省略时保留现有列表；传入后经校验写回 `bypass_processes.txt`（传入 `[]` 可清空）。
   - 校验规则：必须是字符串数组，每项自动去除首尾空白、去空、按大小写不敏感去重；最多 64 项、每项最长 128 字符，禁止逗号 `,`、路径分隔符 `/` `\`、控制字符、以 `#` 开头以及纯通配项（如 `*`、`?`、`?*`）；非法输入返回 `400`。加载文件时遇到损坏或非法条目记录 `WARN` 日志并跳过。
@@ -233,13 +228,25 @@ Web 服务在同一端口监听 IPv4 回环 127.0.0.1 和 IPv6 回环 ::1。IPv6
 - 规则生成顺序与生效边界：
   - 生成的 `proxy-mihomo.yaml` 显式写入 `find-process-mode: strict`，`rules:` 严格按以下顺序组装：
     1. **按进程直连规则**（来自 `bypass_processes.txt`，仅 `network_proxy=true` 时生成）：`PROCESS-NAME,<name>,DIRECT`（含 `*` 或 `?` 时为 `PROCESS-NAME-WILDCARD,<name>,DIRECT`）。
-    2. **门户 IP 直连规则**（配置派生，当 `portal` 非空时自动生成）：`IP-CIDR,<portal>/32,DIRECT,no-resolve`。
+    2. **门户直连规则**按 `portal` 类型生成。IPv4 用 `IP-CIDR,<address>/32,DIRECT,no-resolve`，域名用 `DOMAIN,<host>,DIRECT`。代理规则生成器可识别 IPv6 单地址，但门户配置仍受认证链路支持范围限制。应用新门户后，运行中的内核会重载配置。
     3. **自定义分流规则**（来自配置目录 `rules.txt`，文件存在且校验通过的行按顺序写入）。
     4. **订阅规则**（仅 `network_proxy=true`、订阅文件存在 `rules:` 且前序未出现 `MATCH` 时动态写入；目标自动改写：`DIRECT` → `link_aggregation ? "dual-direct" : "DIRECT"`，`REJECT`/`REJECT-DROP`/`PASS` 保留，其余目标 → `proxy-select`）。
     5. **自动兜底 `MATCH`**（若前序未输出 `MATCH` 则自动追加在最后：`network_proxy=true` → `MATCH,proxy-select`；仅 `link_aggregation=true` → `MATCH,dual-direct`；其余 → `MATCH,DIRECT`）。
   - `mode: "global"` 下 mihomo 直接走 `GLOBAL`、跳过全部 `rules:`，按进程直连与自定义分流规则均**不生效**。
   - 进程识别依赖操作系统查询进程路径权限（管理员 / TUN 模式已满足）；非管理员系统代理模式下若目标进程为高权限/系统服务，或高频短连接在查表前已关闭导致识别失败，规则不命中并静默回落到后续规则 / `MATCH`。
   - `network_proxy=false` 时不生成按进程直连规则和订阅规则，但仍应用门户 IP 直连、`rules.txt`（自动跳过依赖 `proxy-select`/`proxy-auto` 的行）以及末尾 `MATCH`（`link_aggregation=true` 时为 `MATCH,dual-direct`，否则 `MATCH,DIRECT`）。
+
+## 订阅与测速任务
+
+Windows 在 `proxy.json` 中用当前用户的 DPAPI 保护 `subscription_url_dpapi` 和 `secret_dpapi`。无法解密时保留原文件，需在原 Windows 用户环境处理。内核读取的 `proxy-mihomo.yaml` 仍含运行所需的明文控制密钥。该文件、节点文件、订阅缓存和事务恢复文件均使用私有文件权限，不应分享或加入版本控制。
+
+保存订阅、刷新和测速通过后台线程执行网络请求。每次仅接受一个任务。提交成功返回 202 和 `job_id`，结果及取消方式见 [GUI 接口文档](12-GUI-API.md)。下载上限 4 MiB。下载中断、超时、超限或规则校验失败均不替换现有订阅。写入或重启失败会回滚文件并尝试重启原内核，仍无法启动时恢复系统代理。
+
+本地控制器的同步请求按单个请求共用 2 秒预算。异步任务超时或取消时，服务立即停止接收其结果，尚在等待网络调用返回的线程会占用后台任务名额直至释放。
+
+订阅的 `rules` 支持顶层块列表。列表项可与键同列或统一缩进，支持整行注释、行尾注释、单引号和 JSON 兼容的双引号字符串。非空行内数组、多行标量、无法解析的引号和重复的 `rules` 键会导致更新被拒绝。遇到依赖外部规则库的 `RULE-SET`、`SUB-RULE` 或未知规则时拒绝更新，保留旧文件。首条 `MATCH` 或 `FINAL` 终止后续订阅规则。
+
+新增或导入节点需要提供 `mihomo_validate_provider` 的配套 DLL。写入前以仅限当前用户读取的恢复文件 `proxy.na-tmp-provider` 保存旧订阅和节点。最后写入 `proxy.json` 的 `provider_generation` 标记提交成功。若中途退出，启动时按代号核对，未提交则恢复原文件，已提交则只清理恢复文件。恢复完成前暂停网络代理启动。
 
 ## 非 API 路径
 

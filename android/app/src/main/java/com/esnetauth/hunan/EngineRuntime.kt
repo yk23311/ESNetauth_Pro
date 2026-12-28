@@ -23,6 +23,14 @@ object EngineRuntime {
     var latestLogTail: String = ""
 
     @Volatile
+    var appliedConfigSeq: Long = 0L
+        private set
+
+    fun markConfigApplied() {
+        appliedConfigSeq = opSeq.incrementAndGet()
+    }
+
+    @Volatile
     var activeOpId: Long = 0L
 
     @Volatile

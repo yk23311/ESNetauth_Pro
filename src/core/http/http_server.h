@@ -16,6 +16,7 @@ typedef struct {
     /* Selected request headers, NULL when absent. Valid during the handler. */
     const char* host;
     const char* origin;
+    const char* api_token;
     const char* content_type;
 } na_http_request_in_t;
 

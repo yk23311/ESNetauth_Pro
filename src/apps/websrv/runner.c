@@ -7,6 +7,7 @@
 #include "websrv.h"
 #include "proxy.h"
 #include "wifi.h"
+#include "links.h"
 #include "adapter_win32.h"
 #include "platform_if/platform.h"
 #include "win32_internal.h"
@@ -22,7 +23,7 @@ static void poll_waiting_http(void* ctx)
 {
     na_web_t* app = ctx;
     na_http_server_poll(app->server);
-    na_engine_report_status(&app->engine);
+    if (!app->links) na_engine_report_status(&app->engine);
 }
 
 static uint64_t monotonic(void* ctx)
@@ -52,7 +53,7 @@ static void poll_self_check(void* ctx)
 
 static void self_check(na_web_t* app, bool verbose_console)
 {
-    const na_url_t url = {.host = "127.0.0.1", .port = na_http_server_port(app->server), .target = "/api/status/sys"};
+    const na_url_t url = {.host = "127.0.0.1", .port = na_http_server_port(app->server), .target = "/health"};
     na_http_get_response_t response;
     const uint64_t started = na_pf_monotonic_ms();
     /* The TCP waits let this same thread accept and answer the self-check. */
@@ -63,11 +64,11 @@ static void self_check(na_web_t* app, bool verbose_console)
     char line[200];
     const unsigned long long elapsed = (unsigned long long)(na_pf_monotonic_ms() - started);
     if (result == NA_HTTP_RECEIVED && response.status == 200) {
-        snprintf(line, sizeof(line), "自检通过：GET /api/status/sys 返回 200（%llu ms）", elapsed);
+        snprintf(line, sizeof(line), "自检通过：GET /health 返回 200（%llu ms）", elapsed);
     } else {
         char reason[80];
-        if (result == NA_HTTP_RECEIVED) snprintf(reason, sizeof(reason), "GET /api/status/sys 返回 %ld", response.status);
-        else snprintf(reason, sizeof(reason), "%s", result == NA_HTTP_TIMEOUT ? "GET /api/status/sys 请求超时" : "本机 HTTP 连接或响应失败");
+        if (result == NA_HTTP_RECEIVED) snprintf(reason, sizeof(reason), "GET /health 返回 %ld", response.status);
+        else snprintf(reason, sizeof(reason), "%s", result == NA_HTTP_TIMEOUT ? "GET /health 请求超时" : "本机 HTTP 连接或响应失败");
         snprintf(line, sizeof(line), "自检失败：%s；请检查防火墙/代理/端口占用", reason);
     }
     if (verbose_console) {
@@ -101,6 +102,9 @@ int na_websrv_run(const na_websrv_run_options_t* opts)
 
     int result = 1;
     na_web_t* app = NULL;
+    char standalone_token[65];
+    char* token_path = NULL;
+    char* token = opts && opts->api_token ? opts->api_token : standalone_token;
 
     if (!valid) {
         const char* err = "无效的配置文件路径或探测 URL";
@@ -110,7 +114,15 @@ int na_websrv_run(const na_websrv_run_options_t* opts)
         goto cleanup;
     }
 
+    unsigned char random[32];
+    if (!na_pf_random(random, sizeof random)) {
+        if (opts && opts->on_ready) opts->on_ready(opts->cb_ctx, false, 0, "无法生成本机服务凭据");
+        goto cleanup;
+    }
+    for (size_t i = 0; i < sizeof random; ++i)
+        snprintf(token + i * 2, 3, "%02x", (unsigned)random[i]);
     app = calloc(1, sizeof(*app));
+    if (app) { app->api_token = token; app->use_links = true; }
     const na_flow_t flow = {
         .transport = &na_default_transport,
         .clock = monotonic,
@@ -135,6 +147,17 @@ int na_websrv_run(const na_websrv_run_options_t* opts)
         goto cleanup;
     }
 
+    if (token == standalone_token) {
+        const size_t cap = strlen(config_path) + sizeof ".api-token";
+        char* path = malloc(cap);
+        if (path) snprintf(path, cap, "%s.api-token", config_path);
+        if (!path || !na_pf_file_replace_private(path, token, 64)) {
+            free(path);
+            fputs("Cannot create private API credential file\n", stderr);
+            goto cleanup;
+        }
+        token_path = path;
+    }
     uint16_t port = na_http_server_port(app->server);
     if (verbose) {
         na_win32_console_line("ESNetauth_Pro v" NA_VERSION);
@@ -180,11 +203,11 @@ int na_websrv_run(const na_websrv_run_options_t* opts)
     }
     na_win32_set_wait_pump(NULL, NULL, 0);
 
+    bool cleaned = app->shutdown_state != NA_SHUTDOWN_DONE || app->shutdown_ok;
     if (app->shutdown_state != NA_SHUTDOWN_DONE) {
         if (verbose) na_win32_console_line("正在清理代理并注销...");
         if (app->proxy != NULL) na_proxy_cleanup_for_shutdown(app->proxy, NULL, NULL, NULL);
-        na_engine_command(&app->engine, NA_COMMAND_STOP);
-        na_engine_step(&app->engine);
+        cleaned = na_links_shutdown(app,app->shutdown_main_error,sizeof app->shutdown_main_error);
     }
     na_flow_session_release(&app->engine.flow, &app->engine.session);
     if (app->proxy != NULL) {
@@ -192,7 +215,8 @@ int na_websrv_run(const na_websrv_run_options_t* opts)
         app->proxy = NULL;
     }
     na_wifi_shutdown(app);
-    result = app->engine.term_status == NA_TERM_UNCONFIRMED ? 1 : 0;
+    na_links_destroy(app);
+    result = cleaned ? 0 : 1;
     na_http_server_close(app->server);
     app->server = NULL;
     if (app->session_owner != NULL) {
@@ -201,7 +225,12 @@ int na_websrv_run(const na_websrv_run_options_t* opts)
     }
 
 cleanup:
+    if (token_path) {
+        (void)na_pf_file_delete(token_path);
+        free(token_path);
+    }
     if (app != NULL) {
+        na_links_destroy(app);
         if (app->proxy != NULL) { na_proxy_shutdown(app->proxy); app->proxy = NULL; }
         na_wifi_shutdown(app);
         if (app->server != NULL) { na_http_server_close(app->server); app->server = NULL; }
