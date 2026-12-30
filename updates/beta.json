@@ -1,7 +1,7 @@
 {
-  "version": "3.1.0-rc2",
-  "url": "https://github.com/yk23311/ESNetauth_Pro/releases/download/v3.1.0-rc2/ESNetauth_Pro-v3.1.0-rc2-win-x64.zip",
-  "sha256": "3719533c702bdf98322bb9863c692e5f4de0605786ff05c420dde62578bf908e",
-  "notes": "v3.1.0-rc2 测试版新增国内域名和 IP 直连，支持多网卡加权聚合、分流 DNS、规则库更新与恢复、今日直连和代理流量统计。热点可独立选择规则或全局代理，保留 UDP、TUN 和固定代理出口。规则库更新下次启动生效。默认更新源仍为 GitHub 正式版。安装软件更新会短暂中断联网。",
+  "version": "3.1.0-rc3",
+  "url": "https://github.com/yk23311/ESNetauth_Pro/releases/download/v3.1.0-rc3/ESNetauth_Pro-v3.1.0-rc3-win-x64.zip",
+  "sha256": "99d1d9a5ddb82d305f3f09f5dc62384bb729e2d03f3276a2148773271368df93",
+  "notes": "v3.1.0-rc3 测试版修复 Windows 移动热点已开启但自动共享选路失败的问题，支持备用网段、热点诊断和重试。新增 TUN 内核防回环、Windows 系统服务直连和更新下载聚合选项。保留热点独立代理、UDP 和国内直连聚合。默认更新源仍为 GitHub 正式版。安装软件更新会短暂中断联网。",
   "date": "2026-12-30"
 }
