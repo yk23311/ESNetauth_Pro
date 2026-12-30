@@ -49,7 +49,7 @@ $package = Get-EsnPackageInfo $csproj $Version
 $Version = $package.Version
 $assemblyVersion = $package.AssemblyVersion
 if (!$PSBoundParameters.ContainsKey('Notes')) {
-    $Notes = "v$Version 测试版改进节点延迟测试和自动选优，支持预热、多次采样、抖动与成功率。优化国内 DNS 故障切换，网易云音乐直连可参与聚合。新增实时连接面板，保留热点、UDP、TUN 防回环和固定出口。默认更新源仍为 GitHub 正式版。安装软件更新会短暂中断联网。"
+    $Notes = "v$Version 测试版修复双 TUN 环境下热点专用路由选错接口的问题。新增启动重试和冲突诊断，保护电脑原有网络出口。保留热点链路聚合、独立代理和 UDP 转发。默认更新源仍为 GitHub 正式版。安装更新会重启客户端，可能短暂断网。"
 }
 
 if ([string]::IsNullOrWhiteSpace($OutputDir)) {

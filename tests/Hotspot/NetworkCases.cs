@@ -30,6 +30,27 @@ internal static class NetworkCases
         var report=HotspotDiagnostics.Describe(Inspect([ap,wan,tun],new([wan.Id],[ap.Id])),false,false,2,"");
         Check(report.Contains("192.168.137.1") && report.Contains("以太网") && report.Contains("2") && report.Contains("已识别"),"诊断未识别当前 ICS 源和下游");
         Check(HotspotDiagnostics.Describe(Inspect([]),false,false,0,"").Contains("等待"),"无热点不应诊断为已开启");
+        var connected = Inspect([ap, wan, tun], new([wan.Id], [ap.Id]));
+        const string failure = "准备专用网卡和路由 · 热点专用路由选错接口（预期 58，实际 41）。";
+        var paused = new GatewayState(false, false, false, "自动共享已暂停", failure, 0, 0, 0);
+        var stats = new GatewayStats(0, 0, 0, [], TunnelAddress: "198.19.253.1",
+            RouteDetail: "专用接口 58 · 接口限定校验");
+        var pausedReport = HotspotDiagnostics.Describe(connected, paused, stats, 2);
+        Check(pausedReport.Contains("自动共享未运行") && pausedReport.Contains(failure) &&
+              pausedReport.Contains("以太网") && !pausedReport.Contains(stats.TunnelAddress) &&
+              !pausedReport.Contains(stats.RouteDetail), "暂停后应保留失败阶段和两个接口号，不能沿用上次运行数据");
+        var active = new GatewayState(true, false, false, "专用网卡已检测到流量", "聚合 2 条线路 · 规则代理", 1, 2, 3);
+        var runningReport = HotspotDiagnostics.Describe(connected, active, stats, 2);
+        Check(runningReport.Contains("自动共享运行中") && runningReport.Contains("专用路由 198.19.253.1/30") &&
+              runningReport.Contains(stats.RouteDetail), "运行时应展示真实网段、专用接口和校验方式");
+        Check(HotspotDiagnostics.Describe(connected, active, stats with { RouteDetail = "" }, 2)
+              .EndsWith("专用路由 198.19.253.1/30"), "兼容未报告选路方式的工作进程");
+        var idle = paused with { Detail = "", Status = "自动共享已关闭" };
+        Check(HotspotDiagnostics.Describe(connected, idle, stats, 2) == report, "手动关闭后清除上次诊断");
+        var pending = paused with { Pending = true, Detail = "原共享源发生变化" };
+        var recovery = HotspotDiagnostics.Describe(Inspect([]), pending, stats, 0);
+        Check(recovery.Contains("等待") && recovery.Contains("请先恢复原共享源") &&
+              recovery.Contains(pending.Detail) && !recovery.Contains(stats.RouteDetail), "恢复提示应优先且不展示过期路由");
         Check(Inspect([]).Network == null, "无活动网卡");
         Check(Inspect([wan, tun], shared) is { Network: null, TunReady: true, TunShared: false },
             "热点已关闭，ICS 记录仍在");

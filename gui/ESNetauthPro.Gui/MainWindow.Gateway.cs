@@ -33,25 +33,24 @@ public partial class MainWindow
     {
         if (_isExiting || _cts.IsCancellationRequested || _changingGateway || GatewayStopping) return;
         ProxyPage.SetHotspotDiagnostic("正在读取热点网卡与 Windows 共享源…", true);
-        string report;
-        bool detected = false;
+        HotspotSnapshot snapshot;
         try
         {
-            int usable = _gatewayLinks?.Links.Count(l => l.IsActive && l.Online &&
-                !string.IsNullOrWhiteSpace(l.Name) &&
-                !l.Name.Equals(GatewayPlan.Device,StringComparison.OrdinalIgnoreCase) &&
-                !l.Name.Equals(WindowsHotspotPlatform.TunName,StringComparison.OrdinalIgnoreCase)) ?? 0;
             // A delayed HNetShare query must not hold the stop/recovery gate.
-            var snapshot = await ReadHotspotAsync(_cts.Token);
-            var state = _gateway.State;
-            detected = snapshot.Network != null;
-            string detail = state.Enabled && _gateway.LastStats is { } stats
-                ? $"专用路由 {stats.TunnelAddress}/30" : "";
-            report = HotspotDiagnostics.Describe(snapshot, state.Enabled, state.Pending, usable, detail);
+            snapshot = await ReadHotspotAsync(_cts.Token);
         }
         catch (OperationCanceledException) { return; }
-        catch (Exception) { report = "未能读取移动热点状态。请检查 Windows 共享信息及权限。"; }
-        if (!_isExiting) ProxyPage.SetHotspotDiagnostic(report, false, detected);
+        catch (Exception)
+        {
+            snapshot = new(null, false, false, "未能读取移动热点状态。请检查 Windows 共享信息及权限。");
+        }
+        if (_isExiting || _cts.IsCancellationRequested) return;
+        int usable = _gatewayLinks?.Links.Count(l => l.IsActive && l.Online &&
+            !string.IsNullOrWhiteSpace(l.Name) &&
+            !l.Name.Equals(GatewayPlan.Device,StringComparison.OrdinalIgnoreCase) &&
+            !l.Name.Equals(WindowsHotspotPlatform.TunName,StringComparison.OrdinalIgnoreCase)) ?? 0;
+        var report = HotspotDiagnostics.Describe(snapshot, _gateway.State, _gateway.LastStats, usable);
+        ProxyPage.SetHotspotDiagnostic(report, false, snapshot.Network != null);
     }
 
     private static Task<HotspotSnapshot> ReadHotspotAsync(CancellationToken ct) =>

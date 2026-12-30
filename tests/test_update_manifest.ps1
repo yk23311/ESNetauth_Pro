@@ -1,3 +1,5 @@
+param([string]$ExpectedVersion = '')
+
 $ErrorActionPreference = 'Stop'
 # Load only the pure release metadata function. Never invoke the compiler or installer.
 $root = Split-Path -Parent $PSScriptRoot
@@ -14,10 +16,15 @@ $function = $ast.Find({
 if (!$function) { throw 'Missing Get-EsnPackageInfo' }
 $getInfo = $function.Body.GetScriptBlock()
 $default = & $getInfo $project
-if ($default.Version -cne ([xml][IO.File]::ReadAllText($project)).Project.PropertyGroup.Version) {
-    throw 'Default version must come from the GUI project'
+$gui = ([xml][IO.File]::ReadAllText($project)).Project.PropertyGroup
+if ($ExpectedVersion -and $default.Version -cne $ExpectedVersion) {
+    throw "Expected release $ExpectedVersion, got $($default.Version)"
 }
-foreach ($version in @('3.1.0', '3.1.0-rc1', '3.1.0-rc2', '3.1.0-rc3', '3.1.0-rc4', '3.1.0-beta.2', '3.1.0-rc.2+local')) {
+if ($default.Version -cne $gui.Version -or $default.Version -cne $gui.InformationalVersion -or
+    $default.AssemblyVersion -cne $gui.AssemblyVersion -or $default.AssemblyVersion -cne $gui.FileVersion) {
+    throw 'Default package and GUI versions must agree'
+}
+foreach ($version in @('3.1.0', '3.1.0-rc1', '3.1.0-rc2', '3.1.0-rc3', '3.1.0-rc4', '3.1.0-rc5', '3.1.0-beta.2', '3.1.0-rc.2+local')) {
     $package = & $getInfo $project $version
     $zip = "ESNetauth_Pro-v$version-win-x64.zip"
     if ($package.Version -cne $version -or $package.AssemblyVersion -cne '3.1.0.0' -or

@@ -38,6 +38,8 @@ internal static class RouteCases
         }) Reject(() => Identify([invalid]), "冒用名称、其他地址或非专用接口");
         Reject(() => Identify([Tun, Tun with { Name = "other" }]), "同地址多个接口");
 
+        DualTunnel();
+
         var fake = new Table();
         var service = fake.Start();
         service.Dispose();
@@ -221,6 +223,136 @@ internal static class RouteCases
         Check(fake.Removes == 0, "接口身份变化后不删除路由");
     }
 
+    // Keep the routing lease real in the model. Only Windows' selected
+    // path differs for a query with a preferred source on a forwarding TUN.
+    internal static Table WithDesktop()
+    {
+        var pc = Internet with { Index = 41, Luid = 4100, Metric = 0, NextHop = Address.V4(0) };
+        return new()
+        {
+            Identity = Target with { Index = 58, Luid = 5800 },
+            Uplinks = [pc, Internet], Desktop = pc, View = (_, _) => pc
+        };
+    }
+
+    private static void DualTunnel()
+    {
+        var desktopNic = Tun with { Name = WindowsHotspotPlatform.TunName, Description = "Meta Tunnel" };
+        Check(IsDesktopAdapter(desktopNic) && !IsDesktopAdapter(Tun) &&
+              !IsDesktopAdapter(desktopNic with { Description = "Intel Ethernet" }) &&
+              !IsDesktopAdapter(desktopNic with { Id = Guid.Empty }),
+            "仅接受桌面隧道驱动及真实接口名");
+        var fake = WithDesktop();
+        var service = fake.Start();
+        service.Acquire();
+        Check(fake.Scoped.SequenceEqual([0x01010101u,0x017100cbu]) &&
+              fake.Live is { Index: 58, Metric: 9999 } && fake.Writes == 1 && fake.Removes == 0,
+            "桌面 41 与专用 58 共存，必须以同一种接口限定查询验证两段目标");
+        Check(service.RouteDetail.Contains("58") && service.RouteDetail.Contains("41") &&
+              service.RouteDetail.Contains("接口限定"),"诊断记录专用接口和原电脑 TUN");
+        service.Recheck();
+        fake.Seconds = 9;
+        fake.Live = fake.Live!.Value with { Valid = 16, Preferred = 16 };
+        service.Renew();
+        Check(fake.Updates == 1 && fake.Delays == 0 && fake.Live is { Index: 58, Valid: 25 },
+            "运行期保持专用校验，不重建路由");
+        service.Dispose();
+
+        fake = WithDesktop();
+        fake.ScopedView = (_, _) => fake.Desktop!.Value;
+        try { fake.Start().Acquire(); throw new Exception("不能用桌面 TUN 代替热点出口"); }
+        catch (InvalidOperationException ex)
+        {
+            Check(ex.Message.Contains("58") && ex.Message.Contains("41") && ex.Message.Contains("电脑 TUN") &&
+                ex.Message.Contains("4 次"), "保留冲突原因和次数");
+        }
+        Check(fake.Delays == 3 && fake.Writes == 2 && fake.Removes == 1 && fake.Live == null,
+            "持续错口有界重查，只创建和清理一次");
+
+        fake = WithDesktop();
+        fake.ScopedView = (_, _) => fake.Desktop!.Value;
+        fake.OnDelay = () => fake.ScopedView = (row, _) => row;
+        service = fake.Start();
+        service.Acquire();
+        Check(fake.Delays == 1 && fake.Writes == 1, "短暂错口后安全恢复");
+        fake.ScopedView = (_, _) => fake.Desktop!.Value;
+        Reject(service.Recheck,"运行期错口立即回滚");
+        Check(fake.Delays == 1 && fake.Removes == 1 && fake.Live == null, "运行期不等待");
+
+        fake = WithDesktop();
+        fake.View = (row, dst) => dst == 0x01010101 ? row : fake.Desktop!.Value;
+        fake.ScopedView = (row, dst) => dst == 0x01010101 ? fake.Desktop!.Value : row;
+        Reject(fake.Start().Acquire, "不能拼接两种方式验证两段目标");
+        Check(fake.Live == null && fake.Removes == 1, "分段冲突后撤销");
+
+        fake = WithDesktop();
+        fake.ScopedView = (_, _) => fake.Desktop!.Value;
+        fake.OnDelay = () => fake.UpperChanged = true;
+        Reject(fake.Start().Acquire,"重试前出口发生变化");
+        Check(fake.Delays == 1 && fake.Scoped.Count == 1 && fake.Removes == 1, "出口变化立即中止");
+        fake = WithDesktop();
+        fake.ScopedView = (_, _) => fake.Desktop!.Value;
+        fake.OnDelay = () => fake.Live = fake.Live!.Value with { Metric = 12 };
+        Reject(fake.Start().Acquire,"重查期间租约被替换");
+        Check(fake.Delays == 1 && fake.Writes == 1 && fake.Removes == 0, "重查不得删除外部路由");
+
+        foreach (var corrupt in new Func<Row,Row>[]
+        {
+            row => row with { Luid = 17 }, row => row with { Index = 99 },
+            row => row with { NextHop = Address.V4(0x0100000a) },
+            row => row with { Loopback = 1 }, row => row with { PrefixLength = 1 },
+        })
+        {
+            fake = WithDesktop();
+            fake.ScopedView = (row, _) => corrupt(row);
+            Reject(fake.Start().Acquire, "接口查询须完整核验");
+            Check(fake.Delays == 0 && fake.Removes == 1,"无效路由立即撤销");
+        }
+        fake = WithDesktop();
+        fake.WrongScopedSource = true;
+        Reject(fake.Start().Acquire,"限定接口选择的源地址必须属于专用网卡");
+        Check(fake.Delays == 0 && fake.Removes == 1, "源地址错误不等待");
+
+        fake = WithDesktop();
+        fake.View = (_, _) => fake.Desktop!.Value with { Luid = 123 };
+        Reject(fake.Start().Acquire, "冒用桌面接口编号");
+        Check(fake.Scoped.Count == 0 && fake.Delays == 0, "非桌面冲突不得补查");
+
+        fake = WithDesktop();
+        fake.ScopedView = (row, _) => { fake.UpperChanged = true; return row; };
+        Reject(fake.Start().Acquire, "查询期间桌面出口变化");
+        Check(fake.Removes == 1 && fake.Delays == 0, "退出前再次核对桌面出口");
+        fake = WithDesktop();
+        fake.WrongSource = true;
+        Reject(fake.Start().Acquire,"首选源地址有误不能放宽");
+        Check(fake.Scoped.Count == 0 && fake.Delays == 0 && fake.Removes == 1, "源地址冲突立即撤销");
+
+        fake = WithDesktop();
+        fake.ScopedView = (_, _) => throw new RouteQueryException(1168, 58);
+        fake.OnDelay = () => fake.ScopedView = (row, _) => row;
+        service = fake.Start();
+        service.Acquire();
+        Check(service.RouteDetail.Contains("2 次") && fake.Writes == 1, "接口限定查询暂未就绪后恢复");
+        service.Dispose();
+
+        fake = WithDesktop();
+        fake.ScopedView = (_, _) => throw new RouteQueryException(87, 58);
+        try { fake.Start().Acquire(); throw new Exception("禁止忽略接口限定查询失败"); }
+        catch (InvalidOperationException ex)
+        {
+            Check(ex.Message.Contains("58") && ex.Message.Contains("41") && ex.Message.Contains("87"),
+                "保留原始冲突和补查状态");
+        }
+        Check(fake.Delays == 0 && fake.Removes == 1, "非暂态错误不等待");
+
+        fake = WithDesktop();
+        fake.ScopedView = (_, _) => fake.Desktop!.Value;
+        fake.WrongScopedSource = true;
+        Reject(fake.Start().Acquire,"补查仍选中电脑 TUN 的源地址和接口");
+        Check(fake.Delays == 3 && fake.Live == null && fake.Removes == 1,"多次错误不可放行");
+        Console.WriteLine("PASS  Dual TUN 58/41, scoped source, strong lease checks, retry, split routes, renewal and rollback (in memory)");
+    }
+
     private static void Check(bool valid, string reason)
     {
         if (!valid) throw new Exception("模拟热点路由检查失败：" + reason);
@@ -233,7 +365,7 @@ internal static class RouteCases
         throw new Exception("应拒绝路由操作：" + reason);
     }
 
-    private sealed class Table : TimeProvider, ITable
+    internal sealed class Table : TimeProvider, ITable
     {
         public override long TimestampFrequency => 1;
         public override long GetTimestamp() => Seconds;
@@ -242,6 +374,18 @@ internal static class RouteCases
         public Row? Live;
         public Row[] Uplinks = [Internet];
         public uint TunMetric = 15;
+        public Row? Desktop;
+        public List<uint> Scoped = [];
+        public Func<Row,uint,Row> ScopedView = (row, _) => row;
+        public bool WrongScopedSource;
+        public bool IsDesktopTunnel(ulong luid, uint index) =>
+            Desktop is { } pc && pc.Luid == luid && pc.Index == index;
+        public (Row Route, Address Source) BestRouteForInterface(Tunnel tun, uint destination)
+        {
+            Check(tun == Identity, "限定查询必须指定专用接口");
+            Scoped.Add(destination);
+            return (ScopedView(Live!.Value, destination), Address.V4(WrongScopedSource ? 0x0100000a : ExpectedSource));
+        }
         public bool HasLink = true;
         public bool NoPermission, CreateConflict, Hijacked, UpperChanged, WrongBestRoute, GatewayChanged;
         public Func<Row,uint,Row> View = (route, _) => route;
@@ -256,7 +400,7 @@ internal static class RouteCases
         public Tunnel Target() { Reads++; return Identity; }
         public InterfaceRow Interface(ulong luid) => new()
         {
-            Family = 2, Luid = luid, Index = luid == Identity.Luid ? Identity.Index : Internet.Index,
+            Family = 2, Luid = luid, Index = luid == Identity.Luid ? Identity.Index : Desktop is { } pc && pc.Luid == luid ? pc.Index : Internet.Index,
             Connected = (byte)(luid == Identity.Luid || HasLink ? 1 : 0),
             Metric = luid == Identity.Luid ? TunMetric : 20
         };
@@ -267,8 +411,9 @@ internal static class RouteCases
             if (GatewayChanged) return [Internet with { NextHop = Address.V4(2) }, route];
             return [.. Uplinks, route];
         }
-        public uint BestInterface(uint destination) => Live == null ? Internet.Index :
-            Hijacked ? Identity.Index : UpperChanged && destination == 0x017100cb ? 88u : Internet.Index;
+        public uint BestInterface(uint destination) =>
+            Live != null && Hijacked ? Identity.Index :
+            Live != null && UpperChanged && destination == 0x017100cb ? 88u : Desktop?.Index ?? Internet.Index;
         public (Row Route, Address Source) BestRoute(Tunnel tun, uint source, uint destination)
         {
             Probes.Add(destination);

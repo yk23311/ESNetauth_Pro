@@ -1,6 +1,6 @@
 # ESNetauth_Pro
 
-**湖南电信校园网 Windows 客户端** · v3.1.0-rc4 · Windows 10/11 x64 · MIT
+**湖南电信校园网 Windows 客户端** · v3.1.0-rc5 · Windows 10/11 x64 · MIT
 
 每张网卡独立探测、认证和保持会话。多张以太网卡、Wi-Fi 网卡和无需认证的普通网络可以同时使用。内置 mihomo 支持按新连接加权分流、订阅节点、进程直连和 TUN。
 
@@ -33,14 +33,14 @@
 
 ## 下载与校验
 
-[GitHub 最新正式版](https://github.com/yk23311/ESNetauth_Pro/releases/latest) · [v3.1.0-rc4 测试版](https://github.com/yk23311/ESNetauth_Pro/releases/tag/v3.1.0-rc4) · 使用本地构建时，安装包、ZIP 和更新清单请取自同一输出目录。
+[GitHub 最新正式版](https://github.com/yk23311/ESNetauth_Pro/releases/latest) · [v3.1.0-rc5 测试版](https://github.com/yk23311/ESNetauth_Pro/releases/tag/v3.1.0-rc5) · 使用本地构建时，安装包、ZIP 和更新清单请取自同一输出目录。
 
-当前分支源码为测试版 **3.1.0-rc4**。请使用同一构建中的 GUI、宿主 DLL 和 mihomo DLL。安装包和 ZIP 的实际 SHA-256 见各自随附的 `.sha256` 文件，ZIP 内的 `SHA256SUMS.txt` 列出各文件的校验值。旧版本的校验值不能用于新包。
+当前分支源码为测试版 **3.1.0-rc5**。请使用同一构建中的 GUI、宿主 DLL 和 mihomo DLL。安装包和 ZIP 的实际 SHA-256 见各自随附的 `.sha256` 文件，ZIP 内的 `SHA256SUMS.txt` 列出各文件的校验值。旧版本的校验值不能用于新包。
 
 ## 安装
 
 ### 安装版（推荐）
-1. 双击 `ESNetauth_Pro-Setup-3.1.0-rc4-win-x64.exe` → UAC 选「是」；
+1. 双击 `ESNetauth_Pro-Setup-3.1.0-rc5-win-x64.exe` → UAC 选「是」；
 2. 按向导装到 `Program Files\ESNetauth_Pro`（开始菜单 + 桌面快捷方式）；
 3. 安装完成 → 启动（还会弹一次 UAC）；
 4. 卸载：Windows 设置 → 应用，或安装目录的 `unins000.exe`。
@@ -50,7 +50,7 @@
 - 安装到 Program Files 属全局安装，需要管理员。
 
 ### 绿色版
-解压 `ESNetauth_Pro-v3.1.0-rc4-win-x64.zip` 到任意目录，运行 `ESNetauth_Pro.exe`（会弹 UAC）。
+解压 `ESNetauth_Pro-v3.1.0-rc5-win-x64.zip` 到任意目录，运行 `ESNetauth_Pro.exe`（会弹 UAC）。
 
 ### 升级与迁移
 
@@ -143,7 +143,9 @@
 
 节点声明支持 UDP 但实际不可用时，不会因超时而改走直连。策略针对进入专用 TUN 的业务流量，不能保证系统 DNS、IPv6 或未经过该接口的流量使用代理。UDP 可能复用同一源端口的会话，目标过滤不能替代网络隔离。仅允许可信设备接入。
 
-**Windows 热点已开但自动共享暂停**　先看提示中的失败阶段。专用网卡默认用 `198.19.254.1/30`，与现有网卡冲突时自动选择未占用的备用网段。路由校验允许 Windows 返回链路上的目标地址，仍独立检查路由归属、源地址和电脑出口。可点「重试共享」再次确认。若出现「恢复原共享源」，请先处理恢复。
+**电脑开启 TUN 时**　热点使用独立的 `ESNetauth-Hotspot` 接口。RC5 遇到选路结果指向电脑的 `ESNetauth-TUN` 时，先核对接口身份和电脑出口，再指定热点接口重新查询，由 Windows 选择源地址。两个目标都通过同一种校验后才会切换共享源。首次启动最多校验 4 次，不提高热点路由优先级。运行中发现无法确认专用出口时立即暂停并尝试恢复共享。
+
+**Windows 热点已开但自动共享暂停**　点「热点诊断」查看失败阶段和接口信息。若仍提示选中了电脑 TUN，请保留诊断信息，勿手动修改路由优先级。专用网卡默认用 `198.19.254.1/30`，与现有网卡冲突时自动选择未占用的备用网段。路由校验允许 Windows 返回链路上的目标地址，仍独立检查路由归属、源地址和电脑出口。可点「重试共享」再次确认。若出现「恢复原共享源」，请先处理恢复。
 
 **共享与恢复**　专用网卡 `ESNetauth-Hotspot` 与电脑的 `ESNetauth-TUN` 分开运行。确认后程序会添加低优先级、短期有效的 IPv4 路由，尝试把 Windows Internet 连接共享（ICS）的来源切换到专用网卡。需要管理员权限、可识别的移动热点和可恢复的共享来源。网段冲突、已有端口映射或无法确认电脑仍有更优出口时会拒绝接管。停止时尝试恢复原共享源，异常退出后如有提示，请核对原网卡和热点并点击「恢复原共享源」。第三方已更改共享设置时不会强制覆盖。
 
@@ -224,9 +226,9 @@ PROCESS-NAME,somegame.exe,dual-direct
 | 通道 | GitHub 默认清单 | 接收的版本 |
 | --- | --- | --- |
 | 正式版 | [最新正式版](https://github.com/yk23311/ESNetauth_Pro/releases/latest/download/update.json) | 正式发布的版本 |
-| 测试版 | [最新预发布版](https://raw.githubusercontent.com/yk23311/ESNetauth_Pro/beta/updates/beta.json) | 仅预发布版本，例如 `3.1.0-rc4` |
+| 测试版 | [最新预发布版](https://raw.githubusercontent.com/yk23311/ESNetauth_Pro/beta/updates/beta.json) | 仅预发布版本，例如 `3.1.0-rc5` |
 
-从旧版本升级会保留原有地址作为正式版源。「恢复默认」仅重置当前通道，保存后生效。切换通道需重新检查更新，不会自动安装或降级。测试版暂未发布时不会转查正式版。版本顺序为 `3.1.0-rc1` → `3.1.0-rc2` → `3.1.0-rc3` → `3.1.0-rc4` → `3.1.0`。RC1 至 RC3 用户可在测试版通道检查 RC4，正式版发布后可切回正式版。
+从旧版本升级会保留原有地址作为正式版源。「恢复默认」仅重置当前通道，保存后生效。切换通道需重新检查更新，不会自动安装或降级。测试版暂未发布时不会转查正式版。版本顺序为 `3.1.0-rc1` → `3.1.0-rc2` → `3.1.0-rc3` → `3.1.0-rc4` → `3.1.0-rc5` → `3.1.0`。RC1 至 RC4 用户可在测试版通道检查 RC5，正式版发布后可切回正式版。
 
 旧版客户端如需接收测试版，可手动填写以下清单地址并保存。如果已使用本地 `3.1.0` 构建，更新器不会降级到 RC。
 
@@ -241,8 +243,8 @@ https://raw.githubusercontent.com/yk23311/ESNetauth_Pro/beta/updates/beta.json
 ### 更新清单 `update.json`
 ```json
 {
-  "version": "3.1.0-rc4",
-  "url": "ESNetauth_Pro-v3.1.0-rc4-win-x64.zip",
+  "version": "3.1.0-rc5",
+  "url": "ESNetauth_Pro-v3.1.0-rc5-win-x64.zip",
   "sha256": "<zip 的 sha256>",
   "notes": "更新说明",
   "date": "2026-12-30"
@@ -317,7 +319,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\installer\build_installer.
 
 发布到 GitHub Releases 时追加 `-GitHubRelease`，随 ZIP 上传带固定版本下载地址的 `update.json` 和保留相对路径的 `update-local.json`。常规构建只生成使用相对路径的 `update.json`。测试版在 GitHub 标为预发布，核对已上传的版本化 ZIP 后，将在线 `update.json` 同步至 `beta` 分支的 `updates/beta.json`。
 
-自动完成：单文件 self-contained 发布（`PublishSingleFile`）→ UAC 清单校验 → 组装 staging → 生成 `ESNetauth_Pro-v3.1.0-rc4-win-x64.zip` / `update.json` → 用 Inno Setup 编译安装包。
+自动完成：单文件 self-contained 发布（`PublishSingleFile`）→ UAC 清单校验 → 组装 staging → 生成 `ESNetauth_Pro-v3.1.0-rc5-win-x64.zip` / `update.json` → 用 Inno Setup 编译安装包。
 
 ### 目录结构
 

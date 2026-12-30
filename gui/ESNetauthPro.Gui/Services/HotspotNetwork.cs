@@ -34,6 +34,19 @@ public sealed record HotspotSnapshot(HotspotNetwork? Network, bool TunReady, boo
 
 internal static class HotspotDiagnostics
 {
+    public static string Describe(HotspotSnapshot snapshot, GatewayState state, GatewayStats? stats, int usable)
+    {
+        // LastStats can outlive the worker. A paused gateway must show its
+        // failure, never the route of a previous successful session.
+        string detail = state.Detail;
+        if (state.Enabled && !state.Pending && stats != null)
+        {
+            detail = $"专用路由 {stats.TunnelAddress}/30";
+            if (!string.IsNullOrWhiteSpace(stats.RouteDetail)) detail += $"\n{stats.RouteDetail}";
+        }
+        return Describe(snapshot, state.Enabled, state.Pending, usable, detail);
+    }
+
     public static string Describe(HotspotSnapshot snapshot, bool active, bool pending, int usable, string detail)
     {
         string network = snapshot.Network is { } ap

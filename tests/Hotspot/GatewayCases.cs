@@ -102,6 +102,7 @@ internal static class GatewayCases
         ExerciseModes(snapshot);
         ExerciseDatabases(snapshot);
         ExerciseLifecycle(snapshot);
+        ExerciseDualTunnel(snapshot);
         ExerciseWorker(plan);
     }
 
@@ -338,6 +339,54 @@ internal static class GatewayCases
         Console.WriteLine("PASS  Transparent sharing start, counters, rollback, retry, lost share and inactive hotspot (fakes)");
     }
 
+    private static void ExerciseDualTunnel(LinksSnapshot links)
+    {
+        // Use the actual lease verifier on a memory table, with no native
+        // worker or OS sharing. Verify that only a confirmed lease can attach.
+        var pc = new ProxyStatusDto { TunNow=true, NetworkProxy=true, Mode="global" };
+        foreach (var options in new[]
+        {
+            new GatewayOptions(true,false),
+            new GatewayOptions(true,true,false,"HK"),
+            new GatewayOptions(true,true,true,"JP",true)
+        })
+        {
+            var table = RouteCases.WithDesktop();
+            var f = new Fake { Route=table.Start() };
+            var gateway = new HotspotGateway(f,f,f);
+            var plan = GatewayPlan.Create(links,pc,options,42);
+            gateway.Apply(plan);
+            Assert(gateway.State.Enabled && f.Events.SequenceEqual(["start","attach"]) &&
+                gateway.State.Detail.Contains("聚合 2 条线路") &&
+                gateway.State.Detail.Contains(!options.UseProxy ? "直连" : options.Global ? "全局代理" : "规则代理") &&
+                gateway.LastStats!.RouteDetail.Contains("58") && gateway.LastStats.RouteDetail.Contains("41"),
+                "guest egress, diagnostics or order after dual TUN verification");
+            gateway.Refresh(plan);
+            Assert(gateway.State.Enabled && pc.TunNow && pc.Mode=="global", "desktop changed");
+            table.ScopedView = (_, _) => table.Desktop!.Value;
+            gateway.Refresh(plan);
+            Assert(!gateway.State.Enabled && !gateway.State.Pending && !f.Running && table.Live==null &&
+                f.Events.TakeLast(2).SequenceEqual(["restore","stop"]) && table.Delays==0,
+                "watchdog conflict must recover sharing before stopping the worker");
+        }
+        var blocked = RouteCases.WithDesktop();
+        blocked.ScopedView = (_, _) => blocked.Desktop!.Value;
+        var failure = new Fake { Route=blocked.Start() };
+        var paused = new HotspotGateway(failure,failure,failure);
+        var policy = GatewayPlan.Create(links,pc,new(true,true),42);
+        paused.Apply(policy);
+        Assert(!paused.State.Enabled && !failure.Events.Contains("attach") && blocked.Live==null &&
+            paused.State.Detail.Contains("准备专用网卡和路由") && paused.State.Detail.Contains("41") &&
+            paused.State.Detail.Contains("58"), "do not change ICS before confirming dual TUN");
+        var changed = RouteCases.WithDesktop();
+        var interrupted = new Fake { Route=changed.Start(), AfterAttach=()=>changed.ScopedView=(_,_)=>changed.Desktop!.Value };
+        var during = new HotspotGateway(interrupted,interrupted,interrupted);
+        during.Apply(policy);
+        Assert(!during.State.Enabled && !during.State.Pending && changed.Live==null &&
+            interrupted.Events.SequenceEqual(["start","attach","restore","stop"]), "first read after ICS must restore on conflict");
+        Console.WriteLine("PASS  Dual TUN with two aggregated links, independent direct/rule/global proxy, pre/post-ICS and runtime rollback (synthetic)");
+    }
+
     private sealed class Fake : IHotspotSharing, IHotspotPlatform, IGatewayWorker
     {
         public bool Pending {get;private set;}
@@ -346,14 +395,21 @@ internal static class GatewayCases
         public List<string> Events = [];
         public GatewayStats Stats = new(0,0,0,[]);
         public Action<GatewayPlan>? BeforeStart;
-        public void Start(GatewayPlan plan) { BeforeStart?.Invoke(plan); Running=true; Events.Add("start"); }
-        public GatewayStats Read() => Stats;
+        public HotspotRoute? Route;
+        public Action? AfterAttach;
+        public void Start(GatewayPlan plan) { BeforeStart?.Invoke(plan); Route?.Acquire(); Running=true; Events.Add("start"); }
+        public GatewayStats Read()
+        {
+            Route?.Renew();
+            return Route == null ? Stats : Stats with { RouteDetail = Route.RouteDetail };
+        }
         public void UpdateLinks(GatewayPlan plan) => Events.Add("links");
-        public void Stop() { Running=false; Events.Add("stop"); }
+        public void Stop() { Route?.Dispose(); Running=false; Events.Add("stop"); }
         public string TunnelAddress => GatewayPlan.Address;
         public void Attach(HotspotNetwork network, string expectedAddress = GatewayPlan.Address) {
             Events.Add("attach");
             Pending=Attached=true;
+            AfterAttach?.Invoke();
             if(AttachFailure) throw new InvalidOperationException("simulated failure");
         }
         public bool IsAttached(HotspotNetwork network) => Attached;

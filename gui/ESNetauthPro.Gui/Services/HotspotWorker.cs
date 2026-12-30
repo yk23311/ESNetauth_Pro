@@ -401,10 +401,12 @@ internal sealed class GatewaySession : IDisposable
     private GatewayStats Read()
     {
         if (_plan==null) throw new InvalidOperationException("热点服务尚未就绪。");
+        string routeDetail;
         lock (_routeGate)
         {
             if (_routeError!=null) throw new InvalidOperationException("热点路由检查失败，已停止续期。" + (_routeError is InvalidOperationException ? _routeError.Message : ""),_routeError);
             _route!.Renew();
+            routeDetail = _route.RouteDetail;
         }
         using var stats=GetJson("connections");
         int count=0;
@@ -417,7 +419,7 @@ internal sealed class GatewaySession : IDisposable
         var routes = RouteMeter.ReadCore();
         var loops = RouteMeter.ReadLoops();
         return new(count,Math.Max(0,counters.BytesSent-_initialSent),Math.Max(0,counters.BytesReceived-_initialReceived),
-            _nodes,routes.Direct,routes.Proxy,Environment.ProcessId,_plan.TunnelAddress,loops.Blocked,loops.LastUnix);
+            _nodes,routes.Direct,routes.Proxy,Environment.ProcessId,_plan.TunnelAddress,loops.Blocked,loops.LastUnix,routeDetail);
     }
 
     public void Dispose()

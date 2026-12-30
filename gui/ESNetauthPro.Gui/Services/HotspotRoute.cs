@@ -18,6 +18,8 @@ internal sealed class HotspotRoute : IDisposable
     private readonly ITable _table;
     private readonly TimeProvider _clock;
     private Lease? _lease;
+    private int _startupAttempts;
+    internal string RouteDetail { get; private set; } = "";
 
     internal readonly record struct Tunnel(Guid Id, ulong Luid, uint Index);
     private sealed record Lease(Tunnel Tun, long Written);
@@ -43,6 +45,8 @@ internal sealed class HotspotRoute : IDisposable
     public void Acquire()
     {
         if (_lease != null) throw new InvalidOperationException("已持有热点路由，不能重复创建。");
+        _startupAttempts = 0;
+        RouteDetail = "";
         Write(renew: false);
     }
 
@@ -65,7 +69,7 @@ internal sealed class HotspotRoute : IDisposable
             if (tun.Id == Guid.Empty || tun.Luid == 0 || tun.Index == 0 || (_lease != null && _lease.Tun != tun))
                 throw new InvalidOperationException("热点专用网卡标识已变化。");
             var before = Inspect(tun, renew);
-            if (renew) Verify(tun);
+            if (renew) Verify(tun, before);
             if (verifyOnly || (renew && _lease is { } active && _clock.GetElapsedTime(active.Written).TotalSeconds < 8))
                 return;
             var row = _table.Initialize();
@@ -93,9 +97,13 @@ internal sealed class HotspotRoute : IDisposable
             {
                 if (_table.Target() != tun || Inspect(tun, true) != before)
                     throw new InvalidOperationException("电脑出口或专用网卡发生变化，已停止热点路由。");
-                try { Verify(tun); break; }
-                catch (RouteQueryException error) when (!renew && error.Transient && attempt < 4)
+                if (!renew) _startupAttempts = attempt;
+                try { Verify(tun, before); break; }
+                catch (InvalidOperationException error) when (!renew &&
+                    (error is DesktopConflict or RouteQueryException { Transient: true }))
                 {
+                    if (attempt >= 4)
+                        throw new InvalidOperationException($"启动校验 {attempt} 次仍未通过。{error.Message}", error);
                     _table.WaitForSelection();
                 }
             }
@@ -163,17 +171,55 @@ internal sealed class HotspotRoute : IDisposable
         return new(best.Value, lower, upper);
     }
 
-    private void Verify(Tunnel tun)
+    private sealed class DesktopConflict(uint expected, uint actual) : InvalidOperationException(
+        $"热点专用路由选错接口（预期 {expected}，实际 {actual}）。当前选中了电脑 TUN，无法确认独立出口。")
     {
-        VerifyPath(tun, Low);
-        VerifyPath(tun, High);
-        if (_table.Target() != tun || !Owned(_table.Find(LeaseKey(tun))))
-            throw new InvalidOperationException("校验选路期间热点网卡或路由租约已变化。");
+        public uint Actual { get; } = actual;
     }
 
-    internal sealed class RouteQueryException(uint status, uint index) : InvalidOperationException(
-        $"热点专用网卡选路查询失败（Windows 错误 {status}，接口 {index}），请检查网卡状态后重试。")
+    private void Verify(Tunnel tun, Selection before)
     {
+        string method;
+        try
+        {
+            VerifyPair(tun, before, scoped: false);
+            method = "源地址校验";
+        }
+        catch (DesktopConflict conflict)
+        {
+            // On a forwarding TUN a preferred source can be returned alongside
+            // the desktop route. Ask Windows to select its own source for the
+            // dedicated LUID. Never accept the conflicting route or combine
+            // partial results from different query modes.
+            CheckUnchanged(tun, before);
+            try { VerifyPair(tun, before, scoped: true); }
+            catch (RouteQueryException error)
+            {
+                throw new RouteQueryException(error.Status, tun.Index, conflict.Message);
+            }
+            method = $"接口限定校验 · 电脑 TUN {conflict.Actual}";
+        }
+        CheckUnchanged(tun, before);
+        RouteDetail = $"专用接口 {tun.Index} · {method}" +
+            (_startupAttempts > 1 ? $" · 启动校验 {_startupAttempts} 次" : "");
+    }
+
+    private void CheckUnchanged(Tunnel tun, Selection before)
+    {
+        if (_table.Target() != tun || !Owned(_table.Find(LeaseKey(tun))) || Inspect(tun, true) != before)
+            throw new InvalidOperationException("校验期间电脑出口、热点网卡或路由租约已变化。");
+    }
+
+    private void VerifyPair(Tunnel tun, Selection before, bool scoped)
+    {
+        VerifyPath(tun, before.Lower, Low, scoped);
+        VerifyPath(tun, before.Upper, High, scoped);
+    }
+
+    internal sealed class RouteQueryException(uint status, uint index, string context = "") : InvalidOperationException(
+        $"{context}热点专用网卡选路查询失败（Windows 错误 {status}，接口 {index}），请检查网卡状态后重试。")
+    {
+        internal uint Status { get; } = status;
         // ERROR_NOT_READY, ERROR_NOT_FOUND, ERROR_NO_MATCH, ERROR_NETWORK_UNREACHABLE.
         internal bool Transient { get; } = status is 21 or 1168 or 1169 or 1231;
     }
@@ -181,11 +227,19 @@ internal sealed class HotspotRoute : IDisposable
     // GetBestRoute2 answers a forwarding question. Its on-link next hop
     // can be unspecified or resolved to the queried destination. Its cost
     // and flags must never be used to establish ownership or mutate a row.
-    private void VerifyPath(Tunnel tun, uint destination)
+    private void VerifyPath(Tunnel tun, uint desktop, uint destination, bool scoped)
     {
-        var (route, selected) = _table.BestRoute(tun, _local, destination);
-        if (selected.Family != Inet || selected.IP != _local)
-            throw new InvalidOperationException("热点专用路由选中了其他源地址，请检查网段冲突。");
+        var (route, selected) = scoped ? _table.BestRouteForInterface(tun, destination)
+                                        : _table.BestRoute(tun, _local, destination);
+        bool sourceMatches = selected.Family == Inet && selected.Port == 0 && selected.IP == _local;
+        // Restrict the second query and retries to a positively identified
+        // desktop TUN on the original path. An arbitrary wrong NIC is fatal.
+        if ((sourceMatches || scoped) && route.Index == desktop && route.Index != tun.Index &&
+            route.Luid != 0 && route.Luid != tun.Luid && route.Loopback == 0 &&
+            _table.IsDesktopTunnel(route.Luid, route.Index))
+            throw new DesktopConflict(tun.Index, route.Index);
+        if (!sourceMatches)
+            throw new InvalidOperationException($"热点专用接口 {tun.Index} 选中了其他源地址，请检查网段冲突。");
         if (route.Luid != tun.Luid || route.Index != tun.Index || route.Loopback != 0)
             throw new InvalidOperationException($"热点专用路由选错接口（预期 {tun.Index}，实际 {route.Index}）。");
 
@@ -246,6 +300,8 @@ internal sealed class HotspotRoute : IDisposable
         Row[] Routes(Tunnel tun);
         uint BestInterface(uint destination);
         (Row Route, Address Source) BestRoute(Tunnel tun, uint source, uint destination);
+        (Row Route, Address Source) BestRouteForInterface(Tunnel tun, uint destination);
+        bool IsDesktopTunnel(ulong luid, uint index);
         void WaitForSelection();
         Row Initialize();
         Row? Find(Row key);
@@ -309,6 +365,14 @@ internal sealed class HotspotRoute : IDisposable
             Connected == 1 && DisableDefaultRoutes == 0 && Metric <= int.MaxValue; // NL_MAX_METRIC_COMPONENT
     }
 
+    private static bool TunnelDriver(Adapter nic) =>
+        new[] { "Wintun", "sing-tun", "mihomo", "Clash", "Meta Tunnel" }
+            .Any(s => nic.Description.Contains(s, StringComparison.OrdinalIgnoreCase));
+
+    internal static bool IsDesktopAdapter(Adapter nic) =>
+        nic.Id != Guid.Empty && nic.Name.Equals(WindowsHotspotPlatform.TunName, StringComparison.OrdinalIgnoreCase) &&
+        TunnelDriver(nic);
+
     internal static Guid Identify(IEnumerable<Adapter> adapters, string address = GatewayPlan.Address)
     {
         var local = LocalAddress(address);
@@ -317,8 +381,7 @@ internal sealed class HotspotRoute : IDisposable
         if (matches is not [var tun] || tun.Id == Guid.Empty || tun.HasGateway || tun.PrefixLength != 30 ||
             !tun.Name.Equals(GatewayPlan.Device, StringComparison.OrdinalIgnoreCase) ||
             !tun.Address.Equals(local) ||
-            !new[] { "Wintun", "sing-tun", "mihomo", "Clash", "Meta Tunnel" }
-                .Any(s => tun.Description.Contains(s, StringComparison.OrdinalIgnoreCase)))
+            !TunnelDriver(tun))
             throw new InvalidOperationException("无法唯一确认热点专用 TUN 网卡及其 IPv4 地址。");
         return tun.Id;
     }
@@ -378,7 +441,28 @@ internal sealed class HotspotRoute : IDisposable
             return (row, selected);
         }
 
-        public void WaitForSelection() => Thread.Sleep(100);
+        public bool IsDesktopTunnel(ulong luid, uint index)
+        {
+            if (!OperatingSystem.IsWindows()) return false;
+            var ids = WindowsHotspotPlatform.ReadActiveAddresses().Where(IsDesktopAdapter)
+                .Select(n => n.Id).Distinct().ToArray();
+            if (ids is not [var id] || ConvertInterfaceGuidToLuid(in id, out var desktop) != 0 ||
+                desktop != luid) return false;
+            var row = Interface(luid);
+            return row.Family == Inet && row.Luid == luid && row.Index == index && row.Connected == 1;
+        }
+
+        public (Row Route, Address Source) BestRouteForInterface(Tunnel tun, uint destination)
+        {
+            var luid = tun.Luid;
+            var dst = Address.V4(destination);
+            // Pass a true NULL for the optional source, not an INADDR_ANY sockaddr.
+            uint status = GetBestRouteByLuid(in luid, 0, nint.Zero, in dst, 0, out var row, out var selected);
+            if (status != 0) throw new RouteQueryException(status, tun.Index);
+            return (row, selected);
+        }
+
+        public void WaitForSelection() => Thread.Sleep(200);
 
         public Row Initialize() { InitializeIpForwardEntry(out var row); return row; }
         public Row? Find(Row key)
@@ -404,6 +488,9 @@ internal sealed class HotspotRoute : IDisposable
         [DllImport(Api)] private static extern void FreeMibTable(nint memory);
         [DllImport(Api)] private static extern uint GetBestInterface(uint destination, out uint index);
         [DllImport(Api)] private static extern uint GetBestRoute2(in ulong luid, uint index, in Address source,
+            in Address destination, uint options, out Row route, out Address bestSource);
+        [DllImport(Api, EntryPoint = "GetBestRoute2", ExactSpelling = true)]
+        private static extern uint GetBestRouteByLuid(in ulong luid, uint index, nint source,
             in Address destination, uint options, out Row route, out Address bestSource);
         [DllImport(Api)] private static extern void InitializeIpForwardEntry(out Row row);
         [DllImport(Api)] private static extern uint GetIpForwardEntry2(ref Row row);

@@ -11,7 +11,8 @@ public sealed record GatewayState(bool Enabled, bool Busy, bool Pending, string 
 
 internal sealed record GatewayStats(int Connections, long Upload, long Download, string[] Nodes,
                                     long DirectBytes = 0, long ProxyBytes = 0, int Session = 0,
-                                    string TunnelAddress = GatewayPlan.Address, long Blocked = 0, long LastBlocked = 0);
+                                    string TunnelAddress = GatewayPlan.Address, long Blocked = 0, long LastBlocked = 0,
+                                    string RouteDetail = "");
 internal sealed record GatewayLink(string Name, int Weight);
 
 internal sealed record GatewayPlan(GatewayOptions Options, bool Pin, string Primary, GatewayLink[] Links, long Revision,
