@@ -1,0 +1,7 @@
+{
+  "version": "3.1.0-rc1",
+  "url": "https://github.com/yk23311/ESNetauth_Pro/releases/download/v3.1.0-rc1/ESNetauth_Pro-v3.1.0-rc1-win-x64.zip",
+  "sha256": "5cd7aa6f9de898782babde72f48cdb2419337e38d2a15e54054f99a0db5bcf62",
+  "notes": "v3.1.0-rc1 新增正式版与测试版更新通道，默认使用 GitHub 正式版。新增 Windows 热点自动共享，可独立设置链路聚合、网络代理和 UDP 策略，手机无需手动配置代理。支持独立热点 TUN，保留手动代理。可将代理节点固定在主网卡以减少多公网 IP 计数。自动共享默认关闭，确认后临时切换 ICS，热点可能重连。应用版本更新会短暂中断联网。",
+  "date": "2026-12-30"
+}
