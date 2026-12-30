@@ -582,6 +582,15 @@ func mihomo_validate_provider(provider *C.char) (rc C.int) {
 	return 0
 }
 
+//export mihomo_route_totals
+func mihomo_route_totals(direct, proxied *C.longlong) {
+	d, p := statistic.RouteTotals()
+	if direct != nil && proxied != nil {
+		*direct = C.longlong(d)
+		*proxied = C.longlong(p)
+	}
+}
+
 //export mihomo_start
 func mihomo_start(homeDir *C.char, configPath *C.char) (rc C.int) {
 	stateMu.Lock()

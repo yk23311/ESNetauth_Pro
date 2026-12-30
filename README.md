@@ -1,6 +1,6 @@
 # ESNetauth_Pro
 
-**湖南电信校园网 Windows 客户端** · v3.1.0-rc1 · Windows 10/11 x64 · MIT
+**湖南电信校园网 Windows 客户端** · v3.1.0-rc2 · Windows 10/11 x64 · MIT
 
 每张网卡独立探测、认证和保持会话。多张以太网卡、Wi-Fi 网卡和无需认证的普通网络可以同时使用。内置 mihomo 支持按新连接加权分流、订阅节点、进程直连和 TUN。
 
@@ -12,6 +12,7 @@
 - **账号与认证**　可保存 1–64 条账号记录。每个校园账号同时最多使用一个 Windows 端和一个安卓端。各卡独立探测门户、取票、认证、心跳及注销，普通网络只探测连通性。
 - **加权聚合**　自动参考网卡协商速率，或逐卡指定 1–100 的权重。掉线的出口移出分流列表，可用后重新加入。
 - **网络代理**　支持订阅链接、导入 Clash 节点、节点切换与测速、规则分流。网络代理和链路聚合分别控制，默认均关闭。
+- **国内直连**　规则模式默认按中国大陆域名和目标 IP 识别直连流量。开启聚合后，多张网卡按权重分配新连接。电脑和热点可独立切换分流模式。
 - **Windows 热点共享**　自动共享让手机无需配置代理。热点可独立使用聚合和代理节点，支持 IPv4 TCP、UDP，保留手动代理。
 - **系统代理与 TUN**　按需让应用使用代理。TUN 使用自动路由、fake-ip 和 DNS 劫持，需要管理员权限及系统支持的 Wintun 驱动。
 - **分流与进程直连**　可编辑 `rules.txt` 和 `bypass_processes.txt`。后者默认包含网心云 PCDN 相关进程。随包提供 `*.default.txt` 恢复模板。
@@ -31,14 +32,14 @@
 
 ## 下载与校验
 
-[GitHub 最新正式版](https://github.com/yk23311/ESNetauth_Pro/releases/latest) · [v3.1.0-rc1 测试版](https://github.com/yk23311/ESNetauth_Pro/releases/tag/v3.1.0-rc1) · 使用本地构建时，安装包、ZIP 和更新清单请取自同一输出目录。
+[GitHub 最新正式版](https://github.com/yk23311/ESNetauth_Pro/releases/latest) · [v3.1.0-rc2 测试版](https://github.com/yk23311/ESNetauth_Pro/releases/tag/v3.1.0-rc2) · 使用本地构建时，安装包、ZIP 和更新清单请取自同一输出目录。
 
-当前分支源码为测试版 **3.1.0-rc1**。请使用同一构建中的 GUI、宿主 DLL 和 mihomo DLL。安装包和 ZIP 的实际 SHA-256 见各自随附的 `.sha256` 文件，ZIP 内的 `SHA256SUMS.txt` 列出各文件的校验值。旧版本的校验值不能用于新包。
+当前分支源码为测试版 **3.1.0-rc2**。请使用同一构建中的 GUI、宿主 DLL 和 mihomo DLL。安装包和 ZIP 的实际 SHA-256 见各自随附的 `.sha256` 文件，ZIP 内的 `SHA256SUMS.txt` 列出各文件的校验值。旧版本的校验值不能用于新包。
 
 ## 安装
 
 ### 安装版（推荐）
-1. 双击 `ESNetauth_Pro-Setup-3.1.0-rc1-win-x64.exe` → UAC 选「是」；
+1. 双击 `ESNetauth_Pro-Setup-3.1.0-rc2-win-x64.exe` → UAC 选「是」；
 2. 按向导装到 `Program Files\ESNetauth_Pro`（开始菜单 + 桌面快捷方式）；
 3. 安装完成 → 启动（还会弹一次 UAC）；
 4. 卸载：Windows 设置 → 应用，或安装目录的 `unins000.exe`。
@@ -48,7 +49,7 @@
 - 安装到 Program Files 属全局安装，需要管理员。
 
 ### 绿色版
-解压 `ESNetauth_Pro-v3.1.0-rc1-win-x64.zip` 到任意目录，运行 `ESNetauth_Pro.exe`（会弹 UAC）。
+解压 `ESNetauth_Pro-v3.1.0-rc2-win-x64.zip` 到任意目录，运行 `ESNetauth_Pro.exe`（会弹 UAC）。
 
 ### 升级与迁移
 
@@ -86,6 +87,22 @@
 
 **权重控制新建出站连接的分配比例。** 例如两张卡的权重分别为 30 和 10，每轮四个连接分配约为三个和一个。单条 TCP 连接只使用一个出口，已有连接不会迁移。掉线时应用可能需要重连。实际速度与互联网带宽、远端限速、连接复用和每条连接传输的数据量有关，不能保证达到各卡标称速率之和。只有进入代理内核且命中聚合路径的流量才会分配到多张网卡。
 
+### 国内网站与 IP 直连
+
+1. 在「代理 → 代理控制」把分流模式设为「规则」。如需多网卡分流，开启「链路聚合」，确保至少两张参与聚合的网卡在线。
+2. 在「代理 → 分流规则」核对下表中的三个开关。初次使用和从旧版本升级时，缺失的设置默认开启。修改会自动保存，运行中的连接可能短暂中断。
+3. 查看「分流统计」。今日直连和今日代理分别累计电脑与热点内核实际转发的 TCP、UDP 上下行字节，直连占比为直连流量除以两者之和。未经过内核的流量不计入。统计只在本机保存当天总量，不保存访问记录。退出软件或停止热点时，最后一次采样可能略有偏差。
+
+| 开关 | 在规则模式下的作用 |
+| --- | --- |
+| 国内网站直连 | 匹配域名库中的中国大陆网站以及 `.cn`、`.中国`、`.公司`、`.网络` 后缀。 |
+| 国内 IP 直连 | 直接访问 IP 或域名未命中时，按目标 IP 所属地区判断。域名可能需要先解析。 |
+| 国内直连参与链路聚合 | 同时开启对应出口的链路聚合后，按权重分配国内直连的新连接。关闭此项后，电脑按系统路由直连，自动共享的热点经主网卡直连。 |
+
+未命中上述规则的电脑流量继续匹配自定义兜底或订阅规则。全局模式跳过国内直连。要让特定网站始终走节点，可在 `rules.txt` 中添加具体的域名规则，例如 `DOMAIN-SUFFIX,example.com,proxy-select`。
+
+**规则库**　桌面程序内置 `GeoSite.dat` 和 `geoip.metadb`，首次启动自动释放，无需先下载。在「国内规则库」查看状态和更新日期。点「手动更新」从 [MetaCubeX/meta-rules-dat](https://github.com/MetaCubeX/meta-rules-dat/releases/tag/latest) 获取两份数据并校验 SHA-256。点「恢复默认」可换回内置版本，保留自定义规则和进程名单。两种操作均需完全退出并重新启动软件才生效。
+
 ### 代理为什么可能占两个设备名额
 
 如果节点连接和健康检查轮流经 Wi-Fi、以太网拨出，服务商可能看到同一订阅使用两个公网 IP。按网卡测速也可能产生第二个来源。这与校园账号的 Windows 端和安卓端名额无关。部分服务商会保留近期 IP，或按客户端和会话计数。
@@ -96,14 +113,14 @@
 
 1. 在「代理 → 热点共享」打开 Windows 移动热点设置，开启热点并设置密码。手机原先配置过手动代理时，先将该 Wi-Fi 的代理设为「无」。
 2. 选择 **自动共享**。默认开启「热点链路聚合」，按参与聚合的在线网卡权重分配新连接。关闭聚合后走主网卡。手机无需安装应用。
-3. 「热点网络代理」默认关闭。可在电脑代理开或关时独立启用，使用已导入的节点，自动选点或指定一个节点。热点不套用电脑的进程名单和分流规则。勾选后请确认 UDP 策略。
+3. 「热点网络代理」默认关闭。打开后可自动选点或指定已导入的节点。默认「规则模式」沿用「分流规则」中的三个国内直连开关，未命中时走热点节点。「全局模式」跳过国内直连。两种模式都保留热点入口防护，不套用电脑的进程名单、自定义规则或订阅规则。热点的模式、聚合和节点可独立于电脑选择。
 4. 打开「自动共享」并确认切换。手机连上 Wi-Fi 后即可尝试上网。运行中修改选项需点「应用」，可能造成热点重连。开关仅本次运行有效。
 
 | 热点出口 | IPv4 TCP 和 UDP |
 |---|---|
 | 关闭热点网络代理 | 聚合直连，关闭热点聚合时从主网卡直连 |
-| 开启代理，兼容优先 | 优先使用节点。节点声明不支持 UDP 时，允许 UDP 经直连出口发送 |
-| 开启代理，严格代理 | 节点声明不支持 UDP 时拒绝该流量，部分游戏或通话可能不可用 |
+| 开启代理，兼容优先 | 节点声明不支持 UDP 时，待代理的 UDP 流量可改走直连出口 |
+| 开启代理，严格代理 | 节点声明不支持 UDP 时拒绝待代理的 UDP 流量，部分游戏或通话可能不可用 |
 
 节点声明支持 UDP 但实际不可用时，不会因超时而改走直连。策略针对进入专用 TUN 的业务流量，不能保证系统 DNS、IPv6 或未经过该接口的流量使用代理。UDP 可能复用同一源端口的会话，目标过滤不能替代网络隔离。仅允许可信设备接入。
 
@@ -124,6 +141,9 @@
 | `sessions.json` / `wifi.json` | 旧版主副会话分配与副会话设置，供迁移和兼容使用 |
 | `session.json` / `session-wifi.json` / `session-link-N.json` | 每张网卡独立的会话票据，N 为本地编号 |
 | `proxy.json` | 代理设置、受保护的订阅地址及控制密钥、节点统计和系统代理恢复信息 |
+| `GeoSite.dat` / `geoip.metadb` | 国内域名库和 IP 库，可在「代理 → 分流规则」中更新或恢复 |
+| `rule-data.active.json` / `rule-data.pending` | 当前规则库的日期和校验值，以及下次启动时应用的数据包 |
+| `route-traffic.json` | 本地日期和当天直连、代理流量总量 |
 | `rules.txt` | 自定义分流规则，mihomo 语法，一行一条 |
 | `bypass_processes.txt` | 不走代理的进程，一行一个，可用 `*` 和 `?` 通配 |
 | `rules.default.txt` / `bypass_processes.default.txt` | 缺失时自动恢复用的模板 |
@@ -146,16 +166,18 @@ IP-CIDR,10.0.0.0/8,DIRECT,no-resolve
 PROCESS-NAME,somegame.exe,dual-direct
 ```
 
-- **规则模式的生成顺序**。内置热点防护、热点直连选择和模式选择先执行，选择规则模式后依次匹配以下规则。
-  1. `bypass_processes.txt` 的 `PROCESS-NAME` / `PROCESS-NAME-WILDCARD` → `DIRECT`（仅「网络代理」开时）
-  2. 各账号配置的门户地址或域名 → `DIRECT`
-  3. **`rules.txt` 的规则**
-  4. 订阅里的 `rules:`（自动改写：`DIRECT`→`dual-direct`/`DIRECT`、`REJECT*`/`PASS` 保留、其余→`proxy-select`）
-  5. 兜底 `MATCH`（自动追加在最后，若前文没有 MATCH）
+- **电脑规则模式的匹配顺序**。内置热点入口防护、手动代理出口和模式选择先执行，之后依次匹配以下规则。
+  1. 认证门户、本机、私网和保留网段直连。
+  2. `rules.txt` 中具体的 `REJECT` 和 `REJECT-DROP` 拒绝规则。
+  3. `bypass_processes.txt` 的进程直连名单，仅在「网络代理」开启时生效。
+  4. `rules.txt` 中其余具体规则，按文件顺序匹配。
+  5. 国内域名和后缀、国内 IP，按开关选择是否直连和参与聚合。
+  6. 自定义 `MATCH`。若没有自定义 `MATCH`，再匹配订阅规则。订阅中的 `DIRECT` 随聚合开关使用 `dual-direct` 或 `DIRECT`，保留拒绝和 `PASS`，其他目标改为 `proxy-select`。
+  7. 若尚无 `MATCH`，自动追加兜底规则。开启网络代理时使用所选节点，仅开聚合时使用 `dual-direct`。
 - **可用目标（TARGET）**：`DIRECT`、`REJECT`、`REJECT-DROP`、`PASS`、`proxy-select`（当前节点）、`proxy-auto`、`dual-direct`（链路聚合）、`eth-direct`、`wifi-direct`
 - 写法：`TYPE,PAYLOAD,TARGET[,no-resolve]`；支持 `AND`/`OR`/`NOT` 括号复合规则；`MATCH,TARGET` 兜底规则。
 - 无效行或当前模式未定义的目标会跳过并记录警告。聚合开启时，`dual-direct` 仍是多卡聚合组名。`eth-direct` 和 `wifi-direct` 只在各自类型的可用线路中选择，指定类型全部掉线时会拒绝该连接。
-- 模板 `packaging/rules.txt`（随包为 `rules.txt` / `rules.default.txt`）包含 6 条默认直连：`DOMAIN-SUFFIX,local`、`127.0.0.0/8`、`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`、`100.64.0.0/10`（TUN 保留段）→ `DIRECT`。**删掉 `rules.txt` 会失去这些直连保护**（会自动从 `rules.default.txt` 恢复）。
+- 若 `rules.txt` 缺失，程序会尝试从 `rules.default.txt` 恢复。即使模板也缺失，规则模式仍保留本机、私网和 `100.64.0.0/10` 等网段的直连保护。
 - 在「代理 → 分流规则」点「编辑 rules.txt」。保存文件后，重新开关网络代理或链路聚合使主配置重新生成。使用订阅并已开启网络代理时，也可以刷新订阅。
 
 ### `bypass_processes.txt` —— 不走代理的进程
@@ -180,9 +202,9 @@ PROCESS-NAME,somegame.exe,dual-direct
 | 通道 | GitHub 默认清单 | 接收的版本 |
 | --- | --- | --- |
 | 正式版 | [最新正式版](https://github.com/yk23311/ESNetauth_Pro/releases/latest/download/update.json) | 正式发布的版本 |
-| 测试版 | [最新预发布版](https://raw.githubusercontent.com/yk23311/ESNetauth_Pro/beta/updates/beta.json) | 仅预发布版本，例如 `3.1.0-rc1` |
+| 测试版 | [最新预发布版](https://raw.githubusercontent.com/yk23311/ESNetauth_Pro/beta/updates/beta.json) | 仅预发布版本，例如 `3.1.0-rc2` |
 
-从旧版本升级会保留原有地址作为正式版源。「恢复默认」仅重置当前通道，保存后生效。切换通道需重新检查更新，不会自动安装或降级。测试版暂未发布时不会转查正式版。同一版本的正式版优先级高于 RC，因此 `3.1.0-rc1` 可升级至 `3.1.0`。
+从旧版本升级会保留原有地址作为正式版源。「恢复默认」仅重置当前通道，保存后生效。切换通道需重新检查更新，不会自动安装或降级。测试版暂未发布时不会转查正式版。版本顺序为 `3.1.0-rc1` → `3.1.0-rc2` → `3.1.0`。RC1 用户可在测试版通道检查 RC2，正式版发布后可切回正式版。
 
 旧版客户端如需接收测试版，可手动填写以下清单地址并保存。如果已使用本地 `3.1.0` 构建，更新器不会降级到 RC。
 
@@ -197,8 +219,8 @@ https://raw.githubusercontent.com/yk23311/ESNetauth_Pro/beta/updates/beta.json
 ### 更新清单 `update.json`
 ```json
 {
-  "version": "3.1.0-rc1",
-  "url": "ESNetauth_Pro-v3.1.0-rc1-win-x64.zip",
+  "version": "3.1.0-rc2",
+  "url": "ESNetauth_Pro-v3.1.0-rc2-win-x64.zip",
   "sha256": "<zip 的 sha256>",
   "notes": "更新说明",
   "date": "2026-12-30"
@@ -246,6 +268,8 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 # 需要代理内核时，从外部 mihomo v1.19.35 源码构建 build/mihomo.dll：
 powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\build_mihomo_dll.ps1 -MihomoSrc <mihomo 源码目录>
+# 按 packaging/rule-data.json 获取并校验 GUI 内置的两份规则库
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\prepare_rule_data.ps1
 dotnet build gui/ESNetauthPro.Gui/ESNetauthPro.Gui.csproj -c Release
 
 # 测试构建（独立目录）
@@ -261,7 +285,9 @@ ctest --test-dir build-tests --output-on-failure --timeout 30
 
 ### 发布打包（安装包 + 绿色包）
 
-需要 Inno Setup 6 的 `ISCC.exe`、由本仓库脚本生成的 `build/mihomo.dll` 与同目录 `mihomo.dll.build.json`，并另备 `geoip.metadb`。构建脚本要求干净的上游 `v1.19.35` 源码，提交 `af0c8cd6fe314e01cad8bb6bfbe3df717262a1a0`。打包会核对上游版本、提交、包装源码和 DLL 的 SHA-256。可用 `-GeoIpPath` 指定数据文件并通过 `-GeoIpSha256` 核对可信摘要。`-StagingDir` 只作父目录，每次打包均使用独立子目录。
+需要 Inno Setup 6 的 `ISCC.exe`、由本仓库脚本生成的 `build/mihomo.dll` 与同目录 `mihomo.dll.build.json`。构建脚本要求干净的上游 `v1.19.35` 源码，提交 `af0c8cd6fe314e01cad8bb6bfbe3df717262a1a0`。打包会核对上游版本、提交、包装源码和 DLL 的 SHA-256。`-StagingDir` 只作父目录，每次打包均使用独立子目录。
+
+`tools/prepare_rule_data.ps1` 按 `packaging/rule-data.json` 准备 `build/GeoSite.dat` 和 `build/geoip.metadb`，发布时内嵌到 EXE。可传 `-SourceDirectory` 从本地目录读取这两份文件，仍需匹配清单中的校验值。为兼容旧版更新器的文件白名单，ZIP 同时保留独立的 `geoip.metadb`。打包时仍可通过 `-GeoIpPath` 指定 IP 库，若与清单不同，必须用 `-GeoIpSha256` 提供可信摘要。
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\installer\build_installer.ps1
@@ -269,7 +295,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\installer\build_installer.
 
 发布到 GitHub Releases 时追加 `-GitHubRelease`，随 ZIP 上传带固定版本下载地址的 `update.json` 和保留相对路径的 `update-local.json`。常规构建只生成使用相对路径的 `update.json`。测试版在 GitHub 标为预发布，核对已上传的版本化 ZIP 后，将在线 `update.json` 同步至 `beta` 分支的 `updates/beta.json`。
 
-自动完成：单文件 self-contained 发布（`PublishSingleFile`）→ UAC 清单校验 → 组装 staging → 生成 `ESNetauth_Pro-v3.1.0-rc1-win-x64.zip` / `update.json` → 用 Inno Setup 编译安装包。
+自动完成：单文件 self-contained 发布（`PublishSingleFile`）→ UAC 清单校验 → 组装 staging → 生成 `ESNetauth_Pro-v3.1.0-rc2-win-x64.zip` / `update.json` → 用 Inno Setup 编译安装包。
 
 ### 目录结构
 
@@ -291,7 +317,7 @@ docs/          对外技术文档（见下）
 
 - [本机 HTTP API 契约](docs/04-WebAPI契约.md)
 - [GUI API](docs/12-GUI-API.md)
-- [链路聚合 / 网络代理独立开关](docs/10-链路聚合与网络代理独立开关.md)
+- [链路聚合 / 网络代理独立开关（早期双网卡设计）](docs/10-链路聚合与网络代理独立开关.md)
 - [mihomo 进程内 DLL 集成说明](docs/21-mihomo-DLL.md)
 - [安装包与更新程序](docs/24-安装包与更新程序.md)
 
@@ -301,7 +327,9 @@ docs/          对外技术文档（见下）
 |---|---|
 | 校园网认证 | 连接、心跳、状态检查及注销访问所选门户。静态通道认证前还会向 `218.77.121.110:9000` 发送 UDP 注册，动态通道跳过该步骤。门户支持 IPv4 或可解析到 IPv4 的域名。 |
 | 连通性探测 | 默认访问 `http://connect.rom.miui.com/generate_204`。失败且有剩余时间时按顺序尝试 `223.5.5.5`、`1.1.1.1`、`119.29.29.29` 的 HTTP 根路径。回环测试不会访问这些回退地址。 |
-| 代理与聚合 | 订阅操作请求用户填写的地址，代理流量使用所选节点。节点健康检查与手动测速分别使用 HTTPS 和 HTTP 访问 `www.gstatic.com/generate_204`。聚合复用每张网卡的可用状态，自动权重读取本机链路速率。TUN 配置的 DNS 为 `223.5.5.5` 和 `119.29.29.29`。 |
+| 代理与聚合 | 订阅操作请求用户填写的地址，代理流量使用所选节点。节点健康检查与手动测速分别使用 HTTPS 和 HTTP 访问 `www.gstatic.com/generate_204`。聚合复用每张网卡的可用状态，自动权重读取本机链路速率。 |
+| 内核 DNS | 电脑用 `223.5.5.5` 和 `119.29.29.29` 引导解析。节点、直连和命中的国内域名使用 `dns.alidns.com`、`doh.pub` 的 DoH。热点的节点和直连解析使用前述两个国内 DNS 地址。使用代理时，其他域名可经所选节点向 `1.1.1.1` 和 `8.8.8.8` 发起 DoH 请求。 |
+| 国内规则库 | 仅在手动更新时访问 GitHub 上的 MetaCubeX/meta-rules-dat 发布信息和数据文件，核对发布信息中的 SHA-256。恢复默认使用本地内置数据。 |
 | 热点共享 | 自动共享经确认后创建专用 TUN 和临时路由，切换并记录 ICS 来源。手动代理仅绑定热点 IPv4 并接收同子网的 TCP 代理请求。两种模式均不向局域网开放本地 API。 |
 | 软件更新 | 手动检查时读取所选更新清单，下载时访问该清单指定的包地址。 |
 

@@ -4,7 +4,7 @@
 
 此前 `ESNetauth_Pro.exe` 已把 Avalonia GUI 与 C11 本地后端合并为单进程（`ESNetauth_Pro.exe` + 进程内 `ESNetauthProHost.dll`），但代理内核仍通过 `CreateProcessW` 启动外部 `mihomo.exe` 子进程。
 
-本改动将 mihomo Meta `v1.19.35`（`with_gvisor`）编译为 Go `-buildmode=c-shared` 动态库 `mihomo.dll`，由 C 后端 `src/apps/websrv/proxy.c` 通过 `GetFullPathNameW` + `LoadLibraryExW(LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32)` + `GetProcAddress` 在进程内加载并管理生命周期，彻底消除 `mihomo.exe` 子进程，实现运行时仅 `ESNetauth_Pro.exe` 单一进程。
+本改动将 mihomo Meta `v1.19.35`（`with_gvisor`）编译为 Go `-buildmode=c-shared` 动态库 `mihomo.dll`，由 C 后端 `src/apps/websrv/proxy.c` 通过 `GetFullPathNameW` + `LoadLibraryExW(LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32)` + `GetProcAddress` 在进程内加载并管理生命周期，彻底消除 `mihomo.exe` 子进程，普通桌面模式仅需一个客户端进程。自动热点共享会额外启动一个隔离的客户端工作进程，用独立的配置、规则库副本和 TUN。
 
 ## 仓库文件
 
@@ -22,6 +22,7 @@
 
 | 符号 | 签名 | 说明 |
 | --- | --- | --- |
+| `mihomo_route_totals` | `void mihomo_route_totals(long long* direct, long long* proxied)` | 返回当前进程直连和代理的上下行累计字节，桌面和热点各自读数。统计不包含内部拨号和健康检查 |
 | `mihomo_validate_provider` | `int mihomo_validate_provider(const char* provider)` | 使用上游 YAML 库、配置类型和结构解码器，检查非空节点、重复名称、类型和必填字段。成功返回 0，格式无效返回非 0。旧版 DLL 缺少此导出时拒绝覆盖订阅与节点 |
 | `mihomo_set_log_file` | `int mihomo_set_log_file(const char* log_path)` | 将 mihomo 的 `logrus` 输出重定向到指定文件（追加写入，超过 5 MB 自动轮转为 `.1`）；传 `NULL` 或 `""` 关闭并释放文件句柄 |
 | `mihomo_start` | `int mihomo_start(const char* home_dir, const char* config_path)` | 设置 HomeDir/ConfigPath，预检 `external-controller` 端口，先执行 `executor.ApplyConfig` 并校验 `mixed-port` 与 TUN（若启用）再启动 ExternalController，最后通过带 `Bearer <secret>` 的 `GET /version` 校验就绪后才置位运行标志；返回 `0` 成功，非 `0` 失败 |
@@ -30,6 +31,12 @@
 | `mihomo_copy_last_error` | `int mihomo_copy_last_error(char* buf, int cap)` | 线程安全拷贝最近一次 UTF-8 错误信息（保证不截断多字节 UTF-8 字符），返回完整字节长度 |
 | `mihomo_last_error` | `const char* mihomo_last_error(void)` | 将最近一次错误信息拷贝至调用线程的线程本地缓冲区（Windows FLS，线程退出自动释放）并返回（同一线程下一次调用前有效，无堆分配泄漏；仍建议优先使用 `mihomo_copy_last_error`） |
 | `mihomo_version` | `const char* mihomo_version(void)` | 返回注入的内核版本字符串（如 `"v1.19.35"`） |
+
+## RC2 的分流与统计
+
+`tools/build_mihomo_dll.ps1` 通过 Go 构建覆盖文件在固定版本的 TCP 和 UDP 计数位置累加字节。每条连接只在创建时判断一次出口，代理节点的底层直连不会重复计数。构建时还限定 MMDB 使用 `geoip.metadb`，避免误读旧库。手动热点直连入口使用直连解析器，并按同一 IP 检查私网范围和拨号。所有覆盖只在本次构建生效，不改写上游源码。
+
+打包脚本核对包装源码、`stats/route.go`、构建脚本和 DLL 的 SHA-256。可以从项目根目录执行 `go test src/mihomo_dll/stats/route.go src/mihomo_dll/stats/route_test.go` 离线验证计数分类。另可在已缓存依赖的固定上游仓库使用 `go run -mod=readonly <本项目绝对路径>/tests/RuleData/offline.go <GeoSite.dat路径> <geoip.metadb路径>` 检查内置域名和地址样本，程序只查询文件。
 
 ## 可复现构建方法
 

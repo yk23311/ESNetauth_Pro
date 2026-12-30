@@ -100,6 +100,15 @@ public sealed class ProxyStatusDto
     [JsonPropertyName("pin_proxy")]
     public bool PinProxy { get; set; }
 
+    [JsonPropertyName("cn_domain")]
+    public bool CnDomain { get; set; } = true;
+
+    [JsonPropertyName("cn_ip")]
+    public bool CnIp { get; set; } = true;
+
+    [JsonPropertyName("cn_aggregate")]
+    public bool CnAggregate { get; set; } = true;
+
     [JsonPropertyName("waiting_for_primary")]
     public bool WaitingForPrimary { get; set; }
 

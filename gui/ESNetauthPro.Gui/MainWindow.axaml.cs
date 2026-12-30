@@ -66,6 +66,8 @@ public partial class MainWindow : Window
         OverviewPage.OpenAdapters = () => { SelectTab(3); SettingsPage.OpenAdapters(); };
         ProxyPage.Initialize(_api, ForceRefreshStatusAsync, ForceRefreshNodesAsync, MarkUserMutation, _cts.Token);
         ProxyPage.GatewayRequested += RequestGateway;
+        ProxyPage.RuleDataRequested += RequestRuleData;
+        ProxyPage.SetRuleDataStatus("检查中", "检查中", "—", true);
         _gateway.InspectRecovery();
         ProxyPage.SetGatewayState(_gateway.State);
         ProxyPage.HotspotRequested += SetHotspotEnabled;
@@ -711,6 +713,21 @@ public partial class MainWindow : Window
 
         try
         {
+            if (!restart)
+            {
+                try
+                {
+                    var stamp = await Task.Run(RuleDataService.Current.Prepare, _cts.Token);
+                    _ruleDate = stamp.Date.ToString("yyyy-MM-dd");
+                    _ruleState = "已校验";
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    _ruleState = "请恢复内置库";
+                }
+                if (_cts.IsCancellationRequested || _isExiting) return;
+                ProxyPage.SetRuleDataStatus(_ruleState, _ruleState, _ruleDate, false);
+            }
             var launch = restart
                 ? await CoreServiceLauncher.RestartAsync(
                     _api,
@@ -787,6 +804,8 @@ public partial class MainWindow : Window
 
     private void OnWindowClosed(object? sender, EventArgs e)
     {
+        PresentTraffic();
+        _routes.Save();
         _hotspot.SetEnabled(false);
         if (!IsExitCompleted) _ = BeginGatewayStop();
         _pollTimer.Stop();
@@ -884,6 +903,7 @@ public partial class MainWindow : Window
             OverviewPage.UpdateProxy(proxyTask.Result);
             _ = RefreshHotspotAsync(proxyTask.Result);
             TrackGateway(linksTask.Result, proxyTask.Result);
+            PresentTraffic();
 
             if (proxyTask.Result is not null)
             {

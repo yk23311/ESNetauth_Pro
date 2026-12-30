@@ -2589,9 +2589,8 @@ static void proxy_bypass_processes(void)
     CHECK(strcmp(na_json_str(na_json_at(bp, 3)), "plugin_*.exe") == 0);
     na_json_free(root);
 
-    /* 3) build_config with np=true, tun=true emits find-process-mode: strict, escapes quotes,
-     *    puts PROCESS-NAME / PROCESS-NAME-WILDCARD ahead of portal & conflicting sub rules,
-     *    and does NOT hardcode 100.64.0.0/10 when rules.txt is absent. */
+    /* 3) Process bypass follows portal and LAN protection even without rules.txt.
+     *    It still wins over conflicting subscription rules. */
     const char* sample_sub =
         "rules:\n"
         "  - PROCESS-NAME,OneThingPcLite.exe,PROXY\n"
@@ -2613,11 +2612,10 @@ static void proxy_bypass_processes(void)
     const char* p_sub = strstr(rules_pos, "DOMAIN-SUFFIX,example.com,proxy-select");
     CHECK(p_ot != NULL && p_quote != NULL && p_q != NULL && p_wc != NULL);
     CHECK(p_portal != NULL && p_sub_conflict != NULL && p_sub != NULL);
-    CHECK(strstr(rules_pos, "100.64.0.0/10") == NULL);
-    /* Bypass is first after the internal safety and mode rules. */
-    CHECK(p_ot == rules_pos + strlen(ROUTING_PREFIX("dual-direct")));
-    CHECK(p_ot < p_quote && p_quote < p_q && p_q < p_wc && p_wc < p_portal &&
-          p_portal < p_sub_conflict && p_sub_conflict < p_sub);
+    const char* p_lan = strstr(rules_pos, "IP-CIDR,100.64.0.0/10,DIRECT,no-resolve");
+    CHECK(p_portal == rules_pos + strlen(ROUTING_PREFIX("dual-direct")));
+    CHECK(p_lan && p_portal < p_lan && p_lan < p_ot && p_ot < p_quote && p_quote < p_q &&
+          p_q < p_wc && p_wc < p_sub_conflict && p_sub_conflict < p_sub);
     free(yaml);
 
     /* 4) build_config with np=false, la=true must NOT emit PROCESS-NAME / PROCESS-NAME-WILDCARD rules. */
@@ -2653,7 +2651,7 @@ static void proxy_bypass_processes(void)
     const char* p_c = strstr(rules_pos, "  - 'PROCESS-NAME,CustomApp.exe,DIRECT'\n");
     p_portal = strstr(rules_pos, "  - IP-CIDR,175.12.104.1/32,DIRECT,no-resolve\n");
     CHECK(p_qw != NULL && p_q != NULL && p_c != NULL && p_portal != NULL);
-    CHECK(p_qw < p_q && p_q < p_c && p_c < p_portal);
+    CHECK(p_portal < p_qw && p_qw < p_q && p_q < p_c);
     free(yaml);
 
     /* 6) Validation: invalid types / chars / pure wildcards / leading # / length / count -> 400. */
@@ -3019,6 +3017,18 @@ static size_t count_substr(const char* haystack, const char* needle)
     return count;
 }
 
+static void check_builtin_rules(const char* rules, const char* prefix, const char* suffix, const char* fallback)
+{
+    CHECK(!strncmp(rules, prefix, strlen(prefix)));
+    const char* portal = strstr(rules, "  - IP-CIDR,175.12.104.1/32,DIRECT,no-resolve\n");
+    const char* local = strstr(rules, "  - IP-CIDR,100.64.0.0/10,DIRECT,no-resolve\n");
+    const char* cn = strstr(rules, suffix);
+    const char* match = strstr(rules, "  - MATCH,");
+    CHECK(portal && local && cn && match && portal == rules + strlen(prefix));
+    CHECK(portal < local && local < cn && cn < match && !strcmp(match, fallback));
+    CHECK(!strstr(rules, "GEOSITE,") && !strstr(rules, "GEOIP,"));
+}
+
 static void proxy_rules(void)
 {
     CreateDirectoryA("p3-proxy-rules-dir", NULL);
@@ -3054,14 +3064,17 @@ static void proxy_rules(void)
 
     char err[256] = {0};
 
-    /* 1) Missing both rules.txt and rules.default.txt: after the shared security and mode prelude only portal + MATCH,
-     *    and status exposes non-empty rules_warning (H1 + L4). */
+    /* 1) Without rules.txt, its template or geo files, retain built-in
+     *    protection, suffixes and a single fallback. Report missing files. */
     struct response r;
     p3_exchange(f.server, GET("/api/proxy/status"), &r);
     CHECK(r.status == 200);
     na_json_t* st = json(&r);
     const char* rw = string(st, "rules_warning");
     CHECK(rw != NULL && strstr(rw, "rules.default.txt") != NULL);
+    CHECK(na_json_bool(na_json_get(st, "cn_domain"), false));
+    CHECK(na_json_bool(na_json_get(st, "cn_ip"), false));
+    CHECK(na_json_bool(na_json_get(st, "cn_aggregate"), false));
     na_json_free(st);
 
     char* yaml = na_proxy_build_config_for_test(f.app->proxy, false, true, true, "Ethernet", NULL,
@@ -3069,10 +3082,8 @@ static void proxy_rules(void)
     CHECK(yaml != NULL);
     const char* rules_pos = strstr(yaml, "\nrules:\n");
     CHECK(rules_pos != NULL);
-    CHECK(strcmp(rules_pos,
-                 ROUTING_PREFIX("eth-direct")
-                 "  - IP-CIDR,175.12.104.1/32,DIRECT,no-resolve\n"
-                 "  - MATCH,proxy-select\n") == 0);
+    check_builtin_rules(rules_pos, ROUTING_PREFIX("eth-direct"),
+                        "DOMAIN-SUFFIX,cn,DIRECT\n", "  - MATCH,proxy-select\n");
     free(yaml);
 
     yaml = na_proxy_build_config_for_test(f.app->proxy, true, false, true, "Ethernet", "Wi-Fi",
@@ -3080,10 +3091,8 @@ static void proxy_rules(void)
     CHECK(yaml != NULL);
     rules_pos = strstr(yaml, "\nrules:\n");
     CHECK(rules_pos != NULL);
-    CHECK(strcmp(rules_pos,
-                 ROUTING_PREFIX("dual-direct")
-                 "  - IP-CIDR,175.12.104.1/32,DIRECT,no-resolve\n"
-                 "  - MATCH,dual-direct\n") == 0);
+    check_builtin_rules(rules_pos, ROUTING_PREFIX("dual-direct"),
+                        "DOMAIN-SUFFIX,cn,dual-direct\n", "  - MATCH,dual-direct\n");
     free(yaml);
 
     yaml = na_proxy_build_config_for_test(f.app->proxy, false, false, false, "Ethernet", NULL,
@@ -3097,7 +3106,7 @@ static void proxy_rules(void)
                  "  - MATCH,DIRECT\n") == 0);
     free(yaml);
 
-    /* 2) Full precedence: bypass -> portal -> rules.txt -> sub rules -> MATCH (no dup MATCH).
+    /* 2) Full precedence: portal -> reject -> bypass -> custom -> CN -> sub -> MATCH.
      *    Also verify BOM, # comments, blank lines, whitespace trimming, single-quote escaping,
      *    compound rule parens, and skipping malformed/unknown-target lines. */
     const char* bp_txt = "OneThingPcLite.exe\n";
@@ -3160,15 +3169,16 @@ static void proxy_rules(void)
     const char* r_rej = strstr(rules_pos, "  - 'DOMAIN-KEYWORD,ads,REJECT'\n");
     const char* r_quote = strstr(rules_pos, "  - 'PROCESS-NAME,a''b.exe,DIRECT'\n");
     const char* r_and = strstr(rules_pos, "  - 'AND,((DOMAIN,x.test),(NETWORK,UDP)),PASS'\n");
+    const char* r_cn = strstr(rules_pos, "  - DOMAIN-SUFFIX,cn,dual-direct\n");
     const char* r_sub_d = strstr(rules_pos, "  - 'DOMAIN-SUFFIX,sub-direct.test,dual-direct'\n");
     const char* r_sub_p = strstr(rules_pos, "  - 'DOMAIN-SUFFIX,sub-proxy.test,proxy-select'\n");
     const char* r_match = strstr(rules_pos, "  - 'MATCH,proxy-select'\n");
     CHECK(r_bp && r_portal && r_local && r_cgnat && r_src && r_eth && r_wifi && r_dual &&
-          r_auto && r_psel && r_rej && r_quote && r_and && r_sub_d && r_sub_p && r_match);
-    CHECK(r_bp < r_portal && r_portal < r_local && r_local < r_cgnat && r_cgnat < r_src &&
+          r_auto && r_psel && r_rej && r_quote && r_and && r_cn && r_sub_d && r_sub_p && r_match);
+    CHECK(r_portal < r_rej && r_rej < r_bp && r_bp < r_local && r_local < r_cgnat && r_cgnat < r_src &&
           r_src < r_eth && r_eth < r_wifi && r_wifi < r_dual && r_dual < r_auto &&
-          r_auto < r_psel && r_psel < r_rej && r_rej < r_quote && r_quote < r_and &&
-          r_and < r_sub_d && r_sub_d < r_sub_p && r_sub_p < r_match);
+          r_auto < r_psel && r_psel < r_quote && r_quote < r_and &&
+          r_and < r_cn && r_cn < r_sub_d && r_sub_d < r_sub_p && r_sub_p < r_match);
     CHECK(count_substr(rules_pos, "MATCH,") == 1);
     CHECK(strstr(rules_pos, ".bad") == NULL);
     CHECK(strstr(rules_pos, "missing-target") == NULL);

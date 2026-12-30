@@ -20,11 +20,13 @@ namespace ESNetauthPro.Gui.Services;
 internal sealed class HotspotWorker : IGatewayWorker
 {
     private const string Prefix = "ESNetauth.Gateway.";
+    private const string GeoSite = "GeoSite.dat", GeoIp = "geoip.metadb";
     private Process? _child;
+    private string? _home;
     private NamedPipeServerStream? _pipe;
     private StreamReader? _reader;
     private StreamWriter? _writer;
-    internal sealed record Command(string Op, GatewayPlan? Plan = null);
+    internal sealed record Command(string Op, GatewayPlan? Plan = null, Guid SessionId = default);
     internal sealed record Reply(GatewayStats? Stats, string Error = "");
 
     public bool Running => _child is { HasExited:false } && _pipe is { IsConnected:true };
@@ -51,7 +53,9 @@ internal sealed class HotspotWorker : IGatewayWorker
                 throw new InvalidOperationException("热点进程身份校验失败。");
             _reader = new(_pipe, Encoding.UTF8, false, 4096, true);
             _writer = new(_pipe, new UTF8Encoding(false), 4096, true) { AutoFlush=true };
-            Exchange(new("start",plan),25);
+            var sessionId = Guid.NewGuid();
+            _home = GatewaySession.HomePath(sessionId);
+            Exchange(new("start",plan,sessionId),25);
         }
         catch
         {
@@ -92,6 +96,9 @@ internal sealed class HotspotWorker : IGatewayWorker
         }
         _child.Dispose();
         _child=null;
+        // The MMDB can remain memory-mapped by the DLL until process exit.
+        if (_home!=null) CleanupHome(_home);
+        _home=null;
     }
 
     [DllImport("kernel32.dll", SetLastError=true)]
@@ -157,6 +164,49 @@ internal sealed class HotspotWorker : IGatewayWorker
             addresses.Any(a => WindowsHotspotPlatform.Overlaps(IPAddress.Parse(GatewayPlan.Address),30,a.Address,a.Prefix)))
             throw new InvalidOperationException("热点专用接口或 198.19.254.0/30 地址段已被使用。");
     }
+
+    internal static bool ValidDatabase(FileAttributes attributes, long length) =>
+        (attributes & (FileAttributes.ReparsePoint | FileAttributes.Device | FileAttributes.Directory)) == 0 &&
+        length is >= 1 and <= 64L*1024*1024;
+
+    internal static void CopyGeoData(GatewayPlan plan, string source, string home)
+    {
+        if (plan.CnDomain) Copy(GeoSite);
+        if (plan.CnIp) Copy(GeoIp);
+
+        void Copy(string name)
+        {
+            try
+            {
+                var file = new FileInfo(Path.Combine(source,name));
+                if (!file.Exists || !ValidDatabase(file.Attributes,file.Length))
+                    throw new IOException();
+                using var src = file.OpenRead();
+                if (src.Length!=file.Length || !ValidDatabase(File.GetAttributes(file.FullName),src.Length))
+                    throw new IOException();
+                using var dst = new FileStream(Path.Combine(home,name),FileMode.CreateNew,FileAccess.Write,FileShare.None);
+                src.CopyTo(dst);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                throw new InvalidOperationException($"热点规则库 {name} 缺失或不可用，请更新或恢复内置规则库后重试。",ex);
+            }
+        }
+    }
+
+    internal static void CleanupHome(string home)
+    {
+        // Never recursively follow unknown directories in an elevated process.
+        var dir = new DirectoryInfo(home);
+        if (!dir.Exists || dir.Attributes.HasFlag(FileAttributes.ReparsePoint)) return;
+        foreach(string name in new[]{"gateway.yaml","routes.yaml","routes.yaml.next","proxy-nodes.yaml","cache.db",GeoSite,GeoIp})
+        {
+            try { File.Delete(Path.Combine(home,name)); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        }
+        try { dir.Delete(); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+    }
 }
 
 [SupportedOSPlatform("windows")]
@@ -179,7 +229,10 @@ internal sealed class GatewaySession : IDisposable
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate int StopCore();
 
-    private static string PrivateHome()
+    internal static string HomePath(Guid sessionId) => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"ESNetauth-Gateway-"+sessionId.ToString("N"));
+
+    private static string PrivateHome(Guid sessionId)
     {
         var admin = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid,null);
         var acl = new DirectorySecurity();
@@ -188,8 +241,7 @@ internal sealed class GatewaySession : IDisposable
         foreach (var sid in new[]{admin,new SecurityIdentifier(WellKnownSidType.LocalSystemSid,null)})
             acl.AddAccessRule(new FileSystemAccessRule(sid,FileSystemRights.FullControl,
                 InheritanceFlags.ContainerInherit|InheritanceFlags.ObjectInherit,PropagationFlags.None,AccessControlType.Allow));
-        var dir = new DirectoryInfo(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "ESNetauth-Gateway-"+Guid.NewGuid().ToString("N")));
+        var dir = new DirectoryInfo(HomePath(sessionId));
         dir.Create(acl);
         if (dir.Attributes.HasFlag(FileAttributes.ReparsePoint) || !dir.GetAccessControl().AreAccessRulesProtected)
             throw new InvalidOperationException("无法保护热点配置目录。");
@@ -219,7 +271,7 @@ internal sealed class GatewaySession : IDisposable
     {
         switch (cmd.Op)
         {
-            case "start" when cmd.Plan != null: Open(cmd.Plan); break;
+            case "start" when cmd.Plan != null && cmd.SessionId!=Guid.Empty: Open(cmd.Plan,cmd.SessionId); break;
             case "update" when cmd.Plan != null: Update(cmd.Plan); break;
             case "stats": break;
             default: throw new InvalidDataException();
@@ -227,14 +279,15 @@ internal sealed class GatewaySession : IDisposable
         return Read();
     }
 
-    private void Open(GatewayPlan plan)
+    private void Open(GatewayPlan plan,Guid sessionId)
     {
         if (_home!=null) throw new InvalidOperationException("已有热点实例。");
         // sing-tun may reopen an existing Wintun by name even when it is
         // down or has no IPv4 address. Preflight every adapter, not just Up.
         foreach(var nic in NetworkInterface.GetAllNetworkInterfaces())
             HotspotWorker.EnsureAvailable(nic.Name,nic.GetIPProperties().UnicastAddresses.Select(a=>(a.Address,a.PrefixLength)));
-        _home=PrivateHome();
+        _home=PrivateHome(sessionId);
+        HotspotWorker.CopyGeoData(plan,AppContext.BaseDirectory,_home);
         string conf=Path.Combine(_home,"gateway.yaml");
         using (var probe=new TcpListener(IPAddress.Loopback,0) { ExclusiveAddressUse=true })
         {
@@ -261,7 +314,9 @@ internal sealed class GatewaySession : IDisposable
         var start=Marshal.GetDelegateForFunctionPointer<StartCore>(NativeLibrary.GetExport(lib,"mihomo_start"));
         _stop=Marshal.GetDelegateForFunctionPointer<StopCore>(NativeLibrary.GetExport(lib,"mihomo_stop"));
         if (start(_home,conf)!=0)
-            throw new InvalidOperationException("热点 TUN 启动失败，请核对驱动、节点配置及管理员权限。");
+            throw new InvalidOperationException(plan.CnDomain || plan.CnIp
+                ? "热点专用内核启动失败，请检查国内规则库、驱动、节点配置及管理员权限。"
+                : "热点 TUN 启动失败，请核对驱动、节点配置及管理员权限。");
         File.Delete(conf);
         ValidateUplink(plan);
         if (plan.Options.UseProxy)
@@ -342,7 +397,9 @@ internal sealed class GatewaySession : IDisposable
                     string.Equals(type.GetString(),"Tun",StringComparison.OrdinalIgnoreCase)) count++;
         // These deltas can include OS traffic and do not identify client devices.
         var counters=Counters();
-        return new(count,Math.Max(0,counters.BytesSent-_initialSent),Math.Max(0,counters.BytesReceived-_initialReceived),_nodes);
+        var routes = RouteMeter.ReadCore();
+        return new(count,Math.Max(0,counters.BytesSent-_initialSent),Math.Max(0,counters.BytesReceived-_initialReceived),
+            _nodes,routes.Direct,routes.Proxy,Environment.ProcessId);
     }
 
     public void Dispose()
@@ -360,18 +417,7 @@ internal sealed class GatewaySession : IDisposable
         finally
         {
             try { _stop?.Invoke(); }
-            finally { CleanupHome(); }
+            finally { if (_home!=null) HotspotWorker.CleanupHome(_home); }
         }
-    }
-
-    private void CleanupHome()
-    {
-        if (_home==null) return;
-        // Never recursively follow unknown directories in an elevated process.
-        foreach(string name in new[]{"gateway.yaml","routes.yaml","routes.yaml.next","proxy-nodes.yaml","cache.db"})
-        {
-            try { File.Delete(Path.Combine(_home,name)); } catch (IOException) { }
-        }
-        try { Directory.Delete(_home); } catch (IOException) { }
     }
 }

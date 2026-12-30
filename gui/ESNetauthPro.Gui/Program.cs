@@ -195,6 +195,11 @@ internal static class Program
 
         try
         {
+            if (!args.Any(a => a is "--help" or "-h" or "--check-config"))
+            {
+                try { RuleDataService.Current.Prepare(); }
+                catch { Console.Error.WriteLine("国内规则库不可用，请在客户端中恢复内置库。"); }
+            }
             return NativeHost.RunHeadlessMain(args);
         }
         catch (DllNotFoundException ex)

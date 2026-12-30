@@ -95,9 +95,81 @@ void CreateZip(string zipPath, Dictionary<string, string> entries)
     }
 }
 
+await RunTest("rc2_rules_offline_staging_and_recovery", async () =>
+{
+    var dir = MakeTempDir();
+    try
+    {
+        var initial = new RulePack(new DateOnly(2026, 1, 1), "domain"u8.ToArray(), "address"u8.ToArray());
+        var store = new RuleDataService(dir, () => initial);
+        var path = Path.Combine(dir, "GeoSite.dat");
+        var ip = Path.Combine(dir, "geoip.metadb");
+        File.WriteAllText(Path.Combine(dir,"rules.txt"),"custom");
+        Assert(store.Prepare().Date == initial.Date && File.ReadAllText(path) == "domain", "cold startup");
+        bool corrupt = true, hostile = false;
+        static object Asset(string name, int id, byte[] data) => new {
+            name, id, size = data.Length, digest = "sha256:" + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(data))
+        };
+        using var client = new HttpClient(new StubRedirectHandler(req =>
+        {
+            var u = req.RequestUri!;
+            Assert(u.Host == "api.github.com", "unexpected source");
+            if (u.AbsolutePath.EndsWith("/tags/latest"))
+                return new(HttpStatusCode.OK) { Content = new StringContent(JsonSerializer.Serialize(new {
+                    published_at = "2026-01-02T00:00:00Z",
+                    assets = new[] { Asset("geosite.dat",1,"NEW"u8.ToArray()), Asset("geoip.metadb",2,"IP2"u8.ToArray()) }
+                })) };
+            if (hostile) return new(HttpStatusCode.Found) { Headers = { Location = new Uri("https://attacker.example/redirect") } };
+            return new(HttpStatusCode.OK) { Content = new StringContent(u.AbsolutePath.EndsWith("/1") ? "NEW" : corrupt ? "BAD" : "IP2") };
+        }));
+        await AssertThrowsAsync<InvalidDataException>(() => store.StageAsync(false,client,default),"second digest");
+        hostile = true;
+        await AssertThrowsAsync<InvalidDataException>(() => store.StageAsync(false,client,default),"asset source");
+        hostile = corrupt = false;
+        await store.StageAsync(false,client,default);
+        Assert(File.ReadAllText(path) == "domain" && File.ReadAllText(ip) == "address", "active pair unchanged");
+        Assert(store.Prepare().Date == initial.Date.AddDays(1) && File.ReadAllText(ip) == "IP2", "next launch");
+        Assert(store.Prepare().Date == initial.Date.AddDays(1) && File.ReadAllText(path) == "NEW", "keep update");
+        File.WriteAllText(ip, "BAD");
+        Assert(store.Prepare().Date == initial.Date && File.ReadAllText(path) == "domain", "corruption recovery");
+        await store.StageAsync(false,client,default);
+        store.Prepare();
+        await store.StageAsync(true,client,default);
+        Assert(File.ReadAllText(path) == "NEW" && store.Prepare().Date == initial.Date, "restore on restart");
+        Assert(File.ReadAllText(Path.Combine(dir,"rules.txt")) == "custom", "preserve user exceptions");
+    }
+    finally { Directory.Delete(dir,true); }
+});
+
+await RunTest("rc2_daily_traffic_sources_and_reset", () =>
+{
+    var dir = MakeTempDir();
+    try
+    {
+        var date = new DateOnly(2026,1,2);
+        var meter = new RouteMeter(dir, date);
+        meter.Record(date, false, 100, 40);
+        meter.Record(date, true, 10, 20);
+        meter.Record(date, false, 120, 40);
+        meter.Record(date, true, 10, 20);
+        Assert(meter.Direct == 130 && meter.Proxied == 60,"monotonic + independent sources");
+        meter.ResetGateway();
+        meter.Record(date,true,30,5);
+        meter.Save();
+        var other = new RouteMeter(dir,date);
+        Assert(other.Direct == 160 && other.Proxied == 65,"resume today");
+        meter.Record(date.AddDays(1),false,121,43);
+        Assert(meter.Direct == 1 && meter.Proxied == 3,"midnight delta");
+        Assert(new RouteMeter(dir,date.AddDays(1)).Direct == 0,"ignore yesterday");
+    }
+    finally { Directory.Delete(dir,true); }
+    return Task.CompletedTask;
+});
+
 // 1. SemVer parsing & comparison (including hyphenated pre-release and 4-part versions)
 await RunTest("semver_compare", () =>
 {
+    Assert(UpdateService.IsNewerVersion("3.1.0-rc2","3.1.0-rc1"), "upgrade rc1 to rc2");
     Assert(UpdateService.CompareSemVer("2.2.0", "2.1.0") > 0, "2.2.0 > 2.1.0");
     Assert(UpdateService.CompareSemVer("v2.2.0", "2.2.0") == 0, "v prefix ignored");
     Assert(UpdateService.CompareSemVer("2.2.0+abc123", "2.2.0") == 0, "build metadata ignored");

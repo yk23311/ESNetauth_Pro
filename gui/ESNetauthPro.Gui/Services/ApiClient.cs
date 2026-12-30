@@ -80,12 +80,18 @@ public sealed class ApiClient : IDisposable
         string? mode = null,
         IReadOnlyList<string>? bypassProcesses = null,
         CancellationToken ct = default,
-        bool? pinProxy = null)
+        bool? pinProxy = null,
+        bool? cnDomain = null,
+        bool? cnIp = null,
+        bool? cnAggregate = null)
     {
         var payload = new Dictionary<string, object>();
         if (linkAggregation.HasValue) payload["link_aggregation"] = linkAggregation.Value;
         if (networkProxy.HasValue) payload["network_proxy"] = networkProxy.Value;
         if (pinProxy.HasValue) payload["pin_proxy"] = pinProxy.Value;
+        if (cnDomain.HasValue) payload["cn_domain"] = cnDomain.Value;
+        if (cnIp.HasValue) payload["cn_ip"] = cnIp.Value;
+        if (cnAggregate.HasValue) payload["cn_aggregate"] = cnAggregate.Value;
         if (!string.IsNullOrWhiteSpace(mode)) payload["mode"] = mode;
         if (bypassProcesses is not null) payload["bypass_processes"] = bypassProcesses;
 

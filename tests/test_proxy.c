@@ -754,6 +754,8 @@ static void check_pin_proxy(struct na_proxy* p)
     CHECK(strstr(cfg, "name: proxy-select\n    type: select\n    proxies: [REJECT]"));
     CHECK(strstr(cfg, "name: proxy-auto\n    type: select\n    proxies: [REJECT]"));
     CHECK(strstr(cfg, "MATCH,dual-direct") && strstr(cfg, "use: [na-links]"));
+    CHECK(strstr(cfg, "DOMAIN-SUFFIX,cn,dual-direct") && !strstr(cfg, "#proxy-select"));
+    CHECK(strstr(cfg, "nameserver: ['https://dns.alidns.com/dns-query'"));
     free(cfg);
     post_proxy(app, delay, "{}", 409);
     primary_name = "Mobile";
@@ -808,6 +810,173 @@ static void check_pin_proxy(struct na_proxy* p)
     app->links = NULL;
 }
 
+static void check_cn_status(struct na_proxy* p, bool domain, bool ip, bool aggregate)
+{
+    char* raw = status_json(p);
+    na_json_t* status = na_json_parse(raw, NULL, 0);
+    CHECK(status);
+    CHECK(na_json_bool(na_json_get(status, "cn_domain"), !domain) == domain);
+    CHECK(na_json_bool(na_json_get(status, "cn_ip"), !ip) == ip);
+    CHECK(na_json_bool(na_json_get(status, "cn_aggregate"), !aggregate) == aggregate);
+    na_json_free(status);
+    free(raw);
+}
+
+static void check_cn_settings(struct na_proxy* p)
+{
+    const char* settings = "/api/proxy/settings";
+    na_web_t* app = p->app;
+    check_cn_status(p, true, true, true);
+    const char legacy[] = "{\"enabled\":false}";
+    CHECK(mock_private(p->settings_path, legacy, sizeof legacy - 1));
+    settings_load(p);
+    check_cn_status(p, true, true, true);
+    post_proxy(app, settings, "{\"cn_domain\":1}", 400);
+    post_proxy(app, settings, "{\"cn_ip\":null}", 400);
+    post_proxy(app, settings, "{\"cn_aggregate\":\"false\"}", 400);
+    post_proxy(app, settings, "{\"cn_domain\":false,\"cn_ip\":false,\"cn_aggregate\":false}", 200);
+    settings_load(p);
+    check_cn_status(p, false, false, false);
+    post_proxy(app, settings, "{\"cn_domain\":true}", 200);
+    check_cn_status(p, true, false, false);
+    post_proxy(app, settings, "{\"cn_ip\":true,\"cn_aggregate\":true}", 200);
+    CHECK(!p->running && !starts);
+}
+
+static void check_cn_routing(struct na_proxy* p)
+{
+    const char* settings = "/api/proxy/settings";
+    na_web_t* app = p->app;
+    char site[1100], ip[1100], err[256];
+    join_path(site, sizeof site, p->dir, "GeoSite.dat");
+    join_path(ip, sizeof ip, p->dir, "geoip.metadb");
+    CHECK(na_pf_file_create(site, "fixture", 7));
+    CHECK(na_pf_file_create(ip, "fixture", 7));
+    strcpy(app->active.portal, "login.test.cn");
+    post_proxy(app, settings, "{\"pin_proxy\":true}", 200);
+    CHECK(na_pf_file_create(p->bypass_path, "example.exe", strlen("example.exe")));
+    const char* custom = "DOMAIN,forced.cn,proxy-select\nDOMAIN,blocked.cn,REJECT\n"
+                         "DOMAIN,dropped.cn,REJECT-DROP\nMATCH,proxy-auto\nDOMAIN,late.cn,REJECT\n";
+    CHECK(mock_private(p->rules_path, custom, strlen(custom)));
+    const char* sub = "rules:\n- DOMAIN,sub.cn,PROXY\n- MATCH,DIRECT\n";
+    char* cfg = na_proxy_build_config_for_test(p, true, true, true, "LAN", "WLAN", sub, err, sizeof err);
+    CHECK(cfg && strstr(cfg, "dialer-proxy: na-primary-direct") && strstr(cfg, "enhanced-mode: fake-ip"));
+    const char* cursor = strstr(cfg, "\nrules:\n");
+    const char* sequence[] = {
+        "SUB-RULE,(SRC-IP-CIDR,127.0.0.2/31),na-hotspot", "NETWORK,udp,na-mode",
+        "DOMAIN,login.test.cn,DIRECT", "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve",
+        "DOMAIN,blocked.cn,REJECT", "DOMAIN,dropped.cn,REJECT-DROP", "PROCESS-NAME,example.exe,DIRECT",
+        "DOMAIN,forced.cn,proxy-select", "DOMAIN-SUFFIX,cn,dual-direct", "DOMAIN-SUFFIX,xn--fiqs8s,dual-direct",
+        "DOMAIN-SUFFIX,xn--55qx5d,dual-direct", "DOMAIN-SUFFIX,xn--io0a7i,dual-direct",
+        "GEOSITE,CN,dual-direct", "GEOIP,CN,dual-direct\n", "MATCH,proxy-auto"
+    };
+    for (size_t i = 0; i < sizeof sequence / sizeof *sequence; ++i) {
+        cursor = cursor ? strstr(cursor, sequence[i]) : NULL;
+        if (!cursor) fprintf(stderr, "Expected rule in order: %s\n", sequence[i]);
+        CHECK(cursor);
+        cursor += strlen(sequence[i]);
+    }
+    CHECK(!strstr(cfg, "late.cn") && !strstr(cfg, "sub.cn"));
+    CHECK(strstr(cfg, "geodata-mode: false") && strstr(cfg, "geo-auto-update: false"));
+    CHECK(strstr(cfg, "geox-url:") && strstr(cfg, "mmdb: ''") && strstr(cfg, "geosite: ''"));
+    CHECK(strstr(cfg, "nameserver-policy:") && strstr(cfg, "geosite:cn") && strstr(cfg, "+.cn"));
+    CHECK(strstr(cfg, "proxy-server-nameserver: ['https://dns.alidns.com/dns-query'"));
+    CHECK(strstr(cfg, "direct-nameserver: ['https://dns.alidns.com/dns-query'"));
+    CHECK(strstr(cfg, "  nameserver: ['https://1.1.1.1/dns-query#proxy-select'"));
+    CHECK(count_substrings(cfg, "#proxy-select") == 2);
+    free(cfg);
+    CHECK(na_pf_file_delete(p->bypass_path));
+    CHECK(mock_private(p->rules_path, "", 0));
+
+    cfg = na_proxy_build_config_for_test(p, false, true, false, "LAN", NULL, sub, err, sizeof err);
+    CHECK(cfg && strstr(cfg, "dns:\n  enable: true") && !strstr(cfg, "fake-ip"));
+    CHECK(strstr(cfg, "GEOSITE,CN,DIRECT") && strstr(cfg, "GEOIP,CN,DIRECT\n"));
+    CHECK(strstr(strstr(cfg, "GEOIP,CN,DIRECT\n"), "DOMAIN,sub.cn,proxy-select"));
+    free(cfg);
+    cfg = na_proxy_build_config_for_test(p, true, false, false, "LAN", "WLAN", sub, err, sizeof err);
+    CHECK(cfg && !strstr(cfg, "proxy-select") && strstr(cfg, "GEOIP,CN,dual-direct\n"));
+    free(cfg);
+
+    /* Only the proxy provider is pinned. Rule changes restart the fake core,
+     * mode changes reuse its selector. Failed writes or starts restore all flags. */
+    app->links = (struct na_links*)(uintptr_t)1;
+    primary_name = "Ethernet 3";
+    primary_type = NA_IF_TYPE_ETHERNET;
+    links_online = 3;
+    ++generation;
+    post_proxy(app, settings, "{\"network_proxy\":true,\"link_aggregation\":true}", 200);
+    tick_after(app, 1);
+    CHECK(p->running && p->api_ready && p->pin_proxy);
+    unsigned before = starts;
+    post_proxy(app, settings, "{\"mode\":\"global\"}", 200);
+    post_proxy(app, settings, "{\"mode\":\"direct\"}", 200);
+    post_proxy(app, settings, "{\"mode\":\"rule\"}", 200);
+    CHECK(starts == before && !strcmp(p->mode, "rule"));
+    fail_path = p->settings_path;
+    post_proxy(app, settings, "{\"cn_domain\":false,\"cn_ip\":false,\"cn_aggregate\":false}", 500);
+    fail_path = NULL;
+    CHECK(starts == before);
+    check_cn_status(p, true, true, true);
+    fail_starts = 1;
+    post_proxy(app, settings, "{\"cn_domain\":false,\"cn_ip\":false,\"cn_aggregate\":false}", 400);
+    CHECK(p->running);
+    check_cn_status(p, true, true, true);
+    cfg = read_generated(p->settings_path);
+    CHECK(strstr(cfg, "\"cn_domain\":true") && strstr(cfg, "\"cn_ip\":true") && strstr(cfg, "\"cn_aggregate\":true"));
+    free(cfg);
+    cfg = read_generated(p->yaml_path);
+    CHECK(strstr(cfg, "GEOSITE,CN,dual-direct") && strstr(cfg, "GEOIP,CN,dual-direct\n"));
+    CHECK(strstr(cfg, "dialer-proxy: na-primary-direct"));
+    free(cfg);
+    post_proxy(app, settings, "{\"cn_aggregate\":false}", 200);
+    cfg = read_generated(p->yaml_path);
+    CHECK(strstr(cfg, "GEOSITE,CN,DIRECT") && strstr(cfg, "GEOIP,CN,DIRECT\n"));
+    CHECK(strstr(cfg, "use: [na-links]") && strstr(cfg, "MATCH,dual-direct"));
+    free(cfg);
+    post_proxy(app, settings, "{\"cn_domain\":false}", 200);
+    cfg = read_generated(p->yaml_path);
+    CHECK(!strstr(cfg, "GEOSITE,CN") && !strstr(cfg, "geosite:cn") && !strstr(cfg, "DOMAIN-SUFFIX,cn,"));
+    CHECK(strstr(cfg, "GEOIP,CN,DIRECT\n"));
+    free(cfg);
+    post_proxy(app, settings, "{\"cn_domain\":true,\"cn_ip\":false}", 200);
+    cfg = read_generated(p->yaml_path);
+    CHECK(strstr(cfg, "GEOSITE,CN,DIRECT") && !strstr(cfg, "GEOIP,CN"));
+    free(cfg);
+
+    /* A missing or empty database must not trigger a download, including
+     * via custom rules, nested rules or subscription rules. */
+    CHECK(na_pf_file_delete(site));
+    custom = "GEOSITE,cn,proxy-auto\nOR,((GEOSITE,cn),(DOMAIN,any.test)),DIRECT\n";
+    CHECK(mock_private(p->rules_path, custom, strlen(custom)));
+    post_proxy(app, settings, "{\"cn_ip\":true}", 200);
+    cfg = read_generated(p->yaml_path);
+    CHECK(!strstr(cfg, "GEOSITE,") && !strstr(cfg, "geosite:cn") && strstr(cfg, "DOMAIN-SUFFIX,cn,DIRECT"));
+    CHECK(strstr(cfg, "GEOIP,CN,DIRECT\n") && strstr(p->rules_warning, "GeoSite.dat"));
+    free(cfg);
+    CHECK(mock_private(ip, "", 0));
+    sub = "rules:\n- GEOIP,CN,PROXY\n- IP-ASN,123,PROXY\n- GEOIP,LAN,DIRECT,no-resolve\n- MATCH,DIRECT\n";
+    CHECK(mock_private(p->sub_path, sub, strlen(sub)));
+    post_proxy(app, settings, "{\"cn_aggregate\":true}", 200);
+    cfg = read_generated(p->yaml_path);
+    CHECK(!strstr(cfg, "GEOIP,CN") && !strstr(cfg, "IP-ASN,") && strstr(cfg, "GEOIP,LAN,dual-direct,no-resolve"));
+    CHECK(strstr(cfg, "DOMAIN-SUFFIX,cn,dual-direct") && strstr(cfg, "MATCH,dual-direct"));
+    free(cfg);
+    cfg = status_json(p);
+    CHECK(cfg && strstr(cfg, "GeoSite.dat") && strstr(cfg, "geoip.metadb") && strstr(cfg, "ASN.mmdb"));
+    free(cfg);
+    CHECK(na_pf_file_delete(ip));
+    CHECK(mock_private(p->rules_path, "", 0));
+    CHECK(mock_private(p->sub_path, new_sub, strlen(new_sub)));
+    post_proxy(app, settings, "{\"cn_domain\":false,\"cn_ip\":false}", 200);
+    cfg = read_generated(p->yaml_path);
+    CHECK(!strstr(cfg, "DOMAIN-SUFFIX,cn,") && !strstr(cfg, "nameserver-policy:"));
+    CHECK(strstr(cfg, "MATCH,dual-direct") && !p->rules_warning[0]);
+    free(cfg);
+    post_proxy(app, settings, "{\"network_proxy\":false,\"link_aggregation\":false}", 200);
+    CHECK(na_pf_file_delete(p->routes_path));
+    app->links = NULL;
+}
+
 int main(void)
 {
     char dir[128], path[160];
@@ -829,12 +998,14 @@ int main(void)
     g_mihomo.validate_provider = mock_validate;
     strcpy(p->mihomo_path, p->rules_path);
     check_input(p);
+    check_cn_settings(p);
     check_rules(p);
     check_registry(p);
     check_recovery(p);
     check_jobs(p);
     check_aggregation(p);
     check_pin_proxy(p);
+    check_cn_routing(p);
     CHECK(na_pf_file_delete(p->sub_path));
     CHECK(na_pf_file_delete(p->nodes_path));
     CHECK(na_pf_file_delete(p->yaml_path));

@@ -10,6 +10,7 @@
   <ItemGroup>
     <Compile Include="$(GuiDir)/Services/Hotspot*.cs" />
     <Compile Include="$(GuiDir)/Services/ProxyOwner.cs" />
+    <Compile Include="$(GuiDir)/Services/RouteMeter.cs" />
     <Compile Include="$(GuiDir)/Models/ApiModels.cs" />
     <Compile Include="$(GuiDir)/Models/LinkModels.cs" />
   </ItemGroup>

@@ -79,6 +79,10 @@ struct route_config {
     bool eth, wifi;
 };
 
+struct cn_settings {
+    bool domain, ip, aggregate;
+};
+
 struct na_proxy {
     na_web_t* app;
     char dir[1024];
@@ -112,6 +116,7 @@ struct na_proxy {
     bool link_aggregation; /* 直连按可用线路加权分配 */
     bool network_proxy;    /* 网络代理：使用订阅节点 */
     bool pin_proxy;        /* 订阅节点、健康检查和测速只走主网卡 */
+    struct cn_settings cn;
     struct bypass_list bypass;
     char updated_at[40];
     unsigned long long upload, download, total;
@@ -119,7 +124,7 @@ struct na_proxy {
     int node_count;
     char import_name[260]; /* 非空 = 节点来自导入的 Clash 配置 */
     char last_error[300];
-    char rules_warning[300];
+    char rules_warning[512];
 
     bool prev_saved;
     bool prev_enable_present;
@@ -435,32 +440,31 @@ static bool ensure_rules_file(struct na_proxy* p)
             if (p->app != NULL) {
                 na_web_log(p->app, NA_LOG_WARN,
                            "警告：" PROXY_RULES_FILE " 缺失，且从 " PROXY_RULES_DEFAULT_FILE
-                           " 自动恢复失败（本机/私网/TUN 100.64.0.0/10 流量可能失去 DIRECT 直连保护）");
+                           " 自动恢复失败，已跳过自定义分流规则");
             }
             set_text(p->rules_warning, sizeof p->rules_warning,
-                     PROXY_RULES_FILE " 缺失且自动恢复失败（本机/私网/TUN 100.64.0.0/10 可能无 DIRECT 保护）");
+                     PROXY_RULES_FILE " 缺失且自动恢复失败，已跳过自定义分流规则");
             return false;
         }
         if (p->app != NULL) {
             na_web_log(p->app, NA_LOG_WARN,
                        "警告：" PROXY_RULES_FILE " 缺失，且无法读取默认模板 " PROXY_RULES_DEFAULT_FILE
-                       "（本机/私网/TUN 100.64.0.0/10 流量可能失去 DIRECT 直连保护）");
+                       "，已跳过自定义分流规则");
         }
         set_text(p->rules_warning, sizeof p->rules_warning,
                  PROXY_RULES_FILE " 缺失且无法读取 " PROXY_RULES_DEFAULT_FILE
-                 "（本机/私网/TUN 100.64.0.0/10 可能无 DIRECT 保护）");
+                 "，已跳过自定义分流规则");
         return false;
     }
 
     if (p->app != NULL) {
         na_web_log(p->app, NA_LOG_WARN,
                    "警告：未找到 " PROXY_RULES_FILE " 与默认模板 " PROXY_RULES_DEFAULT_FILE
-                   "！本机/局域网/TUN (100.64.0.0/10) 流量将失去 DIRECT 直连保护，可能走代理或访问失败，"
-                   "请放回 " PROXY_RULES_DEFAULT_FILE " 或编辑 " PROXY_RULES_FILE);
+                   "，已跳过自定义分流规则。请放回 " PROXY_RULES_DEFAULT_FILE " 或编辑 " PROXY_RULES_FILE);
     }
     set_text(p->rules_warning, sizeof p->rules_warning,
              "未找到 " PROXY_RULES_FILE " 与 " PROXY_RULES_DEFAULT_FILE
-             "（本机/私网/TUN 100.64.0.0/10 无 DIRECT 保护）");
+             "，已跳过自定义分流规则");
     return false;
 }
 
@@ -813,7 +817,23 @@ static void settings_defaults(struct na_proxy* p)
     p->link_aggregation = false;
     p->network_proxy = false;
     p->pin_proxy = false;
+    p->cn = (struct cn_settings){.domain = true, .ip = true, .aggregate = true};
     memset(&p->bypass, 0, sizeof(p->bypass));
+}
+
+static struct cn_settings read_cn_settings(const na_json_t* j, struct cn_settings current)
+{
+    return (struct cn_settings){
+        .domain = na_json_bool(na_json_get(j, "cn_domain"), current.domain),
+        .ip = na_json_bool(na_json_get(j, "cn_ip"), current.ip),
+        .aggregate = na_json_bool(na_json_get(j, "cn_aggregate"), current.aggregate)
+    };
+}
+
+static void write_cn_settings(na_json_writer_t* w, struct cn_settings cn)
+{
+    na_json_write(w, ",\"cn_domain\":%s,\"cn_ip\":%s,\"cn_aggregate\":%s",
+                  jb(cn.domain), jb(cn.ip), jb(cn.aggregate));
 }
 
 static void settings_make_secret(struct na_proxy* p)
@@ -853,6 +873,7 @@ static bool settings_save(struct na_proxy* p)
                   jb(p->want_system_proxy), jb(p->want_tun), jb(p->link_aggregation), jb(p->network_proxy),
                   jb(proxy_core_needed(p)));
     na_json_write(&w, ",\n\"pin_proxy\":%s", jb(p->pin_proxy));
+    write_cn_settings(&w, p->cn);
     na_json_write(&w, ",\n\"updated_at\":");
     na_json_write_string(&w, p->updated_at);
     na_json_write(&w, ",\n\"upload\":%llu,\n\"download\":%llu,\n\"total\":%llu,\n\"expire\":%lld",
@@ -920,6 +941,7 @@ static void settings_load(struct na_proxy* p)
     p->want_system_proxy = na_json_bool(na_json_get(j, "system_proxy"), false);
     p->want_tun = na_json_bool(na_json_get(j, "tun"), false);
     p->pin_proxy = na_json_bool(na_json_get(j, "pin_proxy"), false);
+    p->cn = read_cn_settings(j, p->cn);
     const na_json_t* la_node = na_json_get(j, "link_aggregation");
     const na_json_t* np_node = na_json_get(j, "network_proxy");
     if (la_node != NULL || np_node != NULL) {
@@ -1533,8 +1555,71 @@ static void emit_yaml_sq_rule(abuf* out, char* const* parts, int np)
     abuf_adds(out, "'\n");
 }
 
-static void emit_custom_rules(abuf* out, struct na_proxy* p, bool la, bool np,
-                              bool need_eth, bool need_wifi, bool* out_has_match)
+enum geo_file { GEO_SITE = 1, GEO_IP = 2, GEO_ASN = 4 };
+
+struct geo_files {
+    unsigned available, skipped;
+};
+
+/* The desktop verifies and stages the data. Check it is still readable in
+ * mihomo's actual home before referencing it, including for imported rules. */
+static bool geo_readable(const struct na_proxy* p, const char* file)
+{
+    char path[1100];
+    join_path(path, sizeof path, p->dir, file);
+    wchar_t* w = na_win32_wide(path);
+    if (!w) return false;
+    HANDLE h = CreateFileW(w, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL,
+                           OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    free(w);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    BY_HANDLE_FILE_INFORMATION info;
+    const bool ok = GetFileInformationByHandle(h, &info) &&
+        !(info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) &&
+        (info.nFileSizeHigh || info.nFileSizeLow);
+    CloseHandle(h);
+    return ok;
+}
+
+static unsigned geo_dependency(const char* type, const char* payload)
+{
+    if (!strcmp(type, "GEOSITE")) return GEO_SITE;
+    if (!strcmp(type, "IP-ASN") || !strcmp(type, "SRC-IP-ASN")) return GEO_ASN;
+    if (strcmp(type, "GEOIP") && strcmp(type, "SRC-GEOIP")) return 0;
+    /* LAN is a built-in matcher and does not initialize the MMDB. */
+    payload += strspn(payload, " \t");
+    if (_strnicmp(payload, "lan", 3)) return GEO_IP;
+    payload += 3;
+    payload += strspn(payload, " \t");
+    return (*payload == '\0' || *payload == ',' || *payload == ')') ? 0 : GEO_IP;
+}
+
+static bool have_rule_data(struct geo_files* geo, const char* type, const char* payload)
+{
+    if (!geo) return true; /* syntax validation when saving a subscription */
+    unsigned required = geo_dependency(type, payload);
+    if (!strcmp(type, "AND") || !strcmp(type, "OR") || !strcmp(type, "NOT")) {
+        /* A logical expression must be kept or skipped as a whole. */
+        for (const char* q = payload; (q = strchr(q, '(')) != NULL;) {
+            ++q;
+            q += strspn(q, " \t");
+            char nested[16];
+            const size_t n = strspn(q, "ABCDEFGHIJKLMNOPQRSTUVWXYZ-");
+            if (!n || n >= sizeof nested) continue;
+            const char* comma = q + n + strspn(q + n, " \t");
+            if (*comma != ',') continue;
+            memcpy(nested, q, n);
+            nested[n] = '\0';
+            required |= geo_dependency(nested, comma + 1);
+        }
+    }
+    unsigned missing = required & ~geo->available;
+    geo->skipped |= missing;
+    return !missing;
+}
+
+static void emit_custom_rules(abuf* reject, abuf* other, abuf* match, struct na_proxy* p,
+                              struct geo_files* geo, bool need_eth, bool need_wifi)
 {
     p->rules_warning[0] = '\0';
     if (!ensure_rules_file(p)) return;
@@ -1704,7 +1789,8 @@ static void emit_custom_rules(abuf* out, struct na_proxy* p, bool la, bool np,
             target = parts[2];
         }
 
-        const enum rule_target_state tstate = check_rule_target(target, la, np, need_eth, need_wifi);
+        const enum rule_target_state tstate = check_rule_target(target, p->link_aggregation, p->network_proxy,
+                                                               need_eth, need_wifi);
         if (tstate != RULE_TARGET_OK) {
             char target_short[52];
             copy_utf8_prefix(target_short, sizeof target_short, target, 48u);
@@ -1716,12 +1802,11 @@ static void emit_custom_rules(abuf* out, struct na_proxy* p, bool la, bool np,
             continue;
         }
 
-        emit_yaml_sq_rule(out, parts, nparts);
+        if (!have_rule_data(geo, parts[0], parts[1])) continue;
+        const bool deny = !strcmp(target, "REJECT") || !strcmp(target, "REJECT-DROP");
+        emit_yaml_sq_rule(is_match ? match : (deny ? reject : other), parts, nparts);
         ++emitted;
-        if (is_match) {
-            saw_match = true;
-            if (out_has_match != NULL) *out_has_match = true;
-        }
+        if (is_match) saw_match = true;
     }
     free(raw);
     if (skipped_invalid > 0) {
@@ -1784,7 +1869,7 @@ static bool read_rule_scalar(abuf* out, const char* q, const char* end)
     return !out->failed && out->len > 0 && !rule_part_has_ctrl(out->data);
 }
 
-static bool emit_rules(abuf* out, const char* sub, const char* direct_target, const char* proxy_target,
+static bool emit_rules(abuf* out, struct geo_files* geo, const char* sub, const char* direct_target, const char* proxy_target,
                        bool* out_has_match, char* err, size_t errcap)
 {
     if (out_has_match != NULL) *out_has_match = false;
@@ -1921,6 +2006,7 @@ static bool emit_rules(abuf* out, const char* sub, const char* direct_target, co
             }
         }
 
+        if (!have_rule_data(geo, type, first_comma + 1)) continue;
         const char* new_target = NULL;
         size_t new_target_len = 0;
         if (orig_target_len == 6 && memcmp(orig_target, "DIRECT", 6) == 0) {
@@ -2103,6 +2189,58 @@ static void emit_hotspot_guard(abuf* b)
                  "    - IP-CIDR6,::/0,REJECT\n");
 }
 
+/* .cn / .中国 / .公司 / .网络 are also useful without GeoSite.dat. */
+static const char* const cn_suffixes[] = {"cn", "xn--fiqs8s", "xn--55qx5d", "xn--io0a7i"};
+
+static void emit_dns(abuf* b, const struct na_proxy* p, bool use_proxy, const struct geo_files* geo)
+{
+    static const char local[] = "['https://dns.alidns.com/dns-query', 'https://doh.pub/dns-query']";
+    static const char remote[] = "['https://1.1.1.1/dns-query#proxy-select', 'https://8.8.8.8/dns-query#proxy-select']";
+    /* Resolve the provider's own hosts without going through that provider.
+     * Enable the internal resolver for mixed-port clients too, without opening
+     * a DNS listener or allocating fake IPs outside TUN. */
+    abuf_adds(b, "\ndns:\n  enable: true\n  ipv6: false\n");
+    if (p->want_tun)
+        abuf_adds(b, "  enhanced-mode: fake-ip\n  fake-ip-range: 198.18.0.1/16\n");
+    abuf_printf(b, "  default-nameserver: [223.5.5.5, 119.29.29.29]\n"
+                   "  proxy-server-nameserver: %s\n  direct-nameserver: %s\n  nameserver: %s\n",
+                local, local, use_proxy ? remote : local);
+    if (use_proxy && p->cn.domain) {
+        abuf_adds(b, "  nameserver-policy:\n");
+        for (size_t i = 0; i < sizeof cn_suffixes / sizeof *cn_suffixes; ++i)
+            abuf_printf(b, "    '+.%s': %s\n", cn_suffixes[i], local);
+        if (geo->available & GEO_SITE) abuf_printf(b, "    'geosite:cn': %s\n", local);
+    }
+}
+
+static void emit_local_rules(abuf* b)
+{
+    /* Remain safe even when rules.txt is missing, empty or edited. */
+    abuf_adds(b, "  - DOMAIN-SUFFIX,localhost,DIRECT\n"
+                 "  - DOMAIN-SUFFIX,local,DIRECT\n"
+                 "  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve\n"
+                 "  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve\n"
+                 "  - IP-CIDR,100.64.0.0/10,DIRECT,no-resolve\n"
+                 "  - IP-CIDR,169.254.0.0/16,DIRECT,no-resolve\n"
+                 "  - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve\n"
+                 "  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve\n"
+                 "  - IP-CIDR6,::1/128,DIRECT,no-resolve\n"
+                 "  - IP-CIDR6,fc00::/7,DIRECT,no-resolve\n"
+                 "  - IP-CIDR6,fe80::/10,DIRECT,no-resolve\n");
+}
+
+static void emit_cn_rules(abuf* b, const struct na_proxy* p, struct geo_files* geo)
+{
+    const char* target = p->link_aggregation && p->cn.aggregate ? "dual-direct" : "DIRECT";
+    if (p->cn.domain) {
+        for (size_t i = 0; i < sizeof cn_suffixes / sizeof *cn_suffixes; ++i)
+            abuf_printf(b, "  - DOMAIN-SUFFIX,%s,%s\n", cn_suffixes[i], target);
+        if (have_rule_data(geo, "GEOSITE", "CN")) abuf_printf(b, "  - GEOSITE,CN,%s\n", target);
+    }
+    /* Allow resolution so the IP check also covers names absent from GeoSite. */
+    if (p->cn.ip && have_rule_data(geo, "GEOIP", "CN")) abuf_printf(b, "  - GEOIP,CN,%s\n", target);
+}
+
 static char* build_config_with_nics(struct na_proxy* p, const struct nics* n, const char* sub,
                                     char* err, size_t errcap)
 {
@@ -2123,11 +2261,16 @@ static char* build_config_with_nics(struct na_proxy* p, const struct nics* n, co
                     : (main_is_wifi ? "需要已连接的 Wi-Fi 网卡" : "需要已连接的以太网网卡"));
         return NULL;
     }
+    struct geo_files geo = {0};
+    if (geo_readable(p, "GeoSite.dat")) geo.available |= GEO_SITE;
+    if (geo_readable(p, "geoip.metadb")) geo.available |= GEO_IP;
+    if (geo_readable(p, "ASN.mmdb")) geo.available |= GEO_ASN;
     abuf b = {0};
     abuf_printf(&b, "mixed-port: %d\nallow-lan: false\nbind-address: 127.0.0.1\nmode: rule\nlog-level: info\n"
                     "find-process-mode: strict\n"
                     "ipv6: false\nexternal-controller: 127.0.0.1:%d\nsecret: %s\nprofile:\n  store-selected: true\n"
-                    "geo-auto-update: false\n\n",
+                    "geodata-mode: false\ngeo-auto-update: false\n"
+                    "geox-url: {mmdb: '', geosite: '', geoip: '', asn: ''}\n\n",
                 PROXY_PORT, PROXY_API_PORT, p->secret);
     if (!dynamic || np) abuf_adds(&b, "proxies:");
     /* A node without UDP support must not fall through to the user's
@@ -2224,10 +2367,9 @@ static char* build_config_with_nics(struct na_proxy* p, const struct nics* n, co
          * No strict-route firewall or DNS changes to Windows ICS. */
         abuf_adds(&b, "\ntun:\n  enable: true\n  device: ESNetauth-TUN\n  stack: system\n"
                       "  auto-route: true\n  auto-detect-interface: true\n  strict-route: false\n"
-                      "  dns-hijack:\n    - any:53\n"
-                      "dns:\n  enable: true\n  ipv6: false\n  enhanced-mode: fake-ip\n  fake-ip-range: 198.18.0.1/16\n"
-                      "  default-nameserver: [223.5.5.5, 119.29.29.29]\n  nameserver: [223.5.5.5, 119.29.29.29]\n");
+                      "  dns-hijack:\n    - any:53\n");
     }
+    if (np || la || p->want_tun) emit_dns(&b, p, np && !wait_primary, &geo);
     if (np || la) emit_hotspot_guard(&b);
     if (np) abuf_adds(&b, "  na-global-only:\n    - MATCH,proxy-select\n    - MATCH,REJECT\n");
     abuf_adds(&b, "\nrules:\n");
@@ -2237,6 +2379,21 @@ static char* build_config_with_nics(struct na_proxy* p, const struct nics* n, co
                         "  - NETWORK,tcp,na-mode\n"
                         "  - NETWORK,udp,na-mode\n", la ? "dual-direct" : main_direct);
     }
+    struct portal_rules portals = {.out = &b};
+    emit_portal(&portals, p->app->active.portal);
+    portals.legacy = p->app->active.portal;
+    if (p->app->links) na_links_portals(p->app, emit_portal, &portals);
+    if (portals.invalid) {
+        free(b.data);
+        snprintf(err, errcap, "认证门户地址无效");
+        return NULL;
+    }
+    if (np || la) emit_local_rules(&b);
+
+    /* Parse rules.txt once. Rejects precede the process bypass, while explicit
+     * routes precede domestic defaults and MATCH remains the user's fallback. */
+    abuf custom = {0}, match = {0};
+    emit_custom_rules(&b, &custom, &match, p, &geo, need_eth, need_wifi);
     bypass_reload_for_config(p);
     if (np) {
         for (size_t i = 0; i < p->bypass.count; ++i) {
@@ -2252,23 +2409,19 @@ static char* build_config_with_nics(struct na_proxy* p, const struct nics* n, co
             abuf_adds(&b, ",DIRECT'\n");
         }
     }
-    struct portal_rules portals = {.out = &b};
-    emit_portal(&portals, p->app->active.portal);
-    portals.legacy = p->app->active.portal;
-    if (p->app->links) na_links_portals(p->app, emit_portal, &portals);
-    if (portals.invalid) {
-        free(b.data);
-        snprintf(err, errcap, "认证门户地址无效");
-        return NULL;
-    }
-    bool has_match = false;
-    emit_custom_rules(&b, p, la, np, need_eth, need_wifi, &has_match);
+    if (custom.failed || match.failed) b.failed = true;
+    abuf_add(&b, custom.data, custom.len);
+    free(custom.data);
+    if (np || la) emit_cn_rules(&b, p, &geo);
+    bool has_match = match.len != 0;
+    abuf_add(&b, match.data, match.len);
+    free(match.data);
     if (np && !has_match && sub != NULL) {
         const char* direct_target = la ? "dual-direct" : "DIRECT";
         const char* proxy_target = "proxy-select";
         abuf rt = {0};
         bool sub_has_match = false;
-        if (!emit_rules(&rt, sub, direct_target, proxy_target, &sub_has_match, err, errcap)) {
+        if (!emit_rules(&rt, &geo, sub, direct_target, proxy_target, &sub_has_match, err, errcap)) {
             free(rt.data);
             free(b.data);
             return NULL;
@@ -2282,6 +2435,16 @@ static char* build_config_with_nics(struct na_proxy* p, const struct nics* n, co
     if (!has_match) {
         const char* fallback_target = np ? "proxy-select" : (la ? "dual-direct" : "DIRECT");
         abuf_printf(&b, "  - MATCH,%s\n", fallback_target);
+    }
+    if (geo.skipped) {
+        char warning[160];
+        snprintf(warning, sizeof warning, "无法读取%s%s%s，已跳过依赖这些文件的分流规则",
+                 geo.skipped & GEO_SITE ? " GeoSite.dat" : "",
+                 geo.skipped & GEO_IP ? " geoip.metadb" : "",
+                 geo.skipped & GEO_ASN ? " ASN.mmdb" : "");
+        if (p->app) na_web_log(p->app, NA_LOG_WARN, warning);
+        const size_t used = strlen(p->rules_warning);
+        snprintf(p->rules_warning + used, sizeof p->rules_warning - used, "%s%s", used ? "。" : "", warning);
     }
     if (b.failed) { snprintf(err, errcap, "配置生成失败（内存不足）"); free(b.data); return NULL; }
     return b.data;
@@ -3035,6 +3198,7 @@ static char* status_json(struct na_proxy* p)
                   jb(p->mihomo_path[0] != '\0'), jb(p->running), jb(p->api_ready), (unsigned long)p->pid);
     na_json_write(&w, "\"mode\":");
     na_json_write_string(&w, p->mode);
+    write_cn_settings(&w, p->cn);
     na_json_write(&w, ",\"system_proxy\":%s,\"system_proxy_now\":%s,\"tun\":%s,\"elevated\":%s,",
                   jb(p->want_system_proxy), jb(p->system_proxy_now), jb(p->want_tun), jb(is_elevated()));
     na_json_write(&w, "\"link_aggregation\":%s,\"network_proxy\":%s,\"enabled\":%s,\"main_nic\":\"%s\",",
@@ -3232,7 +3396,7 @@ static bool commit_provider(struct na_proxy* p, const char* text, const char* ur
     }
     if (url) {
         abuf rules = {0};
-        const bool valid = emit_rules(&rules, text, "DIRECT", "proxy-select", NULL, err, cap);
+        const bool valid = emit_rules(&rules, NULL, text, "DIRECT", "proxy-select", NULL, err, cap);
         free(rules.data);
         if (!valid) {
             if (!*err) snprintf(err, cap, "订阅分流规则无法解析");
@@ -3426,11 +3590,20 @@ void na_proxy_api_settings(const na_http_request_in_t* req, na_http_reply_t* res
     const na_json_t* la_node = na_json_get(body, "link_aggregation");
     const na_json_t* np_node = na_json_get(body, "network_proxy");
     const na_json_t* pin_node = na_json_get(body, "pin_proxy");
+    const na_json_t* domain_node = na_json_get(body, "cn_domain");
+    const na_json_t* ip_node = na_json_get(body, "cn_ip");
+    const na_json_t* aggregate_node = na_json_get(body, "cn_aggregate");
     const na_json_t* bp_node = na_json_get(body, "bypass_processes");
     if ((la_node && !na_json_is_bool(la_node)) || (np_node && !na_json_is_bool(np_node)) ||
         (pin_node && !na_json_is_bool(pin_node))) {
         na_json_free(body);
         na_web_error_detail(res, 400, "link_aggregation / network_proxy / pin_proxy 必须是布尔值");
+        return;
+    }
+    if ((domain_node && !na_json_is_bool(domain_node)) || (ip_node && !na_json_is_bool(ip_node)) ||
+        (aggregate_node && !na_json_is_bool(aggregate_node))) {
+        na_json_free(body);
+        na_web_error_detail(res, 400, "cn_domain / cn_ip / cn_aggregate 必须是布尔值");
         return;
     }
     struct bypass_list new_bypass = p->bypass;
@@ -3450,6 +3623,7 @@ void na_proxy_api_settings(const na_http_request_in_t* req, na_http_reply_t* res
     const bool new_la = la_node != NULL ? na_json_bool(la_node, false) : p->link_aggregation;
     const bool new_np = np_node != NULL ? na_json_bool(np_node, false) : p->network_proxy;
     const bool new_pin = pin_node ? na_json_bool(pin_node, false) : p->pin_proxy;
+    const struct cn_settings old_cn = p->cn, new_cn = read_cn_settings(body, old_cn);
     na_json_free(body);
 
     char old_mode[16];
@@ -3460,7 +3634,10 @@ void na_proxy_api_settings(const na_http_request_in_t* req, na_http_reply_t* res
 
     const bool retry_close = !new_la && !new_np && (p->stop_unconfirmed || p->prev_saved);
     const bool pin_changed = new_pin != old_pin;
-    const bool flags_changed = new_la != old_la || new_np != old_np || retry_close || (pin_changed && new_np);
+    const bool cn_changed = new_cn.domain != old_cn.domain || new_cn.ip != old_cn.ip ||
+                            new_cn.aggregate != old_cn.aggregate;
+    const bool flags_changed = new_la != old_la || new_np != old_np || retry_close || (pin_changed && new_np) ||
+                               (cn_changed && (new_np || new_la));
     const bool mode_changed = new_mode[0] != '\0' && strcmp(new_mode, p->mode) != 0;
     if (mode_changed && p->running && !p->api_ready) {
         na_web_error_detail(res, 409, "代理内核尚未就绪，请稍后切换模式");
@@ -3489,8 +3666,8 @@ void na_proxy_api_settings(const na_http_request_in_t* req, na_http_reply_t* res
         }
     }
 
-    /* Persist a pin change before touching a live core. In particular, a
-     * failed save must not briefly start unpinned background health checks. */
+    /* Persist routing changes before touching a live core. A failed save must
+     * not start unpinned checks or briefly change where connections go. */
     char err[256] = {0};
     unsigned error_status = 0;
     bool restore_disk = false;
@@ -3499,11 +3676,12 @@ void na_proxy_api_settings(const na_http_request_in_t* req, na_http_reply_t* res
     p->link_aggregation = new_la;
     p->network_proxy = new_np;
     p->pin_proxy = new_pin;
+    p->cn = new_cn;
     if (flags_changed && !proxy_core_needed(p)) {
         p->want_system_proxy = false;
         p->want_tun = false;
     }
-    if (pin_changed) {
+    if (pin_changed || cn_changed) {
         if (!settings_save(p)) {
             p->want_system_proxy = old_system;
             p->want_tun = old_tun;
@@ -3521,6 +3699,7 @@ void na_proxy_api_settings(const na_http_request_in_t* req, na_http_reply_t* res
         if (!proxy_terminate(p) || !restored) {
             /* Never re-enable the core to roll back an incomplete shutdown. */
             p->pin_proxy = old_pin;
+            p->cn = old_cn;
             free(prev_bp_raw);
             (void)settings_save(p);
             na_web_error_detail(res, 500, "关闭代理未完成，请查看日志并重试");
@@ -3540,7 +3719,7 @@ void na_proxy_api_settings(const na_http_request_in_t* req, na_http_reply_t* res
         goto rollback_settings;
     }
     free(prev_bp_raw);
-    if (!pin_changed && (flags_changed || mode_changed) && !settings_save(p)) {
+    if (!restore_disk && (flags_changed || mode_changed) && !settings_save(p)) {
         snprintf(p->last_error, sizeof p->last_error,
                  "设置未保存到磁盘，当前内核%s，链路聚合%s，网络代理%s，生效模式 %s",
                  p->running ? "运行中" : "已停止", p->link_aggregation ? "开" : "关",
@@ -3555,6 +3734,7 @@ rollback_settings:
     p->link_aggregation = old_la;
     p->network_proxy = old_np;
     p->pin_proxy = old_pin;
+    p->cn = old_cn;
     set_text(p->mode, sizeof p->mode, old_mode);
     p->bypass = old_bypass;
     if (wrote_bypass && prev_bp_raw) (void)na_pf_file_replace(p->bypass_path, prev_bp_raw, prev_bp_len);

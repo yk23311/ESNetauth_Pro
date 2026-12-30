@@ -28,6 +28,7 @@ public partial class ProxyView : UserControl
     private bool _isInitialized;
     private bool _isSyncingUi;
     private bool _isProxyMutating;
+    private bool _ruleDataBusy;
     private bool _isBypassDirty;
     private bool _lastElevated;
     private int _lastModeIndex;
@@ -54,6 +55,7 @@ public partial class ProxyView : UserControl
     public event Action<bool>? HotspotRequested;
     public event Action<bool>? HotspotProxyRequested;
     public event Action<GatewayOptions?>? GatewayRequested;
+    public event Action<bool>? RuleDataRequested;
 
     public ProxyView()
     {
@@ -211,16 +213,19 @@ public partial class ProxyView : UserControl
         GatewayPolicyHint.Text = _gateway.Enabled
             ? "修改后点「应用」，热点可能短暂重连。"
             : "独立于电脑的聚合和代理开关。";
-        GatewayProxyOptions.IsEnabled = useProxy;
+        GatewayProxyOptions.IsVisible = useProxy;
         GatewayNodeWarning.IsVisible = missingNode || (useProxy && _gatewayNodes.Length == 1);
         GatewayNodeWarningText.Text = _gatewayNodes.Length == 1
             ? "电脑代理未加载节点时，首次启动会读取已导入的订阅并自动选点。"
             : "原节点已不在列表中，请重新选择。";
-        GatewayUdpHint.Text = !useProxy
-            ? "开启热点网络代理后，可单独选择节点和 UDP 策略。"
-            : ComboGatewayUdp.SelectedIndex == 1
-                ? "节点不支持 UDP 时，阻止这部分流量，部分游戏或通话可能无法使用。"
-                : "节点不支持 UDP 时，允许这部分流量直连。";
+        var modeHint = ComboGatewayMode.SelectedIndex == 1
+            ? "全局模式跳过国内直连规则。"
+            : "规则模式使用「分流规则」中的国内直连设置。";
+        var udpHint = ComboGatewayUdp.SelectedIndex == 1
+            ? "节点不支持 UDP 时，阻止需代理的 UDP 流量，部分游戏或通话可能无法使用。"
+            : "节点不支持 UDP 时，允许这部分流量直连。";
+        GatewayUdpHint.Text = useProxy ? modeHint + udpHint
+            : "开启热点网络代理后，可单独选择节点、分流模式和 UDP 策略。";
 
         var manualBlocked = _gateway.Enabled || busy || restore;
         ToggleHotspot.IsEnabled = manual || !manualBlocked;
@@ -235,7 +240,8 @@ public partial class ProxyView : UserControl
     {
         var proxy = ToggleGatewayProxy.IsChecked == true;
         return new GatewayOptions(Aggregate: ToggleGatewayAggregate.IsChecked == true, UseProxy: proxy,
-            StrictUdp: proxy && ComboGatewayUdp.SelectedIndex == 1, Node: proxy ? _gatewayNode : "");
+            StrictUdp: proxy && ComboGatewayUdp.SelectedIndex == 1, Node: proxy ? _gatewayNode : "",
+            Global: proxy && ComboGatewayMode.SelectedIndex == 1);
     }
 
     private async void OnGatewayChanged(object? sender, RoutedEventArgs e)
@@ -393,6 +399,9 @@ public partial class ProxyView : UserControl
             ToggleLinkAggregation.IsChecked = status.LinkAggregation;
             ToggleNetworkProxy.IsChecked = status.NetworkProxy;
             TogglePinProxy.IsChecked = status.PinProxy;
+            ToggleCnDomain.IsChecked = status.CnDomain;
+            ToggleCnIp.IsChecked = status.CnIp;
+            ToggleCnAggregate.IsChecked = status.CnAggregate;
             PinProxyWarning.IsVisible = status.WaitingForPrimary;
             if (_waitingForPrimary != status.WaitingForPrimary)
             {
@@ -561,6 +570,7 @@ public partial class ProxyView : UserControl
     private void SetProxyMutationBusy(bool busy)
     {
         _isProxyMutating = busy;
+        UpdateRuleControls();
         ToggleLinkAggregation.IsEnabled = !busy;
         ToggleNetworkProxy.IsEnabled = !busy;
         TogglePinProxy.IsEnabled = !busy;
@@ -576,6 +586,76 @@ public partial class ProxyView : UserControl
         BtnRefreshNodes.IsEnabled = !busy && !_waitingForPrimary;
         NodesItemsControl.IsEnabled = !busy && !_isSwitchingNode;
         UpdateTestDelayButtonState();
+    }
+
+    public void SetRuleDataStatus(string domains, string addresses, string updated, bool busy)
+    {
+        RuleDomainStatus.Text = domains;
+        RuleIpStatus.Text = addresses;
+        RuleUpdatedText.Text = updated;
+        _ruleDataBusy = busy;
+        UpdateRuleControls();
+    }
+
+    private void UpdateRuleControls()
+    {
+        DomesticOptions.IsEnabled = BtnUpdateRuleData.IsEnabled = BtnRestoreRuleData.IsEnabled =
+            !_isProxyMutating && !_ruleDataBusy;
+    }
+
+    private void OnRuleDataClick(object? sender, RoutedEventArgs e)
+    {
+        if (_appCt.IsCancellationRequested || sender is not Button { IsEffectivelyEnabled: true }) return;
+        RuleDataRequested?.Invoke(sender == BtnRestoreRuleData);
+    }
+
+    public void SetRouteTraffic(long direct, long proxied)
+    {
+        RouteDirectText.Text = FormatBytes(direct);
+        RouteProxiedText.Text = FormatBytes(proxied);
+        var total = (double)direct + proxied;
+        var hasTraffic = direct >= 0 && proxied >= 0 && total > 0;
+        var percent = hasTraffic ? direct / total * 100 : 0;
+        RouteRatioText.Text = hasTraffic ? $"{percent:0.#}%" : "—";
+        RouteRatioBar.Value = percent;
+    }
+
+    private async void OnDomesticOptionChanged(object? sender, RoutedEventArgs e)
+    {
+        if (!_isInitialized || _isSyncingUi || _api is null || _appCt.IsCancellationRequested ||
+            sender is not ToggleSwitch option || !option.IsEffectivelyEnabled) return;
+        var enabled = option.IsChecked == true;
+        SetProxyMutationBusy(true);
+        try
+        {
+            _markMutation?.Invoke();
+            ShowFeedback(string.Empty, false);
+            var updated = await _api.UpdateProxySettingsAsync(
+                cnDomain: option == ToggleCnDomain ? enabled : null,
+                cnIp: option == ToggleCnIp ? enabled : null,
+                cnAggregate: option == ToggleCnAggregate ? enabled : null,
+                ct: _appCt);
+            _markMutation?.Invoke();
+            UpdateProxyStatus(updated);
+            ShowFeedback("已保存国内直连设置。", false);
+        }
+        catch (OperationCanceledException) when (_appCt.IsCancellationRequested)
+        {
+            return;
+        }
+        catch (Exception ex)
+        {
+            _isSyncingUi = true;
+            try { option.IsChecked = !enabled; }
+            finally { _isSyncingUi = false; }
+            ShowFeedback($"保存国内直连设置失败：{ex.Message}", true);
+        }
+        finally
+        {
+            SetProxyMutationBusy(false);
+        }
+        if (_refreshStatusRequested is not null && !_appCt.IsCancellationRequested)
+            await _refreshStatusRequested();
     }
 
     private void ShowBypassFeedback(string message, bool isError)
@@ -1039,7 +1119,7 @@ public partial class ProxyView : UserControl
                         "# 自定义分流规则（mihomo rule 语法，UTF-8，每行一条，支持 # 注释行与空行）\r\n" +
                         "# 格式：TYPE,PAYLOAD,TARGET[,no-resolve]\r\n" +
                         "# 可用目标：proxy-select / proxy-auto / dual-direct / eth-direct / wifi-direct / DIRECT / REJECT\r\n" +
-                        "# 警告：未找到程序目录旁的默认模板 rules.default.txt，请放回模板或手动添加私网/TUN 直连规则\r\n";
+                        "# 本机和私网直连由程序保留。具体规则优先于国内直连，MATCH 在国内直连之后生效。\r\n";
                     File.WriteAllText(rulesPath, header, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
                 }
             }
@@ -1051,7 +1131,7 @@ public partial class ProxyView : UserControl
             if (missingDefaultTemplate)
             {
                 ShowFeedback(
-                    $"警告：未找到默认模板 rules.default.txt，已创建仅含注释的 {rulesPath}。本机/私网/TUN (100.64.0.0/10) 将缺少 DIRECT 直连保护，请放回 rules.default.txt 或手动补齐规则。",
+                    $"未找到默认模板 rules.default.txt，已创建仅含注释的 {rulesPath}。程序仍保留本机和私网直连规则。",
                     true);
             }
             else if (restoredFromDefault)

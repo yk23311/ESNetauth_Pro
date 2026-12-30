@@ -44,8 +44,9 @@ internal static class GatewayCases
             var tun = cfg.GetProperty("tun");
             Assert(!tun.GetProperty("auto-route").GetBoolean() && tun.GetProperty("device").GetString()=="ESNetauth-Hotspot","desktop TUN independence");
             Assert(tun.GetProperty("disable-icmp-forwarding").GetBoolean(), "ICMP bypass");
-            var dns=cfg.GetProperty("dns").GetProperty("nameserver").EnumerateArray();
-            Assert(dns.All(d=>d.GetString()!.EndsWith(guestProxy && pin ? "#pinned" : "#uplink")),"DNS uplink");
+            var dns=cfg.GetProperty("dns");
+            Assert(dns.GetProperty("enhanced-mode").GetString()=="redir-host","real IP required for hotspot isolation");
+            Assert(tun.GetProperty("dns-hijack").EnumerateArray().Select(d=>d.GetString()).SequenceEqual(["any:53","tcp://any:53"]),"DNS capture");
             Assert(!cfg.GetProperty("allow-lan").GetBoolean() && !cfg.TryGetProperty("mixed-port",out _),"LAN listener");
             Assert(cfg.GetProperty("external-controller").GetString()=="127.0.0.1:48362","public controller");
             using var routeFile=JsonDocument.Parse(policy.RenderLinks());
@@ -62,12 +63,24 @@ internal static class GatewayCases
             Assert(providers.TryGetProperty("nodes",out _)==guestProxy, "guest independence");
             if(guestProxy)
             {
+                string direct=aggregate?"uplink":"primary";
+                int domestic=rules.IndexOf($"GEOSITE,CN,{direct}");
+                Assert(domestic>rules.IndexOf("IP-CIDR,127.0.0.0/8,REJECT,no-resolve") &&
+                    domestic<rules.IndexOf($"GEOIP,CN,{direct}") && rules.IndexOf($"GEOIP,CN,{direct}")<rules.IndexOf("MATCH,selected"),
+                    "default CN rules must follow private guards and precede selected");
+                Assert(dns.GetProperty("proxy-server-nameserver").EnumerateArray().All(d=>d.GetString()!.EndsWith(pin?"#pinned":"#uplink")),"DNS bootstrap");
+                Assert(dns.GetProperty("nameserver").EnumerateArray().All(d=>d.GetString()!.StartsWith("https://") && d.GetString()!.EndsWith("#selected")),"external DNS");
+                Assert(dns.GetProperty("nameserver-policy").GetProperty("geosite:cn").EnumerateArray().All(d=>d.GetString()!.EndsWith("#"+direct)),"direct CN DNS");
                 var over=providers.GetProperty("nodes").GetProperty("override");
                 Assert(over.GetProperty("dialer-proxy").GetString()==(pin?"pinned":"uplink"),"pin setting");
                 if(pin) Assert(over.GetProperty("interface-name").GetString()==lan.Name,"pinned name");
                 Assert(rules[^3]=="MATCH,selected" && rules[^2]==(strict?"NETWORK,udp,REJECT":"NETWORK,udp,uplink") && rules[^1]=="MATCH,REJECT","udp guard");
             }
-            else Assert(rules[^1]=="MATCH,uplink","guest aggregate");
+            else
+            {
+                Assert(rules[^1]=="MATCH,uplink" && !rules.Any(r=>r.StartsWith("GEO")),"guest direct only");
+                Assert(dns.GetProperty("nameserver").EnumerateArray().All(d=>d.GetString()!.EndsWith("#uplink")),"direct guest DNS");
+            }
             Assert(pc.NetworkProxy==pcProxy && pc.TunNow==pcTun,"mutated host");
         }
         var offline = new LinksSnapshot {PrimaryId=lan.Id,Links=[wifi]};
@@ -79,9 +92,148 @@ internal static class GatewayCases
         Assert(plan.Equivalent(GatewayPlan.Create(snapshot,new(),plan.Options,10)), "same plan rebound");
         Assert(!plan.Equivalent(GatewayPlan.Create(snapshot,new(),plan.Options,11)), "provider refresh");
         Assert(!plan.Equivalent(GatewayPlan.Create(offline,new(),plan.Options,10)), "uplink loss");
+        Invalid(()=>GatewayPlan.Create(offline,new(){CnAggregate=false},new(true,true),1));
         Console.WriteLine("PASS  64 host/guest proxy, TUN, aggregation, pin and UDP combinations plus invalid routes");
+        ExerciseDomestic(snapshot,lan.Name);
+        ExerciseModes(snapshot);
+        ExerciseDatabases(snapshot);
         ExerciseLifecycle(snapshot);
         ExerciseWorker(plan);
+    }
+
+    private static void ExerciseDomestic(LinksSnapshot links,string primary)
+    {
+        foreach (bool domain in new[]{false,true})
+        foreach (bool ip in new[]{false,true})
+        foreach (bool aggregate in new[]{false,true})
+        foreach (bool cnAggregate in new[]{false,true})
+        foreach (bool pin in new[]{false,true})
+        {
+            var pc=new ProxyStatusDto { Mode="global", ModeNow="global", CnDomain=domain, CnIp=ip, CnAggregate=cnAggregate, PinProxy=pin };
+            var plan=GatewayPlan.Create(links,pc,new(aggregate,true),5);
+            using var profile=JsonDocument.Parse(plan.Render(1234,"test"));
+            var cfg=profile.RootElement;
+            Assert(!cfg.GetProperty("geo-auto-update").GetBoolean() && !cfg.GetProperty("geodata-mode").GetBoolean() &&
+                cfg.GetProperty("geox-url").EnumerateObject().All(p=>p.Value.GetString()==""),"local databases only");
+            var rules=cfg.GetProperty("rules").EnumerateArray().Select(p=>p.GetString()!).ToArray();
+            string direct=aggregate && cnAggregate?"uplink":"primary";
+            string[] suffixes=["cn","xn--fiqs8s","xn--55qx5d","xn--io0a7i"];
+            var expected=new List<string>();
+            if(domain)
+            {
+                expected.Add($"GEOSITE,CN,{direct}");
+                expected.AddRange(suffixes.Select(s=>$"DOMAIN-SUFFIX,{s},{direct}"));
+            }
+            if(ip) expected.Add($"GEOIP,CN,{direct}");
+            int guardCount=Array.IndexOf(rules,"MATCH,selected")-expected.Count;
+            var guards=rules.Take(guardCount).ToArray();
+            Assert(guards.All(r=>r.Contains(",REJECT")) && guards.Contains("IP-CIDR,0.0.0.0/8,REJECT"),"resolve before private guards");
+            foreach (string subnet in new[]{"127.0.0.0/8","169.254.0.0/16","10.0.0.0/8","172.16.0.0/12","192.168.0.0/16","100.64.0.0/10","198.18.0.0/15","224.0.0.0/3"})
+                Assert(guards.Contains($"IP-CIDR,{subnet},REJECT,no-resolve"),"missing private guard "+subnet);
+            Assert(guards.Contains("IP-CIDR6,::/0,REJECT,no-resolve") && guards.Contains("DOMAIN-SUFFIX,localhost,REJECT"),"IPv6 or localhost bypass");
+            Assert(rules.Skip(guardCount).Take(expected.Count).SequenceEqual(expected),"CN toggles, aggregation or precedence");
+            if ((domain || ip) && direct=="primary")
+            {
+                var route=cfg.GetProperty("proxies").EnumerateArray().Single(p=>p.GetProperty("name").GetString()=="primary");
+                Assert(route.GetProperty("type").GetString()=="direct" && route.GetProperty("interface-name").GetString()==primary,"primary not bound");
+            }
+            var dns=cfg.GetProperty("dns");
+            var policy=dns.GetProperty("nameserver-policy");
+            Assert(policy.TryGetProperty("geosite:cn",out _)==domain,"DNS domain toggle");
+            foreach(string suffix in suffixes)
+                Assert(policy.TryGetProperty("+."+suffix,out var servers)==domain &&
+                    (!domain || servers.EnumerateArray().All(p=>p.GetString()!.EndsWith("#"+direct))),"DNS suffix "+suffix);
+            Assert(!dns.GetProperty("direct-nameserver").GetRawText().Contains("selected"),"proxy DNS loop");
+            pc.Mode=pc.ModeNow="rule";
+            Assert(plan.Equivalent(GatewayPlan.Create(links,pc,plan.Options,5)),"desktop mode changed hotspot");
+            pc.CnAggregate=!cnAggregate;
+            Assert(plan.SameCore(GatewayPlan.Create(links,pc,plan.Options,5))==(!aggregate || !(domain || ip)),"effective aggregation change");
+        }
+        Console.WriteLine("PASS  32 CN domain, IP, hotspot aggregation, domestic aggregation and pinned proxy combinations");
+    }
+
+    private static void ExerciseModes(LinksSnapshot links)
+    {
+        var disabled=new ProxyStatusDto {CnDomain=false,CnIp=false,CnAggregate=false};
+        var direct=GatewayPlan.Create(links,new(),new(),0);
+        var global=new GatewayOptions(UseProxy:true,Global:true);
+        Assert(direct.Equivalent(GatewayPlan.Create(links,disabled,global with {UseProxy=false},5)),"irrelevant direct mode changes");
+        foreach(bool strict in new[]{false,true})
+        {
+            var options=global with {StrictUdp=strict};
+            var plan=GatewayPlan.Create(links,new(),options,5);
+            Assert(plan.Equivalent(GatewayPlan.Create(links,disabled,options,5)),"irrelevant global mode changes");
+            using var profile=JsonDocument.Parse(plan.Render(1234,"test"));
+            var cfg=profile.RootElement;
+            var rules=cfg.GetProperty("rules").EnumerateArray().Select(p=>p.GetString()!).ToArray();
+            Assert(cfg.GetProperty("mode").GetString()=="rule" && rules.Contains("IP-CIDR,192.168.0.0/16,REJECT,no-resolve") &&
+                rules.Take(rules.Length-3).All(r=>r.Contains(",REJECT")),"global must retain only safety guards before selected");
+            Assert(rules[^3]=="MATCH,selected" && rules[^2]==(strict?"NETWORK,udp,REJECT":"NETWORK,udp,uplink") && rules[^1]=="MATCH,REJECT","global UDP policy");
+            Assert(!cfg.GetProperty("dns").GetRawText().Contains("geosite:"),"global DNS bypass");
+        }
+        var f=new Fake();
+        var gateway=new HotspotGateway(f,f,f);
+        var rule=GatewayPlan.Create(links,new(),new(UseProxy:true),5);
+        gateway.Apply(rule);
+        gateway.Refresh(GatewayPlan.Create(links,new(){Mode="global",TunNow=true,NetworkProxy=true},rule.Options,5));
+        Assert(f.Events.SequenceEqual(["start","attach"]),"desktop changes restarted hotspot");
+        gateway.Refresh(GatewayPlan.Create(links,new(){CnIp=false},rule.Options,5));
+        gateway.Refresh(GatewayPlan.Create(links,new(),global,5));
+        gateway.Refresh(GatewayPlan.Create(links,disabled,global,5));
+        Assert(f.Events.SequenceEqual(["start","attach","restore","stop","start","attach","restore","stop","start","attach"]),"restart only for effective rule changes");
+        gateway.Stop();
+        Console.WriteLine("PASS  Independent hotspot rule/global modes, private guards, UDP and effective changes");
+    }
+
+    private static void ExerciseDatabases(LinksSnapshot links)
+    {
+        using var source=new TempDatabaseDirectory();
+        using var home=new TempDatabaseDirectory();
+        var plan=GatewayPlan.Create(links,new(),new(UseProxy:true),5);
+        void Copy(GatewayPlan p) => HotspotWorker.CopyGeoData(p,source.Path,home.Path);
+        Copy(GatewayPlan.Create(links,new(),new(),0));
+        Copy(GatewayPlan.Create(links,new(),new(UseProxy:true,Global:true),5));
+        Assert(!Directory.EnumerateFileSystemEntries(home.Path).Any(),"unused databases copied");
+        var f=new Fake {BeforeStart=Copy};
+        var gateway=new HotspotGateway(f,f,f);
+        gateway.Apply(plan);
+        Assert(!gateway.State.Enabled && gateway.State.Detail.Contains("GeoSite.dat") && !f.Events.Contains("attach"),"missing DB switched ICS");
+        File.WriteAllText(source.Site,"");
+        Invalid(()=>Copy(plan));
+        File.WriteAllText(source.Site,"synthetic domains");
+        var ipOnly=GatewayPlan.Create(links,new(){CnDomain=false},plan.Options,5);
+        Invalid(()=>Copy(ipOnly));
+        Directory.CreateDirectory(source.Ip);
+        try { Invalid(()=>Copy(ipOnly)); }
+        finally { Directory.Delete(source.Ip); }
+        Assert(!HotspotWorker.ValidDatabase(FileAttributes.ReparsePoint | FileAttributes.Archive,42) &&
+            !HotspotWorker.ValidDatabase(FileAttributes.Device,42) && !HotspotWorker.ValidDatabase(FileAttributes.Directory,42) &&
+            !HotspotWorker.ValidDatabase(FileAttributes.Normal,64L*1024*1024+1) &&
+            HotspotWorker.ValidDatabase(FileAttributes.Normal,64L*1024*1024),"non-regular files and database size limit");
+        File.WriteAllText(source.Ip,"synthetic IPs");
+        Copy(ipOnly);
+        Assert(File.ReadAllText(home.Ip)=="synthetic IPs" && !File.Exists(home.Site),"IP-only database");
+        File.Delete(home.Ip);
+        Copy(plan);
+        File.WriteAllText(source.Site,"updated");
+        Assert(File.ReadAllText(home.Site)=="synthetic domains" && File.ReadAllText(home.Ip)=="synthetic IPs","private DB snapshots");
+        HotspotWorker.CleanupHome(home.Path);
+        Assert(!Directory.Exists(home.Path) && File.Exists(source.Ip) && File.Exists(source.Site),"private DB cleanup");
+        Console.WriteLine("PASS  Local database requirements, invalid files before sharing, private copies and cleanup (temporary files)");
+    }
+
+    private sealed class TempDatabaseDirectory : IDisposable
+    {
+        public string Path { get; } = Directory.CreateTempSubdirectory("hotspot-db-").FullName;
+        public string Site => System.IO.Path.Combine(Path,"GeoSite.dat");
+        public string Ip => System.IO.Path.Combine(Path,"geoip.metadb");
+        public void Dispose()
+        {
+            if (!Directory.Exists(Path)) return;
+            File.Delete(Site);
+            File.Delete(Ip);
+            Directory.Delete(Path);
+        }
     }
 
     private static void ExerciseWorker(GatewayPlan plan)
@@ -91,7 +243,10 @@ internal static class GatewayCases
         Invalid(()=>HotspotWorker.EnsureAvailable("overlap", [(IPAddress.Parse("198.18.2.1"),15)]));
         HotspotWorker.EnsureAvailable("ESNetauth-TUN", [(IPAddress.Parse("198.18.0.1"),16)]);
         HotspotWorker.EnsureAvailable("adjacent", [(IPAddress.Parse("198.19.254.5"),30)]);
-        var start=JsonSerializer.Serialize(new HotspotWorker.Command("start",plan));
+        var session=Guid.NewGuid();
+        var start=JsonSerializer.Serialize(new HotspotWorker.Command("start",plan,session));
+        var sent=JsonSerializer.Deserialize<HotspotWorker.Command>(start)!;
+        Assert(sent.SessionId==session && sent.Plan!=null && sent.Plan.Equivalent(plan),"worker session and routing options");
         var stats=JsonSerializer.Serialize(new HotspotWorker.Command("stats"));
         foreach(string fault in new[]{stats,JsonSerializer.Serialize(new HotspotWorker.Command("update",plan)),"invalid"})
         {
@@ -127,16 +282,17 @@ internal static class GatewayCases
         gateway.Apply(plan);
         Assert(gateway.State.Enabled && f.Events.SequenceEqual(["start","attach"]),"start order");
         Assert(gateway.State.Status.Contains("等待"),"false traffic claim");
-        f.Stats = new(1,10,30,["n1"]);
+        f.Stats = new(1,10,30,["n1"],12,28);
         gateway.Refresh(plan);
         Assert(gateway.State.Connections==1 && gateway.State.Download==30,"stats");
+        Assert(gateway.LastStats is {DirectBytes:12,ProxyBytes:28},"missing route counters");
         gateway.Refresh(plan with { Links = [plan.Links[0]] });
         Assert(f.Events.Last()=="links" && f.Events.Count(x=>x=="attach")==1,"link hotplug reattached ICS");
         gateway.Stop();
         Assert(f.Events.TakeLast(2).SequenceEqual(["restore","stop"]),"restore order");
         f.AttachFailure=true;
         gateway.Apply(plan);
-        Assert(!gateway.State.Enabled && !f.Running && !f.Pending,"partial attach rollback");
+        Assert(!gateway.State.Enabled && !f.Running && !f.Pending && gateway.LastStats==null,"partial attach rollback");
         f.AttachFailure=false;
         gateway.Apply(plan);
         f.RestoreFailure=true;
@@ -163,7 +319,8 @@ internal static class GatewayCases
         public bool Attached, AttachFailure, RestoreFailure, NoHotspot;
         public List<string> Events = [];
         public GatewayStats Stats = new(0,0,0,[]);
-        public void Start(GatewayPlan plan) { Running=true; Events.Add("start"); }
+        public Action<GatewayPlan>? BeforeStart;
+        public void Start(GatewayPlan plan) { BeforeStart?.Invoke(plan); Running=true; Events.Add("start"); }
         public GatewayStats Read() => Stats;
         public void UpdateLinks(GatewayPlan plan) => Events.Add("links");
         public void Stop() { Running=false; Events.Add("stop"); }

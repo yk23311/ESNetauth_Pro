@@ -281,19 +281,118 @@
             </StackPanel>
           </Border>
         </StackPanel>
-        <StackPanel x:Name="Page3" IsVisible="False" Spacing="16">
-          <Grid ColumnDefinitions="*,Auto">
+        <StackPanel x:Name="Page3" IsVisible="False" Spacing="12">
+          <Grid ColumnDefinitions="Auto,*" ColumnSpacing="14">
+            <TextBlock Text="国内直连" Classes="card-title" VerticalAlignment="Center"/>
+            <TextBlock Grid.Column="1" Text="电脑和自动共享的热点都可在规则模式下使用这些设置。" Classes="muted" VerticalAlignment="Center" TextWrapping="Wrap"/>
+          </Grid>
+          <Border x:Name="BypassGlobalModeWarning" Background="{DynamicResource WarningSoftBrush}"
+                  BorderBrush="{DynamicResource WarningBrush}" BorderThickness="1" CornerRadius="8" Padding="10,7" IsVisible="False">
+            <TextBlock Text="电脑处于全局模式，已跳过国内直连、进程名单和自定义规则。热点的分流模式可在「热点共享」中单独设置。"
+                       Classes="muted warning" TextWrapping="Wrap"/>
+          </Border>
+          <Border Classes="card">
+            <StackPanel x:Name="DomesticOptions" Classes="compact">
+              <Border Classes="section-row" BorderThickness="0">
+                <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="14">
+                  <Path Classes="icon" Data="M22,12A10,10 0 1,1 2,12A10,10 0 1,1 22,12 M2,12H22 M12,2Q3,12 12,22Q21,12 12,2"/>
+                  <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
+                    <TextBlock Text="国内网站直连" Classes="value"/>
+                    <TextBlock Text="匹配中国大陆域名时，直接连接网站。" Classes="muted" TextWrapping="Wrap"/>
+                  </StackPanel>
+                  <ToggleSwitch x:Name="ToggleCnDomain" Grid.Column="2" AutomationProperties.Name="国内网站直连"
+                                IsChecked="True" IsCheckedChanged="OnDomesticOptionChanged"/>
+                </Grid>
+              </Border>
+              <Border Classes="section-row">
+                <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="14">
+                  <Path Classes="icon" Data="M9,2H15V8H9Z M2,16H8V22H2Z M16,16H22V22H16Z M12,8V12H5V16 M12,12H19V16"/>
+                  <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
+                    <TextBlock Text="国内 IP 直连" Classes="value"/>
+                    <TextBlock Text="域名未匹配时，仍可按目标 IP 识别中国大陆地址。" Classes="muted" TextWrapping="Wrap"/>
+                  </StackPanel>
+                  <ToggleSwitch x:Name="ToggleCnIp" Grid.Column="2" AutomationProperties.Name="国内 IP 直连"
+                                IsChecked="True" IsCheckedChanged="OnDomesticOptionChanged"/>
+                </Grid>
+              </Border>
+              <Border Classes="section-row">
+                <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="14">
+                  <Path Classes="icon" Data="M2,7L12,2L22,7L12,12Z M2,12L12,17L22,12 M2,17L12,22L22,17"/>
+                  <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
+                    <TextBlock Text="国内直连参与链路聚合" Classes="value"/>
+                    <TextBlock Text="开启链路聚合后，按网卡权重分配国内直连的新连接。" Classes="muted" TextWrapping="Wrap"/>
+                  </StackPanel>
+                  <ToggleSwitch x:Name="ToggleCnAggregate" Grid.Column="2" AutomationProperties.Name="国内直连参与链路聚合"
+                                IsChecked="True" IsCheckedChanged="OnDomesticOptionChanged"/>
+                </Grid>
+              </Border>
+            </StackPanel>
+          </Border>
+
+          <Grid ColumnDefinitions="Auto,*,Auto,Auto" ColumnSpacing="10">
+            <TextBlock Text="国内规则库" Classes="card-title" VerticalAlignment="Center"/>
+            <TextBlock Grid.Column="1" Text="更新或恢复后，重启软件生效。" Classes="muted" VerticalAlignment="Center" TextWrapping="Wrap"/>
+            <Button x:Name="BtnRestoreRuleData" Grid.Column="2" Content="恢复默认" Classes="outline"
+                    ToolTip.Tip="恢复内置域名库和 IP 库，保留自定义规则和进程名单" Click="OnRuleDataClick"/>
+            <Button x:Name="BtnUpdateRuleData" Grid.Column="3" Content="手动更新" Classes="primary" MinHeight="34"
+                    Padding="15,5" ToolTip.Tip="下载并校验域名库和 IP 库" Click="OnRuleDataClick"/>
+          </Grid>
+          <Border Classes="card" Padding="20,11">
+            <Grid ColumnDefinitions="*,*,*" ColumnSpacing="16">
+              <StackPanel Spacing="3">
+                <TextBlock Text="域名库" Classes="label"/>
+                <TextBlock x:Name="RuleDomainStatus" Classes="value" Text="—" TextWrapping="Wrap"/>
+              </StackPanel>
+              <StackPanel Grid.Column="1" Spacing="3">
+                <TextBlock Text="IP 库" Classes="label"/>
+                <TextBlock x:Name="RuleIpStatus" Classes="value" Text="—" TextWrapping="Wrap"/>
+              </StackPanel>
+              <StackPanel Grid.Column="2" Spacing="3">
+                <TextBlock Text="更新日期" Classes="label"/>
+                <TextBlock x:Name="RuleUpdatedText" Classes="value" Text="—" TextWrapping="Wrap"/>
+              </StackPanel>
+            </Grid>
+          </Border>
+
+          <Grid ColumnDefinitions="Auto,*" ColumnSpacing="14" Margin="0,4,0,0">
+            <TextBlock Text="分流统计" Classes="card-title" VerticalAlignment="Center"/>
+            <TextBlock Grid.Column="1" Text="合计电脑和热点的 TCP、UDP 上下行流量，仅在本机保存当天总量。" Classes="muted"
+                       ToolTip.Tip="统计不保存访问记录。退出或停止共享时，最后一次采样可能略有偏差。"
+                       TextWrapping="Wrap" VerticalAlignment="Center"/>
+          </Grid>
+          <Border Classes="card" Padding="20,12">
+            <StackPanel Spacing="10">
+              <Grid ColumnDefinitions="*,*,*" ColumnSpacing="16">
+                <StackPanel Spacing="3">
+                  <TextBlock Text="今日直连" Classes="label"/>
+                  <TextBlock x:Name="RouteDirectText" Classes="metric" Text="—"/>
+                </StackPanel>
+                <StackPanel Grid.Column="1" Spacing="3">
+                  <TextBlock Text="今日代理" Classes="label"/>
+                  <TextBlock x:Name="RouteProxiedText" Classes="metric" Text="—"/>
+                </StackPanel>
+                <StackPanel Grid.Column="2" Spacing="3">
+                  <TextBlock Text="直连占比" Classes="label"/>
+                  <TextBlock x:Name="RouteRatioText" Classes="metric" Text="—" Foreground="{DynamicResource PrimaryBrush}"/>
+                </StackPanel>
+              </Grid>
+              <ProgressBar x:Name="RouteRatioBar" AutomationProperties.Name="今日直连流量占比" Height="5" Minimum="0" Maximum="100"
+                           Foreground="{DynamicResource PrimaryBrush}" Background="{DynamicResource BorderBrushLight}"/>
+            </StackPanel>
+          </Border>
+
+          <Grid ColumnDefinitions="*,Auto" Margin="0,6,0,0">
             <TextBlock Text="自定义分流规则" Classes="card-title" VerticalAlignment="Center"/>
             <Button Grid.Column="1" x:Name="BtnEditRulesFile" Content="编辑 rules.txt" Classes="outline" Click="OnEditRulesFileClick"/>
           </Grid>
-          <TextBlock Text="保存规则文件后，请重新开关网络代理或链路聚合，也可刷新订阅。" Classes="muted" TextWrapping="Wrap"/>
+          <TextBlock Text="电脑先匹配具体的自定义规则，再匹配国内直连，最后处理 MATCH 或订阅规则。保存后请重新开关网络代理或链路聚合，也可刷新订阅。" Classes="muted" TextWrapping="Wrap"/>
           <!-- Card 2.5: 不走代理的进程（直连） -->
           <Border Classes="card" Padding="20">
             <StackPanel Spacing="10">
               <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
                 <StackPanel Grid.Column="0" Spacing="3" VerticalAlignment="Center">
                   <TextBlock Text="不走代理的进程（直连）" Classes="card-title" />
-                  <TextBlock Text="仅在 rule 分流模式且开启「网络代理」时生效；每行一个进程名，支持 * 与 ? 通配，保存于 bypass_processes.txt"
+                  <TextBlock Text="仅在规则模式下开启「网络代理」时生效。每行一个进程名，支持 * 与 ? 通配，保存于 bypass_processes.txt"
                              Classes="muted"
                              TextWrapping="Wrap" />
                 </StackPanel>
@@ -304,19 +403,6 @@
                         VerticalAlignment="Center"
                         Click="OnSaveBypassProcessesClick" />
               </Grid>
-
-              <Border x:Name="BypassGlobalModeWarning"
-                      Background="{DynamicResource WarningSoftBrush}"
-                      BorderBrush="{DynamicResource WarningBrush}"
-                      BorderThickness="1"
-                      CornerRadius="8"
-                      Padding="10,7"
-                      IsVisible="False">
-                <TextBlock Text="全局模式会跳过直连进程名单和自定义分流规则。切换为规则模式后，直连名单才会生效。热点独立出口仍按「热点共享」中的设置执行。"
-                           Foreground="{DynamicResource WarningBrush}"
-                           FontSize="12.5"
-                           TextWrapping="Wrap" />
-              </Border>
 
               <TextBox x:Name="TxtBypassProcesses"
                        AcceptsReturn="True"
@@ -415,13 +501,21 @@
                                   IsChecked="False" IsCheckedChanged="OnGatewayOptionChanged"/>
                   </Grid>
                 </Grid>
-                <Grid x:Name="GatewayProxyOptions" ColumnDefinitions="*,*" ColumnSpacing="36" IsEnabled="False">
+                <Grid x:Name="GatewayProxyOptions" ColumnDefinitions="2*,*,*" ColumnSpacing="16" IsVisible="False">
                   <StackPanel Spacing="5">
                     <TextBlock Text="热点代理节点" Classes="label"/>
                     <ComboBox x:Name="ComboGatewayNode" AutomationProperties.Name="热点代理节点" HorizontalAlignment="Stretch"
                               SelectionChanged="OnGatewaySelectionChanged"/>
                   </StackPanel>
                   <StackPanel Grid.Column="1" Spacing="5">
+                    <TextBlock Text="热点分流模式" Classes="label"/>
+                    <ComboBox x:Name="ComboGatewayMode" AutomationProperties.Name="热点分流模式" HorizontalAlignment="Stretch"
+                              SelectedIndex="0" SelectionChanged="OnGatewaySelectionChanged">
+                      <ComboBoxItem Content="规则模式"/>
+                      <ComboBoxItem Content="全局模式"/>
+                    </ComboBox>
+                  </StackPanel>
+                  <StackPanel Grid.Column="2" Spacing="5">
                     <TextBlock Text="UDP 策略" Classes="label"/>
                     <ComboBox x:Name="ComboGatewayUdp" AutomationProperties.Name="热点 UDP 策略" HorizontalAlignment="Stretch"
                               SelectedIndex="0" SelectionChanged="OnGatewaySelectionChanged">

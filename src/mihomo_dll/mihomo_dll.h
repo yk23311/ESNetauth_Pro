@@ -22,6 +22,9 @@ extern "C" {
  */
 typedef int (__cdecl *mihomo_set_log_file_fn)(const char* log_path);
 
+/* TCP + UDP totals since the DLL was loaded. No connection details exposed. */
+typedef void (__cdecl *mihomo_route_totals_fn)(long long* direct, long long* proxied);
+
 /* Required to commit subscription updates. Only parses the in-memory provider. */
 typedef int (__cdecl *mihomo_validate_provider_fn)(const char* provider);
 

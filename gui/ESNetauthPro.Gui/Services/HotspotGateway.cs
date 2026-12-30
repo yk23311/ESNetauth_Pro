@@ -4,28 +4,40 @@ using Map = System.Collections.Generic.Dictionary<string, object>;
 
 namespace ESNetauthPro.Gui.Services;
 
-public sealed record GatewayOptions(bool Aggregate = true, bool UseProxy = false, bool StrictUdp = false, string Node = "");
+public sealed record GatewayOptions(bool Aggregate = true, bool UseProxy = false, bool StrictUdp = false,
+                                    string Node = "", bool Global = false);
 public sealed record GatewayState(bool Enabled, bool Busy, bool Pending, string Status, string Detail,
                                   int Connections, long Upload, long Download);
 
-internal sealed record GatewayStats(int Connections, long Upload, long Download, string[] Nodes);
+internal sealed record GatewayStats(int Connections, long Upload, long Download, string[] Nodes,
+                                    long DirectBytes = 0, long ProxyBytes = 0, int Session = 0);
 internal sealed record GatewayLink(string Name, int Weight);
 
-internal sealed record GatewayPlan(GatewayOptions Options, bool Pin, string Primary, GatewayLink[] Links, long Revision)
+internal sealed record GatewayPlan(GatewayOptions Options, bool Pin, string Primary, GatewayLink[] Links, long Revision,
+                                   bool CnDomain, bool CnIp, bool CnAggregate)
 {
     internal const string Device = "ESNetauth-Hotspot";
     internal const string Address = "198.19.254.1";
+    private static readonly string[] DomesticSuffixes = ["cn","xn--fiqs8s","xn--55qx5d","xn--io0a7i"];
+
     public static GatewayPlan Create(LinksSnapshot links, ProxyStatusDto pc, GatewayOptions options, long revision)
     {
         if (options.UseProxy && revision == 0)
             throw new InvalidOperationException("请先在订阅管理中导入节点或更新订阅。");
+        // Compare effective options only. Desktop mode, TUN and disabled proxy settings must not restart sharing.
+        if (!options.UseProxy) options = new(options.Aggregate);
         bool pin = pc.PinProxy && options.UseProxy;
+        bool ruleMode = options.UseProxy && !options.Global;
+        bool domain = ruleMode && pc.CnDomain;
+        bool ip = ruleMode && pc.CnIp;
+        bool cnAggregate = (domain || ip) && options.Aggregate && pc.CnAggregate;
+        bool primaryDirect = (domain || ip) && !cnAggregate;
         var usable = links.Links.Where(card =>
             card.IsActive && card.Online && !string.IsNullOrWhiteSpace(card.Name) && !card.Name.Any(char.IsControl) &&
             !card.Name.Equals(Device, StringComparison.OrdinalIgnoreCase) &&
             !card.Name.Equals(WindowsHotspotPlatform.TunName, StringComparison.OrdinalIgnoreCase)).ToList();
         string primary = usable.Find(x => x.Id == links.PrimaryId)?.Name ?? "";
-        if ((pin || !options.Aggregate) && primary.Length == 0)
+        if ((pin || primaryDirect || !options.Aggregate) && primary.Length == 0)
             throw new InvalidOperationException("主网卡不可用。请检查主网卡，或改用可用的聚合线路。");
         GatewayLink[] routes = options.Aggregate
             ? usable.Where(x => x.Aggregate && x.EffectiveWeight is > 0 and <= 100)
@@ -33,11 +45,13 @@ internal sealed record GatewayPlan(GatewayOptions Options, bool Pin, string Prim
             : [new(primary, 1)];
         if (routes.Length == 0)
             throw new InvalidOperationException("暂无在线的聚合网卡。请先为可用网卡开启「参与链路聚合」。");
-        return new(options, pin, pin ? primary : "", routes, options.UseProxy ? revision : 0);
+        return new(options, pin, pin || primaryDirect ? primary : "", routes, options.UseProxy ? revision : 0,
+            domain, ip, cnAggregate);
     }
 
     public bool SameCore(GatewayPlan next) => Options == next.Options && Pin == next.Pin &&
-        Primary == next.Primary && Revision == next.Revision;
+        Primary == next.Primary && Revision == next.Revision && CnDomain == next.CnDomain &&
+        CnIp == next.CnIp && CnAggregate == next.CnAggregate;
     public bool Equivalent(GatewayPlan next) => SameCore(next) && Links.SequenceEqual(next.Links);
 
     // Keep the same normalized, interleaved round-robin slots as the PC.
@@ -76,7 +90,9 @@ internal sealed record GatewayPlan(GatewayOptions Options, bool Pin, string Prim
         };
         var rules = new List<string> {
             "DOMAIN-SUFFIX,localhost,REJECT", "DOMAIN-SUFFIX,local,REJECT",
-            "IP-CIDR,0.0.0.0/8,REJECT,no-resolve", "IP-CIDR,127.0.0.0/8,REJECT,no-resolve",
+            // Resolve once before checking every local range, including hosts matched by GEOSITE.
+            Options.UseProxy ? "IP-CIDR,0.0.0.0/8,REJECT" : "IP-CIDR,0.0.0.0/8,REJECT,no-resolve",
+            "IP-CIDR,127.0.0.0/8,REJECT,no-resolve",
             "IP-CIDR,169.254.0.0/16,REJECT,no-resolve", "IP-CIDR,10.0.0.0/8,REJECT,no-resolve",
             "IP-CIDR,172.16.0.0/12,REJECT,no-resolve", "IP-CIDR,192.168.0.0/16,REJECT,no-resolve",
             "IP-CIDR,100.64.0.0/10,REJECT,no-resolve", "IP-CIDR,198.18.0.0/15,REJECT,no-resolve",
@@ -87,6 +103,7 @@ internal sealed record GatewayPlan(GatewayOptions Options, bool Pin, string Prim
             ["mode"]="rule", ["allow-lan"]=false, ["bind-address"]="127.0.0.1",
             ["external-controller"]=$"127.0.0.1:{port}", ["secret"]=secret,
             ["log-level"]="silent", ["ipv6"]=false, ["geo-auto-update"]=false,
+            ["geodata-mode"]=false, ["geox-url"]=new {geosite="",mmdb="",geoip="",asn=""},
             ["find-process-mode"]="off", ["profile"]=new Map {["store-selected"]=false},
             ["tun"]=new Map
             {
@@ -95,23 +112,21 @@ internal sealed record GatewayPlan(GatewayOptions Options, bool Pin, string Prim
                 ["dns-mode"]="disabled", ["dns-hijack"]=new[]{"any:53","tcp://any:53"},
                 ["disable-icmp-forwarding"]=true
             },
-            // The pinned core derives the Wintun /30 from this range even in redir-host mode.
-            ["dns"]=new Map
-            {
-                ["enable"]=true, ["ipv6"]=false, ["enhanced-mode"]="redir-host",
-                ["fake-ip-range"]=Address+"/30", ["default-nameserver"]=new[]{"223.5.5.5","119.29.29.29"},
-                ["nameserver"]=Pin ? new[]{"223.5.5.5#pinned","119.29.29.29#pinned"} : new[]{"223.5.5.5#uplink","119.29.29.29#uplink"}
-            },
+            ["dns"]=Dns(),
             ["proxy-providers"]=providers, ["proxy-groups"]=groups, ["rules"]=rules
         };
         if (Options.UseProxy)
         {
+            var proxies = new List<Map>();
             var dial = new Map {["dialer-proxy"]=Pin ? "pinned" : "uplink"};
             if (Pin)
             {
                 dial["interface-name"] = Primary;
-                cfg["proxies"]=new[]{new Map {["name"]="pinned",["type"]="direct",["interface-name"]=Primary}};
+                proxies.Add(new() {["name"]="pinned",["type"]="direct",["interface-name"]=Primary});
             }
+            if (DomesticExit=="primary")
+                proxies.Add(new() {["name"]="primary",["type"]="direct",["interface-name"]=Primary});
+            if (proxies.Count>0) cfg["proxies"]=proxies;
             bool auto = string.IsNullOrEmpty(Options.Node);
             providers["nodes"]=new Map
             {
@@ -121,6 +136,12 @@ internal sealed record GatewayPlan(GatewayOptions Options, bool Pin, string Prim
             };
             groups.Add(new Map {["name"]="selected", ["type"]=auto?"url-test":"select",
                 ["use"]=new[]{"nodes"}, ["empty-fallback"]="REJECT"});
+            if (CnDomain)
+            {
+                rules.Add($"GEOSITE,CN,{DomesticExit}");
+                rules.AddRange(DomesticSuffixes.Select(s=>$"DOMAIN-SUFFIX,{s},{DomesticExit}"));
+            }
+            if (CnIp) rules.Add($"GEOIP,CN,{DomesticExit}");
             // Unsupported UDP skips its first match. Never fall through to direct for TCP.
             rules.Add("MATCH,selected");
             rules.Add(Options.StrictUdp ? "NETWORK,udp,REJECT" : "NETWORK,udp,uplink");
@@ -128,6 +149,35 @@ internal sealed record GatewayPlan(GatewayOptions Options, bool Pin, string Prim
         }
         else rules.Add("MATCH,uplink");
         return JsonSerializer.Serialize(cfg);
+    }
+
+    private string DomesticExit => (CnDomain || CnIp) && !CnAggregate ? "primary" : "uplink";
+
+    private Map Dns()
+    {
+        static string[] Direct(string route) => [$"223.5.5.5#{route}", $"119.29.29.29#{route}"];
+        // The pinned core derives the Wintun /30 from this range even in redir-host mode.
+        var dns = new Map
+        {
+            ["enable"]=true, ["ipv6"]=false, ["enhanced-mode"]="redir-host",
+            ["fake-ip-range"]=Address+"/30", ["default-nameserver"]=new[]{"223.5.5.5","119.29.29.29"},
+            ["nameserver"]=Direct("uplink")
+        };
+        if (!Options.UseProxy) return dns;
+
+        // A node's dialer-proxy can itself use the direct resolver. Neither resolver may depend on selected.
+        var direct = Direct(DomesticExit);
+        dns["proxy-server-nameserver"]=Direct(Pin ? "pinned" : "uplink");
+        dns["direct-nameserver"]=direct;
+        dns["nameserver"]=new[]{"https://1.1.1.1/dns-query#selected","https://8.8.8.8/dns-query#selected"};
+        var policy = new Map { ["+.localhost,+.local,+.lan,+.home.arpa"]="rcode://name_error" };
+        if (CnDomain)
+        {
+            policy["geosite:cn"]=direct;
+            foreach (var suffix in DomesticSuffixes) policy["+."+suffix]=direct;
+        }
+        dns["nameserver-policy"]=policy;
+        return dns;
     }
 }
 
@@ -148,6 +198,7 @@ internal sealed class HotspotGateway(IHotspotPlatform platform, IHotspotSharing 
     public bool OwnsSession { get; private set; }
     public GatewayState State { get; private set; } = new(false,false,false,"自动共享已关闭","",0,0,0);
     public string[] Nodes { get; private set; } = [];
+    public GatewayStats? LastStats { get; private set; }
 
     public void InspectRecovery()
     {
@@ -165,6 +216,7 @@ internal sealed class HotspotGateway(IHotspotPlatform platform, IHotspotSharing 
         }
         try
         {
+            LastStats = null;
             if (sharing.Pending) { InspectRecovery(); return; }
             var snapshot = platform.Inspect();
             _network = snapshot.Network ?? throw new InvalidOperationException(snapshot.Detail);
@@ -198,10 +250,12 @@ internal sealed class HotspotGateway(IHotspotPlatform platform, IHotspotSharing 
 
     private void Present(GatewayStats stats)
     {
+        LastStats = stats;
         Nodes = stats.Nodes;
         bool observed = stats.Upload > 0 || stats.Download > 0 || stats.Connections > 0;
         string uplink = _plan!.Options.Aggregate ? $"聚合 {_plan.Links.Length} 条线路" : "主网卡";
-        string mode = _plan.Options.UseProxy ? _plan.Pin ? "节点固定主网卡" : "使用代理节点" : "直连";
+        string mode = !_plan.Options.UseProxy ? "直连" :
+            (_plan.Options.Global ? "全局代理" : "规则代理") + (_plan.Pin ? " · 节点固定主网卡" : "");
         State = new(true,false,false,observed ? "专用网卡已检测到流量" : "共享源已切换，等待设备流量",
             $"{uplink} · {mode} · {_network!.Address}" + (observed ? " · 未核验设备来源" : "。若手机上网后仍无流量，请停止共享并恢复原网络。"),
             stats.Connections,stats.Upload,stats.Download);

@@ -42,6 +42,10 @@ run/
 proxy.json
 wifi.json
 gui-settings.json
+route-traffic.json
+rule-data.pending
+rule-data.active.json
+/GeoSite.dat
 sessions.json
 session-wifi.json
 proxy-nodes.yaml

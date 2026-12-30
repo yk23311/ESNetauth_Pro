@@ -4,10 +4,10 @@
     <TargetFramework>net10.0</TargetFramework>
     <AssemblyName>ESNetauth_Pro</AssemblyName>
     <RootNamespace>ESNetauthPro.Gui</RootNamespace>
-    <Version>3.1.0-rc1</Version>
+    <Version>3.1.0-rc2</Version>
     <AssemblyVersion>3.1.0.0</AssemblyVersion>
     <FileVersion>3.1.0.0</FileVersion>
-    <InformationalVersion>3.1.0-rc1</InformationalVersion>
+    <InformationalVersion>3.1.0-rc2</InformationalVersion>
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>Assets\ESNetauth.ico</ApplicationIcon>
@@ -15,12 +15,18 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AvaloniaUseCompiledBindingsByDefault>true</AvaloniaUseCompiledBindingsByDefault>
     <NativeHostDllPath Condition="'$(NativeHostDllPath)' == ''">..\..\build\ESNetauthProHost.dll</NativeHostDllPath>
+    <RuleDataManifest Condition="'$(RuleDataManifest)' == ''">..\..\packaging\rule-data.json</RuleDataManifest>
+    <GeoIpPath Condition="'$(GeoIpPath)' == ''">..\..\build\geoip.metadb</GeoIpPath>
+    <GeoSitePath Condition="'$(GeoSitePath)' == ''">..\..\build\GeoSite.dat</GeoSitePath>
     <MihomoDllPath Condition="'$(MihomoDllPath)' == ''">..\..\build\mihomo.dll</MihomoDllPath>
     <RequireNativeHostDll Condition="'$(RequireNativeHostDll)' == ''">true</RequireNativeHostDll>
     <RequireMihomoDll Condition="'$(RequireMihomoDll)' == ''">false</RequireMihomoDll>
   </PropertyGroup>
 
   <ItemGroup>
+    <EmbeddedResource Include="$(RuleDataManifest)" LogicalName="rule-data.json" />
+    <EmbeddedResource Include="$(GeoSitePath)" LogicalName="GeoSite.dat" Condition="Exists('$(GeoSitePath)')" />
+    <EmbeddedResource Include="$(GeoIpPath)" LogicalName="geoip.metadb" Condition="Exists('$(GeoIpPath)')" />
     <AvaloniaResource Include="Assets\AppLogo.png" />
     <PackageReference Include="Avalonia" Version="12.2.1" />
     <PackageReference Include="Avalonia.Desktop" Version="12.2.1" />
@@ -65,6 +71,8 @@
            Text="未找到原生核心宿主库 '$(NativeHostDllPath)'。请先运行 cmake --build build，或通过 -p:NativeHostDllPath=... 指定路径（仅编译 UI 可传 -p:RequireNativeHostDll=false）。" />
     <Warning Condition="'$(RequireNativeHostDll)' != 'true' And !Exists('$(NativeHostDllPath)')"
              Text="未找到原生核心宿主库 '$(NativeHostDllPath)'，输出目录将缺少 ESNetauthProHost.dll。" />
+    <Error Condition="'$(RequireMihomoDll)' == 'true' And (!Exists('$(GeoSitePath)') Or !Exists('$(GeoIpPath)'))"
+           Text="未找到国内规则库，请运行 tools/prepare_rule_data.ps1。" />
     <Error Condition="'$(RequireMihomoDll)' == 'true' And !Exists('$(MihomoDllPath)')"
            Text="未找到进程内代理内核 '$(MihomoDllPath)'。请先运行 tools/build_mihomo_dll.ps1，或通过 -p:MihomoDllPath=... 指定路径。" />
     <Warning Condition="'$(RequireMihomoDll)' != 'true' And !Exists('$(MihomoDllPath)')"

@@ -277,14 +277,18 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 
-5. GeoIP database
-geoip.metadb is supplied separately at packaging time. Check the source and
-redistribution terms of the data used in your build. The SHA-256 of the
-packaged file is recorded in SHA256SUMS.txt.
+5. GeoSite and GeoIP databases
+GeoSite.dat (geosite.dat) and geoip.metadb are distributed by MetaCubeX.
+Source and upstream data credits: https://github.com/MetaCubeX/meta-rules-dat
+The default asset IDs and SHA-256 digests are in packaging/rule-data.json.
+These data sets are separate from the application source license.
 
 6. Mihomo Meta v1.19.35 (mihomo.dll)
 https://github.com/MetaCubeX/mihomo/tree/af0c8cd6fe314e01cad8bb6bfbe3df717262a1a0
-The local wrapper is in src/mihomo_dll. Build instructions are in
+The wrapper and route counters are in src/mihomo_dll. An overlay in
+tools/build_mihomo_dll.ps1 adds counters to the upstream TCP and UDP
+trackers, selects the packaged MMDB and binds manual hotspot direct DNS
+to the destination checked by the private network rules. Build instructions are in
 tools/build_mihomo_dll.ps1 and docs/21-mihomo-DLL.md.
 The upstream license follows.
 

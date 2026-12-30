@@ -49,7 +49,7 @@ $package = Get-EsnPackageInfo $csproj $Version
 $Version = $package.Version
 $assemblyVersion = $package.AssemblyVersion
 if (!$PSBoundParameters.ContainsKey('Notes')) {
-    $Notes = "v$Version 新增正式版与测试版更新通道，默认使用 GitHub 正式版。新增 Windows 热点自动共享，可独立设置链路聚合、网络代理和 UDP 策略，手机无需手动配置代理。支持独立热点 TUN，保留手动代理。可将代理节点固定在主网卡以减少多公网 IP 计数。自动共享默认关闭，确认后临时切换 ICS，热点可能重连。应用版本更新会短暂中断联网。"
+    $Notes = "v$Version 测试版新增国内域名和 IP 直连，支持多网卡加权聚合、分流 DNS、规则库更新与恢复、今日直连和代理流量统计。热点可独立选择规则或全局代理，保留 UDP、TUN 和固定代理出口。规则库更新下次启动生效。默认更新源仍为 GitHub 正式版。安装软件更新会短暂中断联网。"
 }
 
 if ([string]::IsNullOrWhiteSpace($OutputDir)) {
@@ -100,9 +100,9 @@ function Resolve-GeoIpPath {
     }
 
     $candidates = @(
+        (Join-Path $repoRoot 'build\geoip.metadb'),
         (Join-Path $repoRoot 'packaging\geoip.metadb'),
-        (Join-Path $repoRoot '可分发成品\geoip.metadb'),
-        (Join-Path $repoRoot 'build\geoip.metadb')
+        (Join-Path $repoRoot '可分发成品\geoip.metadb')
     )
     foreach ($c in $candidates) {
         if (Test-Path -LiteralPath $c) {
@@ -216,6 +216,10 @@ try {
 $mihomoHash = (Get-FileHash -LiteralPath $mihomoDll -Algorithm SHA256).Hash
 $wrapperPath = Join-Path $repoRoot 'src\mihomo_dll\mihomo_dll.go'
 $wrapperHash = (Get-FileHash -LiteralPath $wrapperPath -Algorithm SHA256).Hash
+if ($provenance.routeSha256 -ne (Get-FileHash -LiteralPath (Join-Path $repoRoot 'src\mihomo_dll\stats\route.go')).Hash -or
+    $provenance.builderSha256 -ne (Get-FileHash -LiteralPath (Join-Path $repoRoot 'tools\build_mihomo_dll.ps1')).Hash) {
+    throw "内核统计源码或编译脚本与构建记录不一致。$rebuildMessage"
+}
 if ($provenance.wrapperSha256 -ne $wrapperHash) {
     throw "mihomo.dll 构建记录中的 wrapperSha256 缺失或与当前 mihomo_dll.go 不一致。$rebuildMessage"
 }
@@ -223,6 +227,11 @@ if ($provenance.sha256 -ne $mihomoHash -or
     $provenance.commit -ne 'af0c8cd6fe314e01cad8bb6bfbe3df717262a1a0' -or
     $provenance.version -cne 'v1.19.35') {
     throw "mihomo.dll 的哈希、提交或版本与构建记录不一致。$rebuildMessage"
+}
+$resolvedGeoSite = Join-Path $repoRoot 'build\GeoSite.dat'
+$rulePin = [IO.File]::ReadAllText((Join-Path $repoRoot 'packaging\rule-data.json')) | ConvertFrom-Json
+if (!(Test-Path -LiteralPath $resolvedGeoSite) -or (Get-FileHash -LiteralPath $resolvedGeoSite).Hash -ne $rulePin.DomainSha256) {
+    throw '内置域名库缺失或校验失败，请运行 tools/prepare_rule_data.ps1。'
 }
 $resolvedGeoIp = Resolve-GeoIpPath -Requested $GeoIpPath
 if (!(Test-Path -LiteralPath $resolvedGeoIp -PathType Leaf) -or (Get-Item -LiteralPath $resolvedGeoIp).Length -le 0) {
@@ -242,6 +251,14 @@ try {
     [void][IO.Directory]::CreateDirectory($StagingDir)
     [void][IO.Directory]::CreateDirectory($OutputDir)
 
+    if ($geoIpHash -ne $rulePin.IpSha256) {
+        if (!$GeoIpSha256) { throw '非内置 IP 库必须通过 -GeoIpSha256 提供可信摘要。' }
+        $rulePin.IpSha256 = $geoIpHash
+        $rulePin.Date = (Get-Item -LiteralPath $resolvedGeoIp).LastWriteTimeUtc.ToString('yyyy-MM-dd')
+    }
+    $ruleDataPath = Join-Path $stage.Root 'rule-data.json'
+    [IO.File]::WriteAllText($ruleDataPath, ($rulePin | ConvertTo-Json), [Text.UTF8Encoding]::new($false))
+
     # 2. dotnet publish single-file self-contained
     Write-Host "[1/5] dotnet publish single-file (win-x64, self-contained, Version=$Version)..." -ForegroundColor Yellow
     & dotnet publish $csproj `
@@ -257,6 +274,8 @@ try {
         -p:DebugType=None `
         -p:DebugSymbols=false `
         -p:RequireNativeHostDll=true `
+        "-p:GeoIpPath=$resolvedGeoIp" `
+        "-p:RuleDataManifest=$ruleDataPath" `
         "-p:MihomoDllPath=$mihomoDll" `
         -p:RequireMihomoDll=true `
         -o $publishDir
