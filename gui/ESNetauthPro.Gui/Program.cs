@@ -24,6 +24,7 @@ internal static class Program
     [STAThread]
     public static int Main(string[] args)
     {
+        if (args is ["--setup-hotspot-driver"]) return DriverProvisioning.Setup();
         if (args is ["--hotspot-worker", var pipeName])
         {
             int workerExit = HotspotWorker.RunChild(pipeName);

@@ -4,7 +4,7 @@
 
 此前 `ESNetauth_Pro.exe` 已把 Avalonia GUI 与 C11 本地后端合并为单进程（`ESNetauth_Pro.exe` + 进程内 `ESNetauthProHost.dll`），但代理内核仍通过 `CreateProcessW` 启动外部 `mihomo.exe` 子进程。
 
-本改动将 mihomo Meta `v1.19.35`（`with_gvisor`）编译为 Go `-buildmode=c-shared` 动态库 `mihomo.dll`，由 C 后端 `src/apps/websrv/proxy.c` 通过 `GetFullPathNameW` + `LoadLibraryExW(LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32)` + `GetProcAddress` 在进程内加载并管理生命周期，彻底消除 `mihomo.exe` 子进程，普通桌面模式仅需一个客户端进程。自动热点共享会额外启动一个隔离的客户端工作进程，使用独立配置和规则库副本。默认的「网卡直收」使用内存协议栈，只有「兼容模式」会使用第二个系统 TUN。
+本改动将 mihomo Meta `v1.19.35`（`with_gvisor`）编译为 Go `-buildmode=c-shared` 动态库 `mihomo.dll`，由 C 后端 `src/apps/websrv/proxy.c` 通过 `GetFullPathNameW` + `LoadLibraryExW(LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32)` + `GetProcAddress` 在进程内加载并管理生命周期，彻底消除 `mihomo.exe` 子进程，普通桌面模式仅需一个客户端进程。自动热点共享会额外启动一个隔离的客户端工作进程，使用独立配置和规则库副本。热点共享通过网卡直收使用内存协议栈，不创建第二个系统 TUN。
 
 ## 仓库文件
 
@@ -45,9 +45,9 @@
 | `mihomo_last_error` | `const char* mihomo_last_error(void)` | 将最近一次错误信息拷贝至调用线程的线程本地缓冲区（Windows FLS，线程退出自动释放）并返回（同一线程下一次调用前有效，无堆分配泄漏；仍建议优先使用 `mihomo_copy_last_error`） |
 | `mihomo_version` | `const char* mihomo_version(void)` | 返回注入的内核版本字符串（如 `"v1.19.35"`） |
 
-## RC6 的热点内存网关
+## 热点内存网关
 
-「网卡直收」由热点工作进程匹配移动热点适配器，使用电脑管理员[另行安装的 Windows Packet Filter x64 驱动](https://www.ntkernel.com/windows-packet-filter/download/)接收该接口的入站帧。客户端不分发驱动。回送帧使用同一热点接口。电脑和热点进程各自运行内核，网卡直收不创建系统 TUN、不修改默认路由或 ICS 共享源。
+「网卡直收」由热点工作进程匹配移动热点适配器，使用经用户确认后从官方获取的 [Windows Packet Filter x64 驱动](https://www.ntkernel.com/windows-packet-filter/download/)接收该接口的入站帧。客户端不分发驱动。回送帧使用同一热点接口。电脑和热点进程各自运行内核，网卡直收不创建系统 TUN、不修改默认路由或 ICS 共享源。
 
 工作进程先启动热点内核，再调用 `mihomo_gateway_open`。独立的输入、输出线程使用调用方所有的缓冲区。内存网关复制输入的 IPv4 数据报，交给 gVisor 处理 TCP、UDP，端口 53 的普通 DNS 先交给热点解析器，其余请求沿用热点独立分流规则。内部连接元数据的 `TUN` 类型表示 mihomo 的处理入口，不能据此推断系统创建了虚拟网卡。停止时先关闭内存网关，再停止热点内核。
 

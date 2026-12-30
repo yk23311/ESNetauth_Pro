@@ -2505,10 +2505,8 @@ static size_t json_array_len(const na_json_t* arr)
     return n;
 }
 
-#define ROUTING_PREFIX(target) \
+#define ROUTING_PREFIX \
     "\nrules:\n" \
-    "  - SUB-RULE,(SRC-IP-CIDR,127.0.0.2/31),na-hotspot\n" \
-    "  - SRC-IP-CIDR,127.0.0.3/32," target "\n" \
     "  - NETWORK,tcp,na-mode\n" \
     "  - NETWORK,udp,na-mode\n"
 
@@ -2613,7 +2611,7 @@ static void proxy_bypass_processes(void)
     CHECK(p_ot != NULL && p_quote != NULL && p_q != NULL && p_wc != NULL);
     CHECK(p_portal != NULL && p_sub_conflict != NULL && p_sub != NULL);
     const char* p_lan = strstr(rules_pos, "IP-CIDR,100.64.0.0/10,DIRECT,no-resolve");
-    CHECK(p_portal == rules_pos + strlen(ROUTING_PREFIX("dual-direct")));
+    CHECK(p_portal == rules_pos + strlen(ROUTING_PREFIX));
     CHECK(p_lan && p_portal < p_lan && p_lan < p_ot && p_ot < p_quote && p_quote < p_q &&
           p_q < p_wc && p_wc < p_sub_conflict && p_sub_conflict < p_sub);
     free(yaml);
@@ -2778,7 +2776,7 @@ static void proxy_bypass_processes(void)
     CHECK(yaml != NULL);
     CHECK(strstr(yaml, "PROCESS-NAME,OneThingPcLite.exe,DIRECT") == NULL);
     rules_pos = strstr(yaml, "\nrules:\n");
-    CHECK(rules_pos != NULL && strncmp(rules_pos + strlen(ROUTING_PREFIX("eth-direct")),
+    CHECK(rules_pos != NULL && strncmp(rules_pos + strlen(ROUTING_PREFIX),
                                        "  - IP-CIDR,175.12.104.1/32,DIRECT,no-resolve\n", 45) == 0);
     free(yaml);
 
@@ -3086,7 +3084,7 @@ static void proxy_rules(void)
     CHECK(yaml != NULL);
     const char* rules_pos = strstr(yaml, "\nrules:\n");
     CHECK(rules_pos != NULL);
-    check_builtin_rules(rules_pos, ROUTING_PREFIX("eth-direct"),
+    check_builtin_rules(rules_pos, ROUTING_PREFIX,
                         "DOMAIN-SUFFIX,cn,DIRECT\n", "  - MATCH,proxy-select\n");
     free(yaml);
 
@@ -3095,7 +3093,7 @@ static void proxy_rules(void)
     CHECK(yaml != NULL);
     rules_pos = strstr(yaml, "\nrules:\n");
     CHECK(rules_pos != NULL);
-    check_builtin_rules(rules_pos, ROUTING_PREFIX("dual-direct"),
+    check_builtin_rules(rules_pos, ROUTING_PREFIX,
                         "DOMAIN-SUFFIX,cn,dual-direct\n", "  - MATCH,dual-direct\n");
     free(yaml);
 
@@ -3316,8 +3314,8 @@ static void proxy_rules(void)
     rules_pos = strstr(yaml, "\nrules:\n");
     CHECK(rules_pos != NULL);
     CHECK(strstr(rules_pos, "RULE-SET") == NULL);
-    CHECK(count_substr(rules_pos, "SUB-RULE") == 1);
-    CHECK(strstr(rules_pos, "SUB-RULE,(SRC-IP-CIDR,127.0.0.2/31),na-hotspot"));
+    CHECK(count_substr(rules_pos, "SUB-RULE") == 0);
+    CHECK(!strstr(rules_pos, "na-hotspot") && !strstr(rules_pos, "127.0.0.3/32,"));
     CHECK(strstr(rules_pos, "DOMAIN-SUFIX") == NULL);
     CHECK(strstr(rules_pos, "UNKNOWN-RULE") == NULL);
     CHECK(strstr(rules_pos, "  - 'DOMAIN-REGEX,^[a-z]{1,3}\\.example\\.com$,proxy-select'\n") != NULL);
@@ -3352,8 +3350,8 @@ static void proxy_rules(void)
     rules_pos = strstr(yaml, "\nrules:\n");
     CHECK(rules_pos != NULL);
     CHECK(strstr(rules_pos, "RULE-SET") == NULL);
-    CHECK(count_substr(rules_pos, "SUB-RULE") == 1);
-    CHECK(strstr(rules_pos, "SUB-RULE,(SRC-IP-CIDR,127.0.0.2/31),na-hotspot"));
+    CHECK(count_substr(rules_pos, "SUB-RULE") == 0);
+    CHECK(!strstr(rules_pos, "na-hotspot") && !strstr(rules_pos, "127.0.0.3/32,"));
     CHECK(strstr(rules_pos, "(DOMAIN,d00.test)") != NULL);
     CHECK(strstr(rules_pos, "(DOMAIN,d29.test)),proxy-select'\n") != NULL);
     CHECK(strstr(rules_pos, "  - 'IP-CIDR,8.8.8.8/32,dual-direct,no-resolve'\n") != NULL);

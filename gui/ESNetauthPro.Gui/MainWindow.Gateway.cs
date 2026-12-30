@@ -5,9 +5,10 @@ namespace ESNetauthPro.Gui;
 
 public partial class MainWindow
 {
-    private readonly HotspotGateway _gateway = new(new WindowsHotspotPlatform(), new HotspotSharing(), new HotspotWorker());
-    private readonly object _gatewayGate = new();
-    private static readonly TimeSpan GatewayStopTimeout = TimeSpan.FromSeconds(15);
+    private readonly HotspotSession _gateway = new(new WindowsHotspotPlatform(), new HotspotSharing(), new HotspotWorker());
+    private readonly SemaphoreSlim _gatewayGate = new(1, 1);
+    private CancellationTokenSource? _gatewayRequest;
+    private static readonly TimeSpan GatewayStopTimeout = TimeSpan.FromSeconds(20);
     private Task<bool>? _gatewayStop;
     private bool GatewayStopping => _gatewayStop is { IsCompleted: false };
     private GatewayOptions? _activeGateway;
@@ -56,66 +57,69 @@ public partial class MainWindow
     private static Task<HotspotSnapshot> ReadHotspotAsync(CancellationToken ct) =>
         Task.Run(new WindowsHotspotPlatform().Inspect, ct).WaitAsync(TimeSpan.FromSeconds(6), ct);
 
-    private async void StartMobile()
-    {
-        if (_isExiting || _cts.IsCancellationRequested || _shutdownCancelPending || _changingGateway ||
-            GatewayStopping || _gateway.State.Enabled || _gateway.State.Pending || _hotspot.State.Enabled) return;
-        ProxyPage.SetHotspotDiagnostic("正在请求 Windows 开启移动热点…", true);
-        try
-        {
-            var snapshot = await ReadHotspotAsync(_cts.Token);
-            if (_isExiting || _cts.IsCancellationRequested) return;
-            bool detected = snapshot.Network != null;
-            // The default profile may differ from the original ICS upstream.
-            string result = detected ? "已识别移动热点，保留现有共享源。可直接开启自动共享。" :
-                await HotspotMobile.StartAsync(_cts.Token);
-            if (!_isExiting) ProxyPage.SetHotspotDiagnostic(result, false, detected);
-        }
-        catch (OperationCanceledException) { }
-        catch (Exception)
-        {
-            if (!_isExiting) ProxyPage.SetHotspotDiagnostic("请在 Windows 移动热点设置中检查状态。", false);
-        }
-    }
-
-    // UI requests and background refreshes share one serialized ICS owner.
-    // Dropping a stale poll must never restart a disabled hotspot.
+    // Only a new toggle request can start a Windows hotspot. A policy edit is
+    // rejected if its session disappeared while a refresh was still running.
     private async void RequestGateway(GatewayOptions? options)
     {
         if (_changingGateway || GatewayStopping || _isExiting || _cts.IsCancellationRequested ||
-            _shutdownCancelPending || _hotspot.State.Enabled) return;
+            _shutdownCancelPending) return;
         if (options == null)
         {
             _ = BeginGatewayStop(recover: _gateway.State is { Enabled: false, Pending: true });
             return;
         }
-        if (_hostStartFailed) return;
+        if (_hostStartFailed || _gateway.State.Pending) return;
         _changingGateway = true;
         int epoch = Interlocked.Increment(ref _gatewayEpoch);
-        ProxyPage.SetGatewayState(_gateway.State with { Busy = true, Status = options.Legacy ? "正在准备热点专用网卡…" : "正在核对热点网卡和驱动…" });
-        var links = _gatewayLinks;
-        var proxy = _gatewayProxy;
+        using var request = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
+        _gatewayRequest = request;
+        bool editing = _activeGateway != null;
+        ProxyPage.SetGatewayState(_gateway.State with
+        {
+            Busy = true, Status = editing ? "正在更新热点出口…" : "正在检查热点组件…", Detail = ""
+        });
         try
         {
-            await Task.Run(() =>
+            if (!editing)
             {
-                lock (_gatewayGate)
+                // Check the chosen route and node provider before prompting to install.
+                _ = Plan(_gatewayLinks, _gatewayProxy, options);
+                if (!await EnsureHotspotDriverAsync(request.Token))
                 {
-                    if (epoch != Volatile.Read(ref _gatewayEpoch)) return;
-                    _gateway.Apply(Plan(links,proxy,options));
+                    if (epoch == _gatewayEpoch) PresentGateway();
+                    return;
                 }
+                if (epoch != _gatewayEpoch || _isExiting || request.IsCancellationRequested) return;
+                ProxyPage.SetGatewayState(_gateway.State with { Busy = true, Status = "正在开启热点共享…", Detail = "" });
+            }
+            var links = _gatewayLinks;
+            var proxy = _gatewayProxy;
+            await Task.Run(async () =>
+            {
+                await _gatewayGate.WaitAsync(request.Token);
+                try
+                {
+                    if (epoch != Volatile.Read(ref _gatewayEpoch) || editing != _gateway.State.Enabled) return;
+                    await _gateway.ApplyAsync(Plan(links, proxy, options), links!, request.Token);
+                }
+                finally { _gatewayGate.Release(); }
             });
             if (epoch != _gatewayEpoch || _isExiting) return;
             _activeGateway = _gateway.State.Enabled ? options : null;
             PresentGateway();
+            if (_activeGateway != null) SaveGatewayOptions(ProxyPage.CurrentGatewayOptions);
+        }
+        catch (OperationCanceledException) when (request.IsCancellationRequested)
+        {
+            if (epoch == _gatewayEpoch) PresentGateway();
         }
         catch (Exception ex)
         {
             if (epoch == _gatewayEpoch && !_isExiting)
-                ProxyPage.SetGatewayState(_gateway.State with { Status="未能应用热点设置",
-                    Detail=ex is InvalidOperationException ? ex.Message : "请检查当前热点和代理配置。" });
+                ProxyPage.SetGatewayState(_gateway.State with { Status = "未能应用热点设置",
+                    Detail = ex is InvalidOperationException ? ex.Message : "请检查当前热点和代理配置。" });
         }
-        finally { _changingGateway=false; }
+        finally { _changingGateway = false; _gatewayRequest = null; }
     }
 
     private void PresentGateway()
@@ -142,14 +146,15 @@ public partial class MainWindow
         int epoch=_gatewayEpoch;
         try
         {
-            await Task.Run(() =>
+            await Task.Run(async () =>
             {
-                lock (_gatewayGate)
+                await _gatewayGate.WaitAsync();
+                try
                 {
-                    if (epoch!=Volatile.Read(ref _gatewayEpoch)) return;
-                    try { _gateway.Refresh(Plan(links,proxy,options)); }
-                    catch(Exception ex) { _gateway.Fail(ex); }
+                    if (epoch != Volatile.Read(ref _gatewayEpoch)) return;
+                    await _gateway.RefreshAsync(() => Plan(links, proxy, options));
                 }
+                finally { _gatewayGate.Release(); }
             });
             if (epoch!=_gatewayEpoch || _isExiting) return;
             if (!_gateway.State.Enabled) _activeGateway=null;
@@ -164,22 +169,23 @@ public partial class MainWindow
     {
         if (_gatewayStop is { IsCompleted: false } pending) return pending;
         int epoch = Interlocked.Increment(ref _gatewayEpoch);
-        _activeGateway=null;
+        _gatewayRequest?.Cancel();
+        _activeGateway = null;
         if (!recover && !_changingGateway && !_checkingGateway && !_gateway.OwnsSession)
         {
             PresentGateway();
             return Task.FromResult(true);
         }
-        var stop = Task.Run(() =>
+        var stop = Task.Run(async () =>
         {
-            lock (_gatewayGate)
+            await _gatewayGate.WaitAsync();
+            try
             {
-                // Old journals belong to a previous explicit session. They
-                // are restored only via the visible recovery button.
+                // Old sharing journals require an explicit recovery request.
                 if (!_gateway.OwnsSession && !recover) return true;
-                _gateway.Stop(recover: recover);
-                return !_gateway.State.Pending;
+                return await _gateway.StopAsync(recover);
             }
+            finally { _gatewayGate.Release(); }
         });
         _gatewayStop = stop;
         PresentGateway();

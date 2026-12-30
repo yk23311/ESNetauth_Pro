@@ -68,6 +68,24 @@ internal sealed class HotspotNdis : IHotspotPort
         catch { source.Dispose(); throw; }
     }
 
+    // A registry entry alone cannot distinguish a live driver from a pending reboot.
+    // This probe never requests an adapter handle, changes a filter or subscribes to traffic.
+    internal static void CheckAvailable()
+    {
+        using var device = new WindowsDevice();
+        CheckAvailable(device);
+    }
+
+    internal static void CheckAvailable(IDevice device)
+    {
+        var version = BitConverter.GetBytes(uint.MaxValue);
+        if (device.Control(Version, version, version) != 0 || ReadUInt32LittleEndian(version) is 0 or uint.MaxValue)
+            throw new InvalidOperationException("热点驱动尚未就绪，请检查 Windows Packet Filter 安装状态。");
+        var count = BitConverter.GetBytes(uint.MaxValue);
+        if (device.Control(FilterCount, null, count) != 0 || ReadUInt32LittleEndian(count) != 0)
+            throw new InvalidOperationException("热点驱动忙或已有过滤规则，未更改现有设置。");
+    }
+
     private void Start()
     {
         if (_id == Guid.Empty || !IsUnicast(_mac))
@@ -301,7 +319,7 @@ internal sealed class HotspotNdis : IHotspotPort
             int error = Marshal.GetLastPInvokeError();
             _handle.Dispose();
             throw new InvalidOperationException(error switch {
-                2 or 3 => "自动共享需要官方签名的 Windows Packet Filter x64 驱动。请在方便短暂断网时单独安装。",
+                2 or 3 => "热点驱动尚未就绪。若刚安装，请稍后重试或在方便时重启电脑。",
                 32 => "Windows Packet Filter 正被其他程序使用，请稍后重试。",
                 _ => $"无法打开 Windows Packet Filter x64 驱动（Windows 错误 {error}），请检查驱动和权限。"
             });

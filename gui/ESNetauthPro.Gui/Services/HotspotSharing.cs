@@ -1,6 +1,5 @@
 using System.Collections;
 using System.ComponentModel;
-using System.Net;
 using System.Net.NetworkInformation;
 using System.Reflection;
 using System.Runtime.InteropServices;
@@ -15,8 +14,6 @@ namespace ESNetauthPro.Gui.Services;
 internal interface IHotspotSharing
 {
     bool Pending { get; }
-    void Attach(HotspotNetwork network, string expectedAddress = GatewayPlan.Address);
-    bool IsAttached(HotspotNetwork network);
     void Restore();
 }
 
@@ -29,7 +26,6 @@ internal sealed record SharingBinding(Guid Previous, Guid Private, Guid Tun)
 internal interface ISharingJournal
 {
     bool Pending { get; }
-    void Save(SharingBinding value);
     SharingBinding Load();
     void Clear();
 }
@@ -46,8 +42,9 @@ internal sealed record SharingState(Adapter[] Adapters, Guid[] Connections, Guid
     private static bool TunCandidate(Adapter adapter) =>
         adapter.Name.Equals(GatewayPlan.Device, StringComparison.OrdinalIgnoreCase);
 
-    public bool HasAddress(Guid id, string address) =>
-        Adapters.Any(a => a.Id == id && a.Address.ToString() == address);
+    // These subnets identify a previous version's adapter during explicit recovery only.
+    private static readonly string[] PreviousAddresses = ["198.19.254.1", "198.19.253.1", "198.19.192.1",
+        "198.19.128.1", "198.19.64.1", "198.19.32.1", "198.19.16.1", "198.19.1.1"];
 
     // A disabled or renamed interface, or one still waiting for IPv4, can
     // disappear from Adapters while retaining its identity in Windows.
@@ -64,7 +61,7 @@ internal sealed record SharingState(Adapter[] Adapters, Guid[] Connections, Guid
         {
             var matches = Adapters.Where(TunCandidate).ToArray();
             if (matches is not [var tun] || tun.HasGateway || tun.PrefixLength != 30 ||
-                !HotspotWorker.Candidates.Contains(tun.Address.ToString()) ||
+                !PreviousAddresses.Contains(tun.Address.ToString()) ||
                 Adapters.Any(a => a.Id != tun.Id && Overlaps(tun.Address,30,a.Address,a.PrefixLength)) ||
                 !Connections.Contains(tun.Id)) return null;
             // Wintun's device description may include the caller's tunnel type.
@@ -79,20 +76,6 @@ internal sealed record SharingState(Adapter[] Adapters, Guid[] Connections, Guid
     public bool IsPublic(Guid id) => Public is [var current] && current == id;
 
     public bool HasUplink(Guid id) => Connections.Contains(id) && Adapters.Any(a => a.Id == id);
-
-    public SharingBinding Plan(HotspotNetwork requested)
-    {
-        if (HasMappings)
-            throw new InvalidOperationException("原共享连接存在端口映射，已取消切换。");
-        if (Hotspot != requested || !Guid.TryParse(requested.Id, out var ap) || !MatchesPrivate(ap))
-            throw new InvalidOperationException("无法唯一确认移动热点及其 ICS 私网连接。请确认 Windows 移动热点已开启。");
-        if (Tun is not { } tun)
-            throw new InvalidOperationException("无法确认专用热点 TUN 网卡及其地址。");
-        if (Public is not [var previous] || !HasUplink(previous) ||
-            !new SharingBinding(previous, ap, tun).Valid)
-            throw new InvalidOperationException("无法确定可恢复的原共享来源，已取消切换。");
-        return new(previous, ap, tun);
-    }
 }
 
 // The controller serializes these calls on a worker. Neither construction nor
@@ -101,89 +84,23 @@ internal sealed class HotspotSharing(ISharingConnections connections, ISharingJo
     TimeProvider clock, Action wait) : IHotspotSharing
 {
     private const int VerificationAttempts = 10;
-    private SharingBinding? _attached;
-    private string _expectedAddress = GatewayPlan.Address;
 
     internal HotspotSharing() : this(new WindowsSharingConnections(), new SharingJournal(),
         TimeProvider.System, () => Thread.Sleep(150)) { }
 
     public bool Pending => journal.Pending;
 
-    public void Attach(HotspotNetwork network, string expectedAddress = GatewayPlan.Address)
-    {
-        if (Pending) throw new InvalidOperationException("有未恢复的热点共享记录，请先恢复原共享。");
-        var started = clock.GetTimestamp();
-        var saved = Run(() => Prepare(network, started, expectedAddress), "无法读取 Windows 共享配置。");
-        Run(() => journal.Save(saved), "无法安全保存原共享配置，未切换热点。");
-        bool attempted = false;
-        try
-        {
-            connections.EnablePublic(saved.Tun, state =>
-            {
-                if (state.Plan(network) != saved || !state.HasAddress(saved.Tun, expectedAddress))
-                    throw new InvalidOperationException("共享配置已变化，已取消切换。");
-                CheckTime(started);
-                attempted = true;
-            });
-            _expectedAddress = expectedAddress;
-            Verify(state => Attached(state, saved, network), started);
-            _attached = saved;
-        }
-        catch (Exception failure)
-        {
-            try
-            {
-                if (attempted) RestoreCore(saved, rollback: true);
-                else journal.Clear();
-            }
-            catch (Exception recovery)
-            {
-                throw new InvalidOperationException("切换失败，原共享尚未确认恢复，请检查 Windows 移动热点后重试恢复。",
-                    new AggregateException(failure, recovery));
-            }
-            if (!attempted && failure is InvalidOperationException) throw;
-            throw new InvalidOperationException(attempted ? "切换失败，已恢复原共享。" : "无法核对 Windows 共享配置，未切换热点。", failure);
-        }
-    }
-
-    private SharingBinding Prepare(HotspotNetwork network, long started, string expectedAddress)
-    {
-        // HNetShare registration may lag the worker's API and the IP address.
-        // The original pair must stay unchanged throughout this read-only wait.
-        var state = connections.Inspect();
-        if (state.Public is [var previous] && state.Hotspot == network &&
-            Guid.TryParse(network.Id, out var ap) && state.MatchesPrivate(ap))
-        {
-            for (int i = 0; state.Tun == null && i < 12; i++)
-            {
-                CheckTime(started);
-                wait();
-                state = connections.Inspect();
-                if (!state.IsPublic(previous) || state.Hotspot != network || !state.MatchesPrivate(ap))
-                    throw new InvalidOperationException("等待专用网卡注册时共享配置已变化，未切换热点。");
-            }
-        }
-        CheckTime(started);
-        var binding = state.Plan(network);
-        if (!state.HasAddress(binding.Tun, expectedAddress))
-            throw new InvalidOperationException("专用网卡地址与热点进程不一致，未切换共享源。");
-        return binding;
-    }
-
-    private bool Attached(SharingState state, SharingBinding saved, HotspotNetwork network) =>
-        state.IsPublic(saved.Tun) && state.Tun == saved.Tun && state.MatchesPrivate(saved.Private) &&
-        state.Hotspot == network && state.HasAddress(saved.Tun, _expectedAddress);
-
-    public bool IsAttached(HotspotNetwork network) => _attached is { } saved &&
-        Run(() => Attached(connections.Inspect(), saved, network), "无法复核热点共享状态。");
-
     public void Restore()
     {
         if (!Pending) return;
-        Run(() => RestoreCore(journal.Load(), rollback: false), "无法恢复 Windows 共享，请检查热点和原上行网卡。");
+        try { RestoreCore(journal.Load()); }
+        catch (Exception ex) when (ex is not InvalidOperationException)
+        {
+            throw new InvalidOperationException("无法恢复 Windows 共享，请检查热点和原上行网卡。",ex);
+        }
     }
 
-    private void RestoreCore(SharingBinding saved, bool rollback)
+    private void RestoreCore(SharingBinding saved)
     {
         if (!saved.Valid)
             throw new InvalidOperationException("热点共享恢复记录无效，未更改网络。");
@@ -195,9 +112,7 @@ internal sealed class HotspotSharing(ISharingConnections connections, ISharingJo
         // full observation window, including retries after an interrupted read.
         for (int i = 1; i < VerificationAttempts; i++)
         {
-            bool switching = rollback && current.Public.Length == 0 && current.Tun == saved.Tun &&
-                current.MatchesPrivate(saved.Private);
-            if (!Restored(current) && !switching) break;
+            if (!Restored(current)) break;
             wait();
             current = InspectInTime(started);
         }
@@ -207,11 +122,11 @@ internal sealed class HotspotSharing(ISharingConnections connections, ISharingJo
             {
                 // A terminated kernel can leave just the original private role.
                 // A missing public role with a live TUN can be an intentional
-                // edit. Only repair that intermediate state during rollback.
+                // edit. Never try to replace that edit.
                 bool gone = state.TunGone(saved.Tun);
                 bool absent = gone && !state.Connections.Contains(saved.Tun);
                 bool ours = state.IsPublic(saved.Tun) && (state.Tun == saved.Tun || gone);
-                bool interrupted = state.Public.Length == 0 && (absent || (rollback && state.Tun == saved.Tun));
+                bool interrupted = state.Public.Length == 0 && absent;
                 if ((!ours && !interrupted) || state.HasMappings || !state.HasUplink(saved.Previous) ||
                     !state.MatchesPrivate(saved.Private))
                     throw new InvalidOperationException("共享配置已变化或原网卡不可用，未覆盖当前设置。请手动核对后重试恢复。");
@@ -219,14 +134,13 @@ internal sealed class HotspotSharing(ISharingConnections connections, ISharingJo
             }
             RequireOwnership(current);
             connections.EnablePublic(saved.Previous, RequireOwnership);
-            Verify(Restored, started, consecutive: 3);
+            Verify(Restored, started);
         }
         journal.Clear();
-        _attached = null;
     }
 
     // No detached writes on timeout. A COM call may block, so check again on
-    // return and roll back in the same serialized operation before relinquishing it.
+    // return, including immediately before requesting restoration.
     private void CheckTime(long started)
     {
         if (clock.GetElapsedTime(started) >= TimeSpan.FromSeconds(8))
@@ -241,24 +155,16 @@ internal sealed class HotspotSharing(ISharingConnections connections, ISharingJo
         return state;
     }
 
-    private void Verify(Func<SharingState, bool> matches, long started, int consecutive = 1)
+    private void Verify(Func<SharingState, bool> matches, long started)
     {
         int count = 0;
         for (int i = 0; i < VerificationAttempts; i++)
         {
             if (i > 0) wait();
             count = matches(InspectInTime(started)) ? count + 1 : 0;
-            if (count >= consecutive) return;
+            if (count >= 3) return;
         }
         throw new InvalidOperationException("无法确认 Windows 已完成共享切换。");
-    }
-
-    private static void Run(Action action, string error) => Run(() => { action(); return true; }, error);
-
-    private static T Run<T>(Func<T> action, string error)
-    {
-        try { return action(); }
-        catch (Exception ex) when (ex is not InvalidOperationException) { throw new InvalidOperationException(error, ex); }
     }
 }
 
@@ -378,8 +284,8 @@ internal sealed class WindowsSharingConnections : ISharingConnections
     }
 }
 
-// LocalAppData is writable by an unelevated process. Create with an explicit
-// admin owner and protected DACL, verify both on the *open handle*, and keep
+// LocalAppData is writable by an unelevated process. Verify the original admin
+// owner and protected DACL on the *open handle* of the old journal, and keep
 // that handle exclusive through recovery. A path alone never authorizes a write.
 internal sealed class SharingJournal : ISharingJournal
 {
@@ -398,31 +304,9 @@ internal sealed class SharingJournal : ISharingJournal
 
     public bool Pending => _stream != null || (OperatingSystem.IsWindows() && File.Exists(PathName));
 
-    public void Save(SharingBinding value)
-    {
-        if (_stream != null) throw new InvalidOperationException("上次共享尚未恢复。");
-        Span<byte> bytes = stackalloc byte[Length];
-        Header.CopyTo(bytes);
-        value.Previous.TryWriteBytes(bytes[8..]);
-        value.Private.TryWriteBytes(bytes[24..]);
-        value.Tun.TryWriteBytes(bytes[40..]);
-        _stream = Open(create: true);
-        try
-        {
-            _stream.Write(bytes);
-            _stream.Flush(flushToDisk: true);
-            if (Load() != value) throw new IOException();
-        }
-        catch
-        {
-            Clear();
-            throw;
-        }
-    }
-
     public SharingBinding Load()
     {
-        _stream ??= Open(create: false);
+        _stream ??= Open();
         Span<byte> bytes = stackalloc byte[Length];
         if (_stream.Length != Length)
             throw new InvalidOperationException("热点共享恢复记录长度无效。");
@@ -433,15 +317,14 @@ internal sealed class SharingJournal : ISharingJournal
         return new(new Guid(bytes[8..24]), new Guid(bytes[24..40]), new Guid(bytes[40..]));
     }
 
-    private static FileStream Open(bool create)
+    private static FileStream Open()
     {
         if (!OperatingSystem.IsWindows())
             throw new InvalidOperationException("仅支持 Windows 移动热点。");
         var file = new FileInfo(PathName ?? throw new InvalidOperationException("无法确认用户的本地应用数据目录。"));
         var directory = file.Directory!;
-        if (create) directory.Create();
         if (directory.Attributes.HasFlag(FileAttributes.ReparsePoint) ||
-            (!create && file.Attributes.HasFlag(FileAttributes.ReparsePoint)))
+            file.Attributes.HasFlag(FileAttributes.ReparsePoint))
             throw new InvalidOperationException("热点共享记录不能使用重定向路径。");
 
         var admins = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
@@ -449,10 +332,10 @@ internal sealed class SharingJournal : ISharingJournal
         acl.SetOwner(admins);
         acl.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
         acl.AddAccessRule(new FileSystemAccessRule(admins, FileSystemRights.FullControl, AccessControlType.Allow));
-        const FileSystemRights access = FileSystemRights.Read | FileSystemRights.Write |
+        const FileSystemRights access = FileSystemRights.Read |
                                          FileSystemRights.Delete | FileSystemRights.Synchronize;
-        var stream = file.Create(create ? FileMode.CreateNew : FileMode.Open, access,
-            FileShare.None, 4096, FileOptions.WriteThrough, acl);
+        var stream = file.Create(FileMode.Open, access,
+            FileShare.None, 4096, FileOptions.None, acl);
         try
         {
             var actual = stream.GetAccessControl();

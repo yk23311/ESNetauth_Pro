@@ -25,6 +25,15 @@ internal static class NdisCases
 
     public static void Run()
     {
+        using (var probe = new Device())
+        {
+            HotspotNdis.CheckAvailable(probe);
+            probe.Filters=1;
+            Reject(()=>HotspotNdis.CheckAvailable(probe));
+            probe.Fault=0x830020c0;
+            Reject(()=>HotspotNdis.CheckAvailable(probe));
+            Check(probe.ModeWrites==0 && probe.EventWrites==0,"preflight must not bind or change adapters");
+        }
         var mock = new Device();
         byte[] frame = new byte[HotspotNdis.Capacity];
         using (var source = HotspotNdis.Open(Ap, Mac, mock))

@@ -183,8 +183,30 @@ await RunTest("rc2_daily_traffic_sources_and_reset", () =>
 });
 
 // 1. SemVer parsing & comparison (including hyphenated pre-release and 4-part versions)
+await RunTest("rc7_official_driver_consent_hash_signature_install", DriverCases.Run);
+await RunTest("rc7_driver_official_download_allowlist_and_limits", DriverCases.Download);
+await RunTest("rc7_hotspot_preferences_without_session", () =>
+{
+    var json = """{"dark_mode":true,"hotspot_aggregate":false,"hotspot_proxy":true,"hotspot_strict_udp":true,"hotspot_global":true,"hotspot_node":"模拟节点","hotspot_enabled":true}""";
+    var parsed = JsonSerializer.Deserialize<GuiSettings>(json)!;
+    using var copy = JsonDocument.Parse(JsonSerializer.Serialize(GuiSettingsService.Normalize(parsed)));
+    var settings = copy.RootElement;
+    Assert(settings.TryGetProperty("hotspot_proxy",out var proxy) && proxy.GetBoolean(), "keep hotspot proxy settings");
+    Assert(!settings.GetProperty("hotspot_aggregate").GetBoolean() && settings.GetProperty("hotspot_global").GetBoolean() &&
+           settings.GetProperty("hotspot_strict_udp").GetBoolean() && settings.GetProperty("hotspot_node").GetString()=="模拟节点",
+           "preference roundtrip");
+    Assert(!settings.TryGetProperty("hotspot_enabled",out _) && settings.GetProperty("dark_mode").GetBoolean(), "no automatic takeover");
+    using var defaults = JsonDocument.Parse(JsonSerializer.Serialize(GuiSettingsService.Normalize(new())));
+    Assert(defaults.RootElement.GetProperty("hotspot_aggregate").GetBoolean() &&
+          !defaults.RootElement.GetProperty("hotspot_proxy").GetBoolean(), "defaults");
+    return Task.CompletedTask;
+});
+
 await RunTest("semver_compare", () =>
 {
+    Assert(UpdateService.IsNewerVersion("3.1.0-rc7","3.1.0-rc6"), "upgrade rc6 to rc7");
+    Assert(!UpdateService.IsNewerVersion("3.1.0-rc6","3.1.0-rc7"), "no downgrade to rc6");
+    Assert(UpdateService.IsNewerVersion("3.1.0","3.1.0-rc7"), "release supersedes rc7");
     Assert(UpdateService.IsNewerVersion("3.1.0-rc6","3.1.0-rc5"), "upgrade rc5 to rc6");
     Assert(!UpdateService.IsNewerVersion("3.1.0-rc5","3.1.0-rc6"), "no downgrade to rc5");
     Assert(UpdateService.IsNewerVersion("3.1.0","3.1.0-rc6"), "release supersedes rc6");
@@ -867,6 +889,11 @@ await RunTest("separate_release_channels_and_prerelease_order", async () =>
     Assert(rc6.UpdateAvailable && rc6.Manifest.Version==beta && seen.Last()==GuiSettings.DefaultBetaUpdateUrl &&
         rc6.Manifest.ResolvedPackageSource.EndsWith("/v3.1.0-rc6/ESNetauth_Pro-v3.1.0-rc6-win-x64.zip"),
         "rc5 can fetch the rc6 package from beta");
+    beta="3.1.0-rc7";
+    var rc7=await Check("beta","3.1.0-rc6");
+    Assert(rc7.UpdateAvailable && rc7.Manifest.Version==beta && seen.Last()==GuiSettings.DefaultBetaUpdateUrl &&
+        rc7.Manifest.ResolvedPackageSource.EndsWith("/v3.1.0-rc7/ESNetauth_Pro-v3.1.0-rc7-win-x64.zip"),
+        "rc6 can fetch the rc7 package from beta");
 });
 
 await RunTest("redirect_manifest_base_and_credentials", async () =>

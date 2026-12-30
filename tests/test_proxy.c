@@ -558,11 +558,9 @@ static void check_aggregation(struct na_proxy* p)
     CHECK(strstr(cfg, "proxies: [PASS, DIRECT, na-global]"));
     CHECK(strstr(cfg, "type: rematch\n    target-sub-rule: na-global-only"));
     CHECK(strstr(cfg, "na-global-only:\n    - MATCH,proxy-select\n    - MATCH,REJECT\n"));
-    CHECK(strstr(cfg, "IP-CIDR,127.0.0.0/8,REJECT") && strstr(cfg, "IP-CIDR,192.168.0.0/16,REJECT"));
-    const char* guard = strstr(cfg, "SUB-RULE,(SRC-IP-CIDR,127.0.0.2/31),na-hotspot");
+    CHECK(!strstr(cfg, "na-hotspot") && !strstr(cfg, "SRC-IP-CIDR,127.0.0.3/32,"));
     const char* mode_rule = strstr(cfg, "NETWORK,tcp,na-mode");
-    const char* hotspot_direct = strstr(cfg, "SRC-IP-CIDR,127.0.0.3/32,dual-direct");
-    CHECK(guard && hotspot_direct && mode_rule && guard < hotspot_direct && hotspot_direct < mode_rule);
+    CHECK(mode_rule);
     CHECK(mode_rule < strstr(cfg, "PROCESS-NAME-WILDCARD,"));
     CHECK(!strcmp(mode_target(preview, "global"), "na-global"));
     CHECK(!strcmp(mode_target(preview, "direct"), "DIRECT"));
@@ -942,7 +940,7 @@ static void check_cn_routing(struct na_proxy* p)
     CHECK(cfg && strstr(cfg, "dialer-proxy: na-primary-direct") && strstr(cfg, "enhanced-mode: fake-ip"));
     const char* cursor = strstr(cfg, "\nrules:\n");
     const char* sequence[] = {
-        "SUB-RULE,(SRC-IP-CIDR,127.0.0.2/31),na-hotspot", "NETWORK,udp,na-mode",
+        "NETWORK,tcp,na-mode", "NETWORK,udp,na-mode",
         "DOMAIN,login.test.cn,DIRECT", "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve",
         "DOMAIN,blocked.cn,REJECT", "DOMAIN,dropped.cn,REJECT-DROP", "PROCESS-NAME,example.exe,DIRECT",
         "DOMAIN,forced.cn,proxy-select", "DOMAIN,override.music.163.com,proxy-select",

@@ -6,6 +6,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="..\..\gui\ESNetauthPro.Gui\Services\DriverProvisioning.cs" Link="DriverProvisioning.cs" />
     <Compile Include="..\..\gui\ESNetauthPro.Gui\Services\RuleDataService.cs" Link="RuleDataService.cs" />
     <Compile Include="..\..\gui\ESNetauthPro.Gui\Services\RouteMeter.cs" Link="RouteMeter.cs" />
     <Compile Include="..\..\gui\ESNetauthPro.Gui\Services\UpdateService.cs" Link="UpdateService.cs" />

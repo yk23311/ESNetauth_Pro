@@ -1,5 +1,4 @@
 using System.Text.Json;
-using System.Net;
 using ESNetauthPro.Gui.Models;
 using ESNetauthPro.Gui.Services;
 
@@ -42,15 +41,15 @@ internal static class GatewayCases
             using var json = JsonDocument.Parse(profile);
             var cfg = json.RootElement;
             var tun = cfg.GetProperty("tun");
-            Assert(!tun.GetProperty("auto-route").GetBoolean() && tun.GetProperty("device").GetString()=="ESNetauth-Hotspot","desktop TUN independence");
-            Assert(tun.GetProperty("disable-icmp-forwarding").GetBoolean(), "ICMP bypass");
+            Assert(!tun.GetProperty("enable").GetBoolean() && !tun.TryGetProperty("device",out _) &&
+                !tun.TryGetProperty("auto-route",out _),"no extra tunnel or system route changes");
             var dns=cfg.GetProperty("dns");
             Assert(!dns.GetRawText().Contains("skip-cert-verify") && !dns.TryGetProperty("fallback",out _),"no TLS bypass / no global DNS fallback");
             Assert(dns.GetProperty("default-nameserver").EnumerateArray().All(d=>d.GetString()!.StartsWith("https://")
                 && d.GetString()!.EndsWith(guestProxy && pin?"#esn=cn&pinned":"#esn=cn&uplink")),"encrypted bootstrap on selected route");
             Assert(!profile.Contains("PROCESS-NAME"), "hotspot must not inherit desktop process rules");
             Assert(dns.GetProperty("enhanced-mode").GetString()=="redir-host","real IP required for hotspot isolation");
-            Assert(tun.GetProperty("dns-hijack").EnumerateArray().Select(d=>d.GetString()).SequenceEqual(["any:53","tcp://any:53"]),"DNS capture");
+            Assert(!dns.TryGetProperty("fake-ip-range",out _),"no reserved system tunnel subnet");
             Assert(!cfg.GetProperty("allow-lan").GetBoolean() && !cfg.TryGetProperty("mixed-port",out _),"LAN listener");
             Assert(cfg.GetProperty("external-controller").GetString()=="127.0.0.1:48362","public controller");
             using var routeFile=JsonDocument.Parse(policy.RenderLinks());
@@ -103,7 +102,6 @@ internal static class GatewayCases
         ExerciseDatabases(snapshot);
         ExerciseIngress(snapshot);
         ExerciseLifecycle(snapshot);
-        ExerciseDualTunnel(snapshot);
         ExerciseWorker(plan);
     }
 
@@ -184,15 +182,14 @@ internal static class GatewayCases
         }
         var f=new Fake();
         var gateway=new HotspotGateway(f,f,f);
-        var rule=GatewayPlan.Create(links,new(),new(UseProxy:true,Legacy:true),5);
-        global=global with { Legacy=true };
+        var rule=GatewayPlan.Create(links,new(),new(UseProxy:true),5);
         gateway.Apply(rule);
         gateway.Refresh(GatewayPlan.Create(links,new(){Mode="global",TunNow=true,NetworkProxy=true},rule.Options,5));
-        Assert(f.Events.SequenceEqual(["start","attach"]),"desktop changes restarted hotspot");
+        Assert(f.Events.SequenceEqual(["start"]),"desktop changes restarted hotspot");
         gateway.Refresh(GatewayPlan.Create(links,new(){CnIp=false},rule.Options,5));
         gateway.Refresh(GatewayPlan.Create(links,new(),global,5));
         gateway.Refresh(GatewayPlan.Create(links,disabled,global,5));
-        Assert(f.Events.SequenceEqual(["start","attach","restore","stop","start","attach","restore","stop","start","attach"]),"restart only for effective rule changes");
+        Assert(f.Events.SequenceEqual(["start","stop","start","stop","start"]),"restart only for effective rule changes");
         gateway.Stop();
         Console.WriteLine("PASS  Independent hotspot rule/global modes, private guards, UDP and effective changes");
     }
@@ -209,7 +206,7 @@ internal static class GatewayCases
         var f=new Fake {BeforeStart=Copy};
         var gateway=new HotspotGateway(f,f,f);
         gateway.Apply(plan);
-        Assert(!gateway.State.Enabled && gateway.State.Detail.Contains("GeoSite.dat") && !f.Events.Contains("attach"),"missing DB switched ICS");
+        Assert(!gateway.State.Enabled && gateway.State.Detail.Contains("GeoSite.dat") && !f.Running,"missing DB must not leave a worker running");
         File.WriteAllText(source.Site,"");
         Invalid(()=>Copy(plan));
         File.WriteAllText(source.Site,"synthetic domains");
@@ -262,22 +259,22 @@ internal static class GatewayCases
             Assert(!doc.RootElement.GetProperty("tun").GetProperty("enable").GetBoolean(),"no second TUN");
             Assert(policy.Links.Length==(aggregate ? 2 : 1) && policy.Options.UseProxy==proxy &&
                 policy.Options.Global==(proxy && global) && policy.Options.StrictUdp==(proxy && strict),"independent policy");
-            var f = new Fake { AttachFailure=true, RestoreFailure=true,
-                BeforeStart=p=>Assert(p.Ingress?.Id=="ap" && !p.Options.Legacy, "ingress identity required") };
+            var f = new Fake { RestoreFailure=true,
+                BeforeStart=p=>Assert(p.Ingress?.Id=="ap", "ingress identity required") };
             var gateway = new HotspotGateway(f,f,f);
             gateway.Apply(policy);
             Assert(gateway.State.Enabled && f.Events.SequenceEqual(["start"]) && !f.Pending &&
                 gateway.State.Status.Contains("等待"), "direct ingress must never change Windows sharing");
-            f.Stats = new(1,93,0,[]);
+            f.Stats = new(1,93,0,[],Ingress:new(1,0,0,0,0,1));
             gateway.Refresh(policy);
             Assert(gateway.State.Status.Contains("回包") && gateway.State.Download==0,"no upstream claim without response");
-            f.Stats = new(1,93,60,[]);
+            f.Stats = new(1,93,60,[],Ingress:new(2,2,0,2,0,2));
             gateway.Refresh(policy with { Links=[policy.Links[0]] });
-            Assert(gateway.State.Enabled && gateway.State.Download==60 && !gateway.State.Status.Contains("等待"),
+            Assert(gateway.State.Enabled && gateway.State.Download==60 && gateway.State.Devices==2 && !gateway.State.Status.Contains("等待"),
                 "phone response counters");
             f.NoHotspot=true;
             gateway.Refresh(policy);
-            Assert(!gateway.State.Enabled && !f.Running && !f.Events.Contains("restore") && !f.Events.Contains("attach"),
+            Assert(!gateway.State.Enabled && !f.Running && !f.Events.Contains("restore") && gateway.State.Devices==0,
                 "lost hotspot must release ingress only");
         }
         var owner = new Fake();
@@ -304,28 +301,18 @@ internal static class GatewayCases
         var blocked = new HotspotGateway(fail,fail,fail);
         blocked.Apply(GatewayPlan.Create(links,new(){TunNow=true},new(),0));
         Assert(!blocked.State.Enabled && blocked.State.Detail.Contains("驱动未安装") &&
-            !fail.Pending && !fail.Events.Contains("attach"),"no automatic fallback after failed capture");
+            !fail.Pending && !fail.Running,"no automatic fallback after failed capture");
         Console.WriteLine("PASS  32 ingress policy combinations without adapter routes or ICS switch, missing driver and lost adapter");
     }
 
     private static void ExerciseWorker(GatewayPlan plan)
     {
-        var occupied = new (IPAddress Address, int Prefix)[] {
-            (IPAddress.Parse("198.18.0.1"), 16), (IPAddress.Parse("198.19.254.3"), 32) };
-        string fallback=HotspotWorker.SelectAddress(["Desktop","VPN"],occupied);
-        Assert(fallback=="198.19.253.1", "conflicting /30 should use a free pool entry");
-        Assert(HotspotWorker.SelectAddress([],[])==GatewayPlan.Address,"default subnet changed");
-        Invalid(()=>HotspotWorker.SelectAddress(["ESNetauth-Hotspot"],[]));
-        Invalid(()=>HotspotWorker.SelectAddress([], [(IPAddress.Parse("198.18.1.1"),15)]));
-        using (var rendered=JsonDocument.Parse((plan with { TunnelAddress=fallback }).Render(12345,"fake")))
-            Assert(rendered.RootElement.GetProperty("dns").GetProperty("fake-ip-range").GetString()==fallback+"/30","selected range not passed to TUN");
-        Invalid(()=>HotspotWorker.SelectAddress(["esnetauth-hotspot"], []));
-        Assert(HotspotWorker.SelectAddress(["ESNetauth-TUN","adjacent"],
-            [(IPAddress.Parse("198.18.0.1"),16),(IPAddress.Parse("198.19.254.5"),30)])==GatewayPlan.Address,"adjacent");
+        var ap = new HotspotNetwork("ap","192.168.137.1",24,"AP");
+        plan = plan with { Ingress=ap };
         var session=Guid.NewGuid();
         var start=JsonSerializer.Serialize(new HotspotWorker.Command("start",plan,session));
         var sent=JsonSerializer.Deserialize<HotspotWorker.Command>(start)!;
-        Assert(sent.SessionId==session && sent.Plan!=null && sent.Plan.Equivalent(plan),"worker session and routing options");
+        Assert(sent.SessionId==session && sent.Plan!=null && sent.Plan.Equivalent(plan) && sent.Plan.Ingress==ap,"worker session and routing options");
         var stats=JsonSerializer.Serialize(new HotspotWorker.Command("stats"));
         foreach(string fault in new[]{stats,JsonSerializer.Serialize(new HotspotWorker.Command("update",plan)),"invalid"})
         {
@@ -338,127 +325,73 @@ internal static class GatewayCases
                 return cmd.Op=="start" ? new(0,0,0,[]) : throw new InvalidOperationException("fault");
             });
             var replies=writer.ToString().Split(Environment.NewLine,StringSplitOptions.RemoveEmptyEntries);
-            Assert(result==1 && reader.Peek()==-1 && replies.Length==3 && received==(fault=="invalid"?1:2),
-                "fault must keep adapter alive until pipe close and reject later commands");
+            Assert(result==1 && reader.Peek()!=-1 && replies.Length==2 && received==(fault=="invalid"?1:2),
+                "worker must release the hotspot immediately on failure without awaiting more commands");
             Assert(replies.Skip(1).All(s=>JsonSerializer.Deserialize<HotspotWorker.Reply>(s)!.Error.Length>0),"missing error");
         }
-        Console.WriteLine("PASS  Worker fault, pipe lifetime, inactive adapter conflicts, route slots, ICMP and DNS (synthetic)");
+        Console.WriteLine("PASS  Worker identity, prompt release on fault and invalid commands (synthetic)");
     }
 
     private static void ExerciseLifecycle(LinksSnapshot links)
     {
         var f=new Fake();
         var gateway=new HotspotGateway(f,f,f);
-        var plan=GatewayPlan.Create(links,new(),new(Legacy:true),0);
-        Assert(!gateway.State.Enabled && f.Events.Count==0,"auto activation");
-        f.Attach(new("test","192.168.137.1",24,"AP"));
+        var plan=GatewayPlan.Create(links,new(){TunNow=true},new(),0);
+        gateway.Refresh(plan);
+        Assert(!gateway.State.Enabled && f.Events.Count==0 && f.Inspections==0,"no unsolicited takeover");
+        f.PendingJournal();
         gateway.InspectRecovery();
+        gateway.Apply(plan);
         gateway.Stop();
-        Assert(f.Pending && gateway.State.Pending,"stale journal auto restored");
+        Assert(f.Pending && gateway.State.Pending && f.Events.Count==0,"must not implicitly restore or start");
+        f.RestoreFailure=true;
         gateway.Stop(recover:true);
-        Assert(!f.Pending,"explicit recovery");
+        Assert(gateway.State.Pending && f.Pending && !f.Running,"failed recovery keeps journal");
+        f.RestoreFailure=false;
+        gateway.Stop(recover:true);
+        Assert(!f.Pending && !gateway.State.Pending,"explicit recovery");
         f.Events.Clear();
         gateway.Apply(plan);
-        Assert(gateway.State.Enabled && f.Events.SequenceEqual(["start","attach"]),"start order");
+        Assert(gateway.State.Enabled && f.Events.SequenceEqual(["start"]),"start order");
         Assert(gateway.State.Status.Contains("等待"),"false traffic claim");
-        f.Stats = new(1,10,30,["n1"],12,28);
+        f.Stats = new(1,10,30,["n1"],12,28,Ingress:new(1,2,1,2,0,1));
         gateway.Refresh(plan);
-        Assert(gateway.State.Connections==1 && gateway.State.Download==30,"stats");
+        Assert(gateway.State.Connections==1 && gateway.State.Download==30 && gateway.State.Devices==1,"stats");
         Assert(gateway.LastStats is {DirectBytes:12,ProxyBytes:28},"missing route counters");
         gateway.Refresh(plan with { Links = [plan.Links[0]] });
-        Assert(f.Events.Last()=="links" && f.Events.Count(x=>x=="attach")==1,"link hotplug reattached ICS");
+        Assert(f.Events.SequenceEqual(["start","links"]),"link hotplug restarted capture");
         gateway.Stop();
-        Assert(f.Events.TakeLast(2).SequenceEqual(["restore","stop"]),"restore order");
-        f.AttachFailure=true;
-        gateway.Apply(plan);
-        Assert(!gateway.State.Enabled && !f.Running && !f.Pending && gateway.LastStats==null,"partial attach rollback");
-        f.AttachFailure=false;
-        gateway.Apply(plan);
-        f.RestoreFailure=true;
-        gateway.Stop();
-        Assert(gateway.State.Pending && f.Running,"lost rollback ownership");
-        f.RestoreFailure=false;
-        gateway.Stop();
-        Assert(!f.Pending && !f.Running,"retry restore");
-        gateway.Apply(plan);
-        f.Attached=false;
+        Assert(f.Events.Last()=="stop" && !gateway.OwnsSession && !f.Running && !gateway.State.Pending,
+            "no ICS restore for current session");
         gateway.Refresh(plan);
-        Assert(!gateway.State.Enabled && !f.Running,"stale share");
+        Assert(f.Events.Last()=="stop","system hotspot must stay ordinary after app stop");
         f.NoHotspot=true;
         int starts=f.Events.Count(x=>x=="start");
         gateway.Apply(plan);
         Assert(f.Events.Count(x=>x=="start")==starts && !gateway.State.Enabled,"no hotspot");
         f.NoHotspot=false;
-        f.BeforeStart=_=>throw new InvalidOperationException("Windows 无法在专用网卡上选择热点路由。");
-        int attachCount=f.Events.Count(e=>e=="attach");
         gateway.Apply(plan);
-        Assert(!gateway.State.Enabled && !gateway.State.Pending && !gateway.OwnsSession &&
-            gateway.State.Detail.Contains("专用网卡") && f.Events.Count(e=>e=="attach")==attachCount, "route failure must not change ICS");
+        f.Identity="replaced";
+        gateway.Refresh(plan);
+        Assert(!gateway.State.Enabled && !f.Running,"never migrate capture after adapter replacement");
+        gateway.Refresh(plan);
+        Assert(!f.Running,"must not restart on later status polls");
+        f.Identity="ap";
+        gateway.Apply(plan);
+        Assert(gateway.State.Enabled,"hotspot retry failed");
+        f.Identity="other";
+        gateway.Apply(plan with { Options=new(false) });
+        Assert(!gateway.State.Enabled && !f.Running,"settings changes cannot switch to a replacement hotspot");
+        f.Identity="ap";
+        f.BeforeStart=_=>f.NoHotspot=true;
+        gateway.Apply(plan);
+        Assert(!gateway.State.Enabled && !f.Running,"lost hotspot during startup");
+        f.NoHotspot=false;
         f.BeforeStart=null;
+        f.Stats=new(0,0,0,[]);
         gateway.Apply(plan);
-        Assert(gateway.State.Enabled && f.Events.Count(e=>e=="attach")==attachCount+1, "hotspot retry failed");
-        gateway.Stop();
-        Console.WriteLine("PASS  Transparent sharing start, counters, rollback, retry, lost share and inactive hotspot (fakes)");
-    }
-
-    private static void ExerciseDualTunnel(LinksSnapshot links)
-    {
-        // Use the actual lease verifier on a memory table, with no native
-        // worker or OS sharing. Verify that only a confirmed lease can attach.
-        var pc = new ProxyStatusDto { TunNow=true, NetworkProxy=true, Mode="global" };
-        foreach (var options in new[]
-        {
-            new GatewayOptions(true,false),
-            new GatewayOptions(true,true,false,"HK"),
-            new GatewayOptions(true,true,true,"JP",true)
-        })
-        {
-            var table = RouteCases.WithDesktop();
-            var f = new Fake { Route=table.Start() };
-            var gateway = new HotspotGateway(f,f,f);
-            var plan = GatewayPlan.Create(links,pc,options with { Legacy=true },42);
-            using var rendered = JsonDocument.Parse(plan.Render(1234,"test"));
-            Assert(rendered.RootElement.GetProperty("tun").GetProperty("enable").GetBoolean(),"legacy TUN disabled");
-            gateway.Apply(plan);
-            Assert(gateway.State.Enabled && f.Events.SequenceEqual(["start","attach"]) &&
-                gateway.State.Detail.Contains("聚合 2 条线路") &&
-                gateway.State.Detail.Contains(!options.UseProxy ? "直连" : options.Global ? "全局代理" : "规则代理") &&
-                gateway.LastStats!.RouteDetail.Contains("58") && gateway.LastStats.RouteDetail.Contains("41"),
-                "guest egress, diagnostics or order after dual TUN verification");
-            gateway.Refresh(plan);
-            Assert(gateway.State.Enabled && pc.TunNow && pc.Mode=="global", "desktop changed");
-            table.ScopedView = (_, _) => table.Desktop!.Value;
-            gateway.Refresh(plan);
-            Assert(!gateway.State.Enabled && !gateway.State.Pending && !f.Running && table.Live==null &&
-                f.Events.TakeLast(2).SequenceEqual(["restore","stop"]) && table.Delays==0,
-                "watchdog conflict must recover sharing before stopping the worker");
-        }
-        var blocked = RouteCases.WithDesktop();
-        blocked.ScopedView = (_, _) => blocked.Desktop!.Value;
-        var driver = new Fake { BeforeStart=plan=>
-        {
-            if (plan.Options.Legacy) blocked.Start().Acquire();
-            else Assert(plan.Ingress?.Id=="ap","no dedicated interface required");
-        }};
-        var isolated = new HotspotGateway(driver,driver,driver);
-        isolated.Apply(GatewayPlan.Create(links,pc,new(true,true),42));
-        Assert(isolated.State.Enabled && blocked.Writes==0 && driver.Events.SequenceEqual(["start"]),
-            "desktop 41 wins every route lookup, yet new engine must never create 58");
-        isolated.Stop();
-        var failure = new Fake { Route=blocked.Start() };
-        var paused = new HotspotGateway(failure,failure,failure);
-        var policy = GatewayPlan.Create(links,pc,new(true,true,Legacy:true),42);
-        paused.Apply(policy);
-        Assert(!paused.State.Enabled && !failure.Events.Contains("attach") && blocked.Live==null &&
-            paused.State.Detail.Contains("准备专用网卡和路由") && paused.State.Detail.Contains("41") &&
-            paused.State.Detail.Contains("58"), "do not change ICS before confirming dual TUN");
-        var changed = RouteCases.WithDesktop();
-        var interrupted = new Fake { Route=changed.Start(), AfterAttach=()=>changed.ScopedView=(_,_)=>changed.Desktop!.Value };
-        var during = new HotspotGateway(interrupted,interrupted,interrupted);
-        during.Apply(policy);
-        Assert(!during.State.Enabled && !during.State.Pending && changed.Live==null &&
-            interrupted.Events.SequenceEqual(["start","attach","restore","stop"]), "first read after ICS must restore on conflict");
-        Console.WriteLine("PASS  Dual TUN with two aggregated links, independent direct/rule/global proxy, pre/post-ICS and runtime rollback (synthetic)");
+        Assert(!gateway.State.Enabled && !f.Running,"reject missing capture counters");
+        Console.WriteLine("PASS  Explicit takeover and recovery, ordinary Windows hotspot, adapter changes and cancellation (fakes)");
     }
 
     private sealed class Fake : IHotspotSharing, IHotspotPlatform, IGatewayWorker
@@ -466,37 +399,40 @@ internal static class GatewayCases
         public bool Pending {get;private set;}
         public void PendingJournal()=>Pending=true;
         public bool Running {get;private set;}
-        public bool Attached, AttachFailure, RestoreFailure, NoHotspot, DriverCleanupFailure;
+        public bool RestoreFailure, NoHotspot, DriverCleanupFailure;
+        public string Identity="ap";
+        public int Inspections;
         public List<string> Events = [];
-        public GatewayStats Stats = new(0,0,0,[]);
+        public GatewayStats Stats = new(0,0,0,[],Ingress:new(0,0,0,0,0,0));
         public Action<GatewayPlan>? BeforeStart;
-        public HotspotRoute? Route;
-        public Action? AfterAttach;
-        public void Start(GatewayPlan plan) { BeforeStart?.Invoke(plan); Route?.Acquire(); Running=true; Events.Add("start"); }
-        public GatewayStats Read()
+        public void Start(GatewayPlan plan)
         {
-            Route?.Renew();
-            return Route == null ? Stats : Stats with { RouteDetail = Route.RouteDetail };
+            Assert(plan.Ingress?.Id==Identity,"worker lacks bound hotspot");
+            BeforeStart?.Invoke(plan);
+            Running=true;
+            Events.Add("start");
         }
-        public void UpdateLinks(GatewayPlan plan) => Events.Add("links");
+        public GatewayStats Read() => Stats;
+        public void UpdateLinks(GatewayPlan plan)
+        {
+            Assert(plan.Ingress?.Id==Identity,"lost ingress during uplink refresh");
+            Events.Add("links");
+        }
         public void Stop()
         {
-            Route?.Dispose(); Running=false; Events.Add("stop");
+            Running=false;
+            Events.Add("stop");
             if (DriverCleanupFailure) throw new IngressCleanupException();
         }
-        public string TunnelAddress => GatewayPlan.Address;
-        public void Attach(HotspotNetwork network, string expectedAddress = GatewayPlan.Address) {
-            Events.Add("attach");
-            Pending=Attached=true;
-            AfterAttach?.Invoke();
-            if(AttachFailure) throw new InvalidOperationException("simulated failure");
-        }
-        public bool IsAttached(HotspotNetwork network) => Attached;
         public void Restore() {
             Events.Add("restore");
             if(RestoreFailure) throw new InvalidOperationException("simulated restore failure");
-            Pending=Attached=false;
+            Pending=false;
         }
-        public HotspotSnapshot Inspect() => new(NoHotspot?null:new("ap","192.168.137.1",24,"AP"),false,false,"等待热点");
+        public HotspotSnapshot Inspect()
+        {
+            Inspections++;
+            return new(NoHotspot?null:new(Identity,"192.168.137.1",24,"AP"),true,false,"等待热点");
+        }
     }
 }

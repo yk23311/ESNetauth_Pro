@@ -2177,32 +2177,12 @@ static void emit_portal(void* ctx, const char* portal)
     }
 }
 
-/* Native direct/global skip all rules. Keep the guard ahead of a selector
- * in rule mode. PASS resumes normal per-process, portal and user routing.
- * The relay uses 127.0.0.2 for normal routing or .3 for the direct uplink. */
+/* PASS resumes normal per-process, portal and user routing in rule mode. */
 static const char* mode_target(const struct na_proxy* p, const char* mode)
 {
     if (strcmp(mode, "global") == 0)
         return p->network_proxy ? "na-global" : (p->link_aggregation ? "dual-direct" : "DIRECT");
     return strcmp(mode, "direct") == 0 ? "DIRECT" : "PASS";
-}
-
-static void emit_hotspot_guard(abuf* b)
-{
-    abuf_adds(b, "\nsub-rules:\n  na-hotspot:\n"
-                 "    - DOMAIN-SUFFIX,localhost,REJECT\n"
-                 "    - DOMAIN-SUFFIX,local,REJECT\n"
-                 "    - DST-PORT,7899/9099/8888,REJECT\n"
-                 "    - IP-CIDR,0.0.0.0/8,REJECT\n"
-                 "    - IP-CIDR,127.0.0.0/8,REJECT\n"
-                 "    - IP-CIDR,10.0.0.0/8,REJECT\n"
-                 "    - IP-CIDR,100.64.0.0/10,REJECT\n"
-                 "    - IP-CIDR,169.254.0.0/16,REJECT\n"
-                 "    - IP-CIDR,172.16.0.0/12,REJECT\n"
-                 "    - IP-CIDR,192.168.0.0/16,REJECT\n"
-                 "    - IP-CIDR,198.18.0.0/15,REJECT\n"
-                 "    - IP-CIDR,224.0.0.0/3,REJECT\n"
-                 "    - IP-CIDR6,::/0,REJECT\n");
 }
 
 /* .cn / .中国 / .公司 / .网络 are also useful without GeoSite.dat. */
@@ -2456,14 +2436,11 @@ static char* build_config_with_nics(struct na_proxy* p, const struct nics* n, co
                       "  dns-hijack:\n    - any:53\n");
     }
     if (np || la || p->want_tun) emit_dns(&b, p, np && !wait_primary, &geo);
-    if (np || la) emit_hotspot_guard(&b);
-    if (np) abuf_adds(&b, "  na-global-only:\n    - MATCH,proxy-select\n    - MATCH,REJECT\n");
+    if (np) abuf_adds(&b, "\nsub-rules:\n  na-global-only:\n    - MATCH,proxy-select\n    - MATCH,REJECT\n");
     abuf_adds(&b, "\nrules:\n");
     if (np || la) {
-        abuf_printf(&b, "  - SUB-RULE,(SRC-IP-CIDR,127.0.0.2/31),na-hotspot\n"
-                        "  - SRC-IP-CIDR,127.0.0.3/32,%s\n"
-                        "  - NETWORK,tcp,na-mode\n"
-                        "  - NETWORK,udp,na-mode\n", la ? "dual-direct" : main_direct);
+        abuf_adds(&b, "  - NETWORK,tcp,na-mode\n"
+                      "  - NETWORK,udp,na-mode\n");
     }
     struct portal_rules portals = {.out = &b};
     emit_portal(&portals, p->app->active.portal);

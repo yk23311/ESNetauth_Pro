@@ -1,9 +1,9 @@
 ﻿; ESNetauth_Pro Windows x64 Inno Setup script
 ; Build with installer\build_installer.ps1 or:
-;   ISCC.exe /DAppVersion=3.1.0-rc6 /DAppNumericVersion=3.1.0.0 /DStagingDir=staging /DOutputDir=out installer\ESNetauth_Pro.iss
+;   ISCC.exe /DAppVersion=3.1.0-rc7 /DAppNumericVersion=3.1.0.0 /DStagingDir=staging /DOutputDir=out installer\ESNetauth_Pro.iss
 
 #ifndef AppVersion
-  #define AppVersion "3.1.0-rc6"
+  #define AppVersion "3.1.0-rc7"
 #endif
 
 #ifndef AppNumericVersion
@@ -77,6 +77,8 @@ Name: "{autoprograms}\ESNetauth_Pro"; Filename: "{app}\ESNetauth_Pro.exe"
 Name: "{autodesktop}\ESNetauth_Pro"; Filename: "{app}\ESNetauth_Pro.exe"; Tasks: desktopicon
 
 [Run]
+; Provision only with interactive consent. The helper never starts the core or a hotspot.
+Filename: "{app}\ESNetauth_Pro.exe"; Parameters: "--setup-hotspot-driver"; StatusMsg: "Checking optional hotspot driver..."; Flags: waituntilterminated skipifsilent; Check: IsAdminInstallMode
 Filename: "{app}\ESNetauth_Pro.exe"; Description: "{cm:LaunchProgram,ESNetauth_Pro}"; Flags: nowait postinstall skipifsilent shellexec
 
 [UninstallRun]

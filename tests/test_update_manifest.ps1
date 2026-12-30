@@ -30,7 +30,9 @@ $inno = [IO.File]::ReadAllText((Join-Path $root 'installer\ESNetauth_Pro.iss'))
 if ($title.Text -cne "v$($default.Version)" -or !$inno.Contains('#define AppVersion "' + $default.Version + '"')) {
     throw 'Default installer, main window and GUI project versions must agree'
 }
-foreach ($version in @('3.1.0', '3.1.0-rc1', '3.1.0-rc2', '3.1.0-rc3', '3.1.0-rc4', '3.1.0-rc5', '3.1.0-rc6', '3.1.0-beta.2', '3.1.0-rc.2+local')) {
+if ($inno -notmatch '(?m)^Filename: "\{app\}\\ESNetauth_Pro.exe"; Parameters: "--setup-hotspot-driver";[^\r\n]*skipifsilent' -or
+    $inno -match '(?im)^Source: [^\r\n]*\.(msi|sys)"') {throw 'Expected online driver provisioning, no MSI or SYS in installer'}
+foreach ($version in @('3.1.0', '3.1.0-rc1', '3.1.0-rc2', '3.1.0-rc3', '3.1.0-rc4', '3.1.0-rc5', '3.1.0-rc6', '3.1.0-rc7', '3.1.0-beta.2', '3.1.0-rc.2+local')) {
     $package = & $getInfo $project $version
     $zip = "ESNetauth_Pro-v$version-win-x64.zip"
     if ($package.Version -cne $version -or $package.AssemblyVersion -cne '3.1.0.0' -or

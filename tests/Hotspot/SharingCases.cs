@@ -11,7 +11,6 @@ internal static class SharingCases
     private static readonly Adapter Tun = new(Guid.NewGuid(), "ESNetauth-Hotspot",
         "Wintun Userspace Tunnel", false, IPAddress.Parse("198.19.254.1"), 30);
     private static readonly Guid Other = Guid.NewGuid();
-    private static readonly HotspotNetwork Network = new(Ap.Id.ToString("B"), "192.168.137.1", 24, Ap.Name);
     private static readonly SharingBinding Original = new(Wan.Id, Ap.Id, Tun.Id);
     private static readonly SharingState Ready = new([Ap, Wan, Tun], [Wan.Id, Ap.Id, Tun.Id], [Wan.Id], [Ap.Id]);
 
@@ -20,162 +19,76 @@ internal static class SharingCases
         var dynamicTun=Tun with { Address=IPAddress.Parse("198.19.253.1") };
         var alternative=Ready with { Adapters=[Ap,Wan,dynamicTun,Wan with {Id=Other,Address=Tun.Address}] };
         Check(alternative.Tun == Tun.Id, "网段冲突后未识别备用地址");
-        var switched = new Fixture { State=alternative };
-        var dynamicShare = switched.Start();
-        Reject(() => dynamicShare.Attach(Network), "网卡和进程的专用网段不同");
-        Check(switched.Writes.Count==0 && !dynamicShare.Pending, "验证失败不应写入共享或备份");
-        dynamicShare.Attach(Network,dynamicTun.Address.ToString());
-        Check(dynamicShare.IsAttached(Network),"备用地址接管");
-        dynamicShare.Restore();
-        Check(!dynamicShare.Pending,"备用地址恢复");
         Check((Ready with { Adapters=[Ap,Wan,Tun with { Address=IPAddress.Parse("198.19.254.2") }] }).Tun==null,
             "不得接管同网段其他地址");
         var f = new Fixture();
         var service = f.Start();
         service.Restore();
-        Check(!service.Pending && !service.IsAttached(Network) && f.Reads == 0, "默认关闭时不得探测 ICS");
-        service.Attach(Network);
-        Check(service.Pending && f.Saved == Original && service.IsAttached(Network), "写前备份与切换复核");
-        Check(!service.IsAttached(Network with { Address = "192.168.137.2" }), "旧热点地址失效");
-        Reject(() => service.Attach(Network), "重复接管不可覆盖备份");
-        service.Restore();
-        service.Restore();
-        Check(!service.Pending && f.Writes.SequenceEqual([Tun.Id, Wan.Id]), "仅切换公网且只恢复一次");
-
-        foreach (var invalid in new[]
+        Check(!service.Pending && f.Reads == 0, "默认关闭时不得探测 ICS");
+        var attached = Ready with { Public = [Tun.Id] };
+        foreach (var active in new[] { attached, alternative with { Public=[Tun.Id] } })
         {
-            Ready with { Public = [] }, Ready with { Public = [Wan.Id, Other] },
-            Ready with { Public = [Tun.Id] }, Ready with { Public = [Ap.Id] },
-            Ready with { Private = [] }, Ready with { Private = [Other] },
-            Ready with { Private = [Ap.Id, Other] }, Ready with { HasMappings = true },
-            Ready with { Connections = [Ap.Id, Wan.Id] },
-            Ready with { Adapters = [Wan, Ap with { Description = "Hyper-V" }, Tun] },
-            Ready with { Adapters = [Wan, Ap, Ap with { Id = Other }, Tun] },
-            Ready with { Adapters = [Wan, Ap, Tun, Tun with { Id = Other }] },
-            Ready with { Adapters = [Wan, Ap, Tun with { Name = "ESNetauth-TUN" }] },
-            Ready with { Adapters = [Wan, Ap, Tun with { Description = "Realtek Ethernet" }] },
-            Ready with { Adapters = [Wan, Ap, Tun with { Address = IPAddress.Parse("198.18.0.1") }] },
-            Ready with { Adapters = [Wan, Ap, Tun with { HasGateway = true }] },
-            Ready with { Adapters = [Wan, Ap, Tun with { PrefixLength = 24 }] }
+            f = new() { Saved=Original, State=active };
+            service=f.Start();
+            Check(service.Pending && f.Reads==0,"重启仅报告待恢复");
+            service.Restore();
+            service.Restore();
+            Check(!service.Pending && f.Writes.SequenceEqual([Wan.Id]),"原版地址、备用地址均可显式恢复且只写一次");
+        }
+
+        foreach (var changed in new[]
+        {
+            attached with { Public = [Other] }, attached with { Private = [Other] },
+            attached with { Public = [] }, attached with { HasMappings = true },
+            attached with { Adapters = [Ap, Wan, Tun with { Name = "第三方" }] },
+            attached with { Adapters = [Ap, Tun] },
+            attached with { Public = [Wan.Id, Other] }, attached with { Public = [Ap.Id] },
+            attached with { Private = [] }, attached with { Private = [Ap.Id, Other] },
+            attached with { Connections = [Ap.Id, Wan.Id] },
+            attached with { Adapters = [Wan, Ap with { Description = "Hyper-V" }, Tun] },
+            attached with { Adapters = [Wan, Ap, Ap with { Id = Other }, Tun] },
+            attached with { Adapters = [Wan, Ap, Tun, Tun with { Id = Other }] },
+            attached with { Adapters = [Wan, Ap, Tun with { Name = "ESNetauth-TUN" }] },
+            attached with { Adapters = [Wan, Ap, Tun with { Description = "Realtek Ethernet" }] },
+            attached with { Adapters = [Wan, Ap, Tun with { Address = IPAddress.Parse("198.18.0.1") }] },
+            attached with { Adapters = [Wan, Ap, Tun with { HasGateway = true }] },
+            attached with { Adapters = [Wan, Ap, Tun with { PrefixLength = 24 }] }
         })
         {
-            f = new() { State = invalid };
-            Reject(() => f.Start().Attach(Network), "有歧义、已有映射或身份不符");
-            Check(!f.Pending && f.Writes.Count == 0, "无效配置不得写入或接管");
+            f = new() { Saved=Original, State=changed };
+            Reject(f.Start().Restore, "不能覆盖第三方状态");
+            Check(f.Writes.Count == 0 && f.Pending, "冲突保留恢复记录");
         }
 
-        f = new() { FailSave = true };
-        Reject(() => f.Start().Attach(Network), "保存失败");
-        Check(f.Writes.Count == 0, "日志持久化是切换前提");
-
-        var registering = Ready with { Connections = [Wan.Id, Ap.Id] };
-        f = new() { State = registering };
-        f.BeforeRead = n => { if (n == 3) f.State = Ready; };
-        service = f.Start();
-        service.Attach(Network);
-        Check(service.IsAttached(Network) && f.Writes.Count == 1, "网卡先于 ICS 连接注册");
-        service.Restore();
-
-        f = new() { State = registering };
-        f.BeforeRead = n =>
+        f = new() { Saved=Original, State=Ready };
+        f.Start().Restore();
+        Check(!f.Pending && f.Writes.Count == 0, "用户已恢复原共享，清理日志即可");
+        foreach (var changed in new[] { attached with { Public = [Other] }, attached with { HasMappings = true } })
         {
-            if (n == 2) f.State = Ready with
-            {
-                Adapters = [Wan with { Id = Other }, Ap, Tun],
-                Public = [Other], Connections = [Other, Ap.Id, Tun.Id]
-            };
-        };
-        Reject(() => f.Start().Attach(Network), "等待注册期间用户改变共享源");
-        Check(!f.Pending && f.Writes.Count == 0, "注册等待不得越过用户改动");
-
-        f = new() { BeforeWrite = () => f.State = Ready with { Public = [Other] } };
-        Reject(() => f.Start().Attach(Network), "写前手动改动");
-        Check(f.Writes.Count == 0 && !f.Pending, "写前再次校验");
-
-        f = new() { BeforeWrite = () => f.State = Ready with { HasMappings = true } };
-        Reject(() => f.Start().Attach(Network), "写前检测到端口映射");
-        Check(f.Writes.Count == 0 && !f.Pending, "已有端口映射不得切换");
-
-        f = new() { FailAfterSwitch = true };
-        Reject(() => f.Start().Attach(Network), "COM 已生效但返回错误");
-        Check(f.Writes.SequenceEqual([Tun.Id, Wan.Id]) && !f.Pending, "切换报错后回滚");
-
-        f = new() { AfterWrite = id => { if (id == Tun.Id) f.Now += TimeSpan.FromMinutes(1); } };
-        Reject(() => f.Start().Attach(Network), "COM 写入超时");
-        Check(f.Writes.SequenceEqual([Tun.Id, Wan.Id]) && !f.Pending, "迟到的切换应在同一操作内恢复");
-
-        foreach (bool timeout in new[] { false, true })
-        {
-            f = new() { FailAfterSwitch = !timeout };
-            f.AfterWrite = id =>
-            {
-                if (id != Tun.Id) return;
-                if (timeout) f.Now += TimeSpan.FromMinutes(1);
-                f.State = Ready;
-                int visibleAt = f.Reads + 6;
-                f.BeforeRead = n =>
-                {
-                    Check(f.Pending, "等待迟到切换时必须保留日志");
-                    if (timeout && n == visibleAt - 3) f.State = Ready with { Public = [] };
-                    if (n == visibleAt) f.State = Ready with { Public = [Tun.Id] };
-                };
-            };
-            Reject(() => f.Start().Attach(Network), "写入报错或超时后，ICS 延迟显示新共享源");
-            Check(f.Writes.SequenceEqual([Tun.Id, Wan.Id]) && !f.Pending && f.State.IsPublic(Wan.Id),
-                "不能凭仍显示原共享源的第一次读取清理日志");
+            f = new() { Saved=Original, State=attached };
+            f.BeforeWrite = () => f.State = changed;
+            Reject(f.Start().Restore, "写入前发生手动改动或检测到端口映射");
+            Check(f.Pending && f.Writes.Count == 0, "再次检查失败应保持原状");
         }
-
-        f = new() { FailAfterSwitch = true, IgnoreWrites = true };
-        f.BeforeRead = n => { if (n == 5) f.State = Ready with { Public = [Other] }; };
-        Reject(() => f.Start().Attach(Network), "回滚复核期间出现其他共享源");
-        Check(f.Pending && f.Writes.SequenceEqual([Tun.Id]), "迟到的第三方改动不得被覆盖");
-
-        f = new() { FailAfterSwitch = true };
+        f = new() { Saved=Original, State=attached };
+        f.BeforeWrite = () => f.Now += TimeSpan.FromMinutes(1);
+        Reject(f.Start().Restore, "ICS 写前超时");
+        Check(f.Writes.Count==0 && f.Pending,"超时探测不得迟到写入");
+        f = new() { Saved=Original, State=attached };
         f.AfterWrite = id =>
         {
-            if (id != Wan.Id) return;
             int changedAt = f.Reads + 2;
             f.BeforeRead = n => { if (n == changedAt) f.State = Ready with { Public = [Other] }; };
         };
-        Reject(() => f.Start().Attach(Network), "恢复后只短暂显示了原共享源");
-        Check(f.Pending && f.Writes.SequenceEqual([Tun.Id, Wan.Id]), "恢复不稳定时保留日志，不重复写入");
+        Reject(f.Start().Restore, "恢复后只短暂显示原共享源");
+        Check(f.Pending && f.Writes.SequenceEqual([Wan.Id]), "恢复不稳定时保留日志，不重复写入");
+        f = new() { Saved=Original, State=Ready };
+        f.BeforeRead = n => { if (n==4) f.State=attached; };
+        f.Start().Restore();
+        Check(!f.Pending && f.Writes.SequenceEqual([Wan.Id]),"等待旧版延迟切换，不能在第一次读取后清理日志");
 
-        f = new() { AfterWrite = id => { if (id == Tun.Id) f.State = Ready with { Public = [Other] }; } };
-        Reject(() => f.Start().Attach(Network), "复核发现第三方改动");
-        Check(f.Writes.SequenceEqual([Tun.Id]) && f.Pending, "回滚不得覆盖第三方改动");
-
-        f = new() { IgnoreWrites = true };
-        Reject(() => f.Start().Attach(Network), "COM 成功返回但状态未变");
-        Check(!f.Pending && f.Writes.SequenceEqual([Tun.Id]), "复核有界且不重复写");
-
-        f = new() { BeforeWrite = () => f.Now += TimeSpan.FromMinutes(1) };
-        Reject(() => f.Start().Attach(Network), "ICS 写前超时");
-        Check(f.Writes.Count == 0 && !f.Pending, "超时探测不得迟到写入");
-
-        f = new();
+        f = new() { Saved = Original, State = attached, IgnoreWrites=true };
         service = f.Start();
-        service.Attach(Network);
-        foreach (var changed in new[]
-        {
-            f.State with { Public = [Other] }, f.State with { Private = [Other] },
-            f.State with { Public = [] }, f.State with { HasMappings = true },
-            f.State with { Adapters = [Ap, Wan, Tun with { Name = "第三方" }] },
-            f.State with { Adapters = [Ap, Tun] }
-        })
-        {
-            f.State = changed;
-            Reject(service.Restore, "不可覆盖第三方状态");
-            Check(f.Writes.Count == 1 && service.Pending, "冲突保留恢复记录");
-        }
-        f.State = Ready;
-        service.Restore();
-        Check(!service.Pending && f.Writes.Count == 1, "用户已恢复原共享，清理日志即可");
-
-        f = new() { Saved = Original, State = Ready with { Public = [Tun.Id] } };
-        service = f.Start();
-        Check(service.Pending && f.Reads == 0 && !service.IsAttached(Network), "重启仅报告待恢复");
-        Reject(() => service.Attach(Network), "重启不可覆盖日志");
-        f.IgnoreWrites = true;
         Reject(service.Restore, "恢复必须复核");
         Check(service.Pending, "恢复未完成时保留记录");
         f.IgnoreWrites = false;
@@ -235,7 +148,7 @@ internal static class SharingCases
         public SharingBinding? Saved;
         public readonly List<Guid> Writes = [];
         public int Reads;
-        public bool FailAfterSwitch, IgnoreWrites, FailSave;
+        public bool IgnoreWrites;
         public Action? BeforeWrite;
         public Action<int>? BeforeRead;
         public Action<Guid>? AfterWrite;
@@ -246,11 +159,6 @@ internal static class SharingCases
 
         public bool Pending => Saved != null;
         public SharingBinding Load() => Saved ?? throw new IOException();
-        public void Save(SharingBinding value)
-        {
-            if (FailSave || Saved != null) throw new IOException();
-            Saved = value;
-        }
         public void Clear() => Saved = null;
         public SharingState Inspect()
         {
@@ -262,11 +170,10 @@ internal static class SharingCases
         {
             BeforeWrite?.Invoke();
             confirm(Inspect());
-            Check(Saved == Original, "切换前已写入原共享 GUID 对");
+            Check(Saved == Original && target==Saved.Previous, "仅允许恢复日志中的原共享源");
             Writes.Add(target);
             if (!IgnoreWrites) State = State with { Public = [target] };
             AfterWrite?.Invoke(target);
-            if (FailAfterSwitch && target == Tun.Id) throw new IOException();
         }
     }
 }

@@ -31,34 +31,30 @@ internal static class NetworkCases
         Check(report.Contains("192.168.137.1") && report.Contains("以太网") && report.Contains("2") && report.Contains("已识别"),"诊断未识别当前 ICS 源和下游");
         Check(HotspotDiagnostics.Describe(Inspect([]),false,false,0,"").Contains("等待"),"无热点不应诊断为已开启");
         var connected = Inspect([ap, wan, tun], new([wan.Id], [ap.Id]));
-        const string failure = "准备专用网卡和路由 · 热点专用路由选错接口（预期 58，实际 41）。";
-        var paused = new GatewayState(false, false, false, "自动共享已暂停", failure, 0, 0, 0);
-        var stats = new GatewayStats(0, 0, 0, [], TunnelAddress: "198.19.253.1",
-            RouteDetail: "专用接口 58 · 接口限定校验");
+        const string failure = "热点转发停止 · 驱动不可用";
+        var paused = new GatewayState(false, false, false, "热点共享已暂停", failure, 0, 0, 0);
+        var stats = new GatewayStats(1, 2, 3, [], Ingress:new(14,12,3,21,1,2), DirectBytes:789, ProxyBytes:123);
         var pausedReport = HotspotDiagnostics.Describe(connected, paused, stats, 2);
-        Check(pausedReport.Contains("自动共享未运行") && pausedReport.Contains(failure) &&
-              pausedReport.Contains("以太网") && !pausedReport.Contains(stats.TunnelAddress) &&
-              !pausedReport.Contains(stats.RouteDetail), "暂停后应保留失败阶段和两个接口号，不能沿用上次运行数据");
-        var active = new GatewayState(true, false, false, "专用网卡已检测到流量", "聚合 2 条线路 · 规则代理", 1, 2, 3);
-        var incoming = stats with { Ingress = new(14,12,3,21,1,2), RouteDetail="", TunnelAddress="",
-            DirectBytes=789, ProxyBytes=123 };
-        var reportNew=HotspotDiagnostics.Describe(connected,active,incoming,2);
-        Check(reportNew.Contains("网卡直收") && reportNew.Contains("TCP 14") && reportNew.Contains("UDP 12") &&
-            reportNew.Contains("DNS 3") && reportNew.Contains("回送 21") && reportNew.Contains("丢弃 1") &&
-            reportNew.Contains("直连 789") && reportNew.Contains("代理 123") && !reportNew.Contains("专用路由"),"直收上下行诊断");
-        Check(!HotspotDiagnostics.Describe(connected,paused,incoming,2).Contains("TCP 14"),"失效会话的计数不应残留");
-        var runningReport = HotspotDiagnostics.Describe(connected, active, stats, 2);
-        Check(runningReport.Contains("自动共享运行中") && runningReport.Contains("专用路由 198.19.253.1/30") &&
-              runningReport.Contains(stats.RouteDetail), "运行时应展示真实网段、专用接口和校验方式");
-        Check(HotspotDiagnostics.Describe(connected, active, stats with { RouteDetail = "" }, 2)
-              .EndsWith("专用路由 198.19.253.1/30"), "兼容未报告选路方式的工作进程");
-        var idle = paused with { Detail = "", Status = "自动共享已关闭" };
+        Check(pausedReport.Contains("热点共享未运行") && pausedReport.Contains(failure) &&
+              pausedReport.Contains("以太网") && !pausedReport.Contains("TCP 14"), "保留失败阶段，清除上次运行计数");
+        var active = new GatewayState(true, false, false, "已向热点设备回送数据", "聚合 2 条线路 · 规则代理", 1, 2, 3, 2);
+        var running = HotspotDiagnostics.Describe(connected,active,stats,2);
+        Check(running.Contains("热点共享运行中") && running.Contains("TCP 14") && running.Contains("UDP 12") &&
+            running.Contains("DNS 3") && running.Contains("回送 21") && running.Contains("丢弃 1") &&
+            running.Contains("直连 789") && running.Contains("代理 123") && !running.Contains("专用路由"),"上下行诊断");
+        Check(report.Contains("普通热点") && !connected.Detail.Contains("手动代理"),"系统开启的热点仍是普通热点");
+        var idle = paused with { Detail = "", Status = "热点共享已关闭" };
         Check(HotspotDiagnostics.Describe(connected, idle, stats, 2) == report, "手动关闭后清除上次诊断");
         var pending = paused with { Pending = true, Detail = "原共享源发生变化" };
         var recovery = HotspotDiagnostics.Describe(Inspect([]), pending, stats, 0);
         Check(recovery.Contains("等待") && recovery.Contains("请先恢复原共享源") &&
-              recovery.Contains(pending.Detail) && !recovery.Contains(stats.RouteDetail), "恢复提示应优先且不展示过期路由");
-        Check(Inspect([]).Network == null, "无活动网卡");
+              recovery.Contains(pending.Detail) && !recovery.Contains("TCP 14"), "恢复提示应优先且不展示过期诊断");
+        Check(Inspect([]) is { Network: null, CanStart: true }, "无活动网卡");
+        Check(Inspect([wan, tun]).CanStart, "仅有上行网卡和电脑 TUN 时允许启动");
+        Check(!Inspect([ap, wan, tun]).CanStart, "已识别系统热点时不得重复启动");
+        Check(!Inspect([ap, second]).CanStart, "多张候选网卡时不得启动");
+        Check(!Inspect([ap with { Address = IPAddress.Parse("169.254.1.1") }]).CanStart, "热点地址尚未就绪时不得重复启动");
+        Check(!Inspect([ap, wan with { PrefixLength = 16 }], shared).CanStart, "热点网段重叠时不得重复启动");
         Check(Inspect([wan, tun], shared) is { Network: null, TunReady: true, TunShared: false },
             "热点已关闭，ICS 记录仍在");
         Check(Inspect([ap, wan]) is { Network.Name: "本地连接* 11", TunReady: false, TunShared: false },

@@ -49,7 +49,7 @@ $package = Get-EsnPackageInfo $csproj $Version
 $Version = $package.Version
 $assemblyVersion = $package.AssemblyVersion
 if (!$PSBoundParameters.ContainsKey('Notes')) {
-    $Notes = "v$Version 测试版新增热点「网卡直收」，无需第二个 TUN、临时路由或切换共享源。支持热点链路聚合、独立代理、IPv4 TCP、UDP 和 DNS。使用网卡直收须自行安装 Windows Packet Filter x64 驱动，客户端不附带或自动安装。保留兼容模式和手动代理。默认更新源仍为 GitHub 正式版。安装驱动或更新客户端可能短暂断网。"
+    $Notes = "v$Version 测试版支持一键开启热点共享，Windows 设置单独开启仍为普通热点。仅使用网卡直收，不再创建第二个 TUN 或临时路由。保留热点链路聚合、独立代理、IPv4 TCP、UDP 和 DNS。驱动缺失时可确认从官方下载安装，安装驱动可能短暂断网。移除兼容模式与手动代理。默认更新源仍为 GitHub 正式版。"
 }
 
 if ([string]::IsNullOrWhiteSpace($OutputDir)) {

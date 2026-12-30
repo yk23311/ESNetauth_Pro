@@ -23,6 +23,18 @@ public sealed class GuiSettings
     [JsonPropertyName("start_minimized_to_tray")]
     public bool StartMinimizedToTray { get; set; }
 
+    // Remember only the chosen uplink policy. An active mobile hotspot session is never persisted.
+    [JsonPropertyName("hotspot_aggregate")]
+    public bool HotspotAggregate { get; set; } = true;
+    [JsonPropertyName("hotspot_proxy")]
+    public bool HotspotProxy { get; set; }
+    [JsonPropertyName("hotspot_strict_udp")]
+    public bool HotspotStrictUdp { get; set; }
+    [JsonPropertyName("hotspot_global")]
+    public bool HotspotGlobal { get; set; }
+    [JsonPropertyName("hotspot_node")]
+    public string HotspotNode { get; set; } = "";
+
     public const string DefaultUpdateUrl = "https://github.com/yk23311/ESNetauth_Pro/releases/latest/download/update.json";
     public const string DefaultBetaUpdateUrl = "https://raw.githubusercontent.com/yk23311/ESNetauth_Pro/beta/updates/beta.json";
     public const string Stable = "stable";
@@ -127,6 +139,11 @@ public static class GuiSettingsService
     internal static GuiSettings Normalize(GuiSettings settings) => new()
         {
             DarkMode = settings.DarkMode,
+            HotspotAggregate = settings.HotspotAggregate,
+            HotspotProxy = settings.HotspotProxy,
+            HotspotStrictUdp = settings.HotspotStrictUdp,
+            HotspotGlobal = settings.HotspotGlobal,
+            HotspotNode = settings.HotspotNode ?? "",
             CloseBehavior = GuiSettings.NormalizeCloseBehavior(settings.CloseBehavior),
             StartMinimizedToTray = settings.StartMinimizedToTray,
             UpdateChannel = settings.UpdateChannel,

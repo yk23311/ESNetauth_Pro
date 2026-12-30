@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 project(ESNetauth_Pro VERSION 3.1.0 LANGUAGES C)
 # Keep the numeric CMake version, expose the same SemVer as the desktop client.
-set(ESN_APP_VERSION "${PROJECT_VERSION}-rc6")
+set(ESN_APP_VERSION "${PROJECT_VERSION}-rc7")
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
