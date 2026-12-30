@@ -4,7 +4,7 @@
 
 此前 `ESNetauth_Pro.exe` 已把 Avalonia GUI 与 C11 本地后端合并为单进程（`ESNetauth_Pro.exe` + 进程内 `ESNetauthProHost.dll`），但代理内核仍通过 `CreateProcessW` 启动外部 `mihomo.exe` 子进程。
 
-本改动将 mihomo Meta `v1.19.35`（`with_gvisor`）编译为 Go `-buildmode=c-shared` 动态库 `mihomo.dll`，由 C 后端 `src/apps/websrv/proxy.c` 通过 `GetFullPathNameW` + `LoadLibraryExW(LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32)` + `GetProcAddress` 在进程内加载并管理生命周期，彻底消除 `mihomo.exe` 子进程，普通桌面模式仅需一个客户端进程。自动热点共享会额外启动一个隔离的客户端工作进程，用独立的配置、规则库副本和 TUN。
+本改动将 mihomo Meta `v1.19.35`（`with_gvisor`）编译为 Go `-buildmode=c-shared` 动态库 `mihomo.dll`，由 C 后端 `src/apps/websrv/proxy.c` 通过 `GetFullPathNameW` + `LoadLibraryExW(LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32)` + `GetProcAddress` 在进程内加载并管理生命周期，彻底消除 `mihomo.exe` 子进程，普通桌面模式仅需一个客户端进程。自动热点共享会额外启动一个隔离的客户端工作进程，使用独立配置和规则库副本。默认的「网卡直收」使用内存协议栈，只有「兼容模式」会使用第二个系统 TUN。
 
 ## 仓库文件
 
@@ -12,6 +12,7 @@
 | --- | --- |
 | `src/mihomo_dll/mihomo_dll.go` | Go cgo 包装源码（导出 C ABI、日志重定向、完整停机与重启支持） |
 | `src/mihomo_dll/mihomo_dll.h` | C 侧 ABI 函数指针定义头文件 |
+| `src/mihomo_dll/gateway.go`、`src/mihomo_dll/gateway_test.go` | 热点内存网关及 TCP、UDP、DNS 双向模拟测试 |
 | `src/mihomo_dll/stats/route.go` | 按出口累计直连与代理流量 |
 | `src/mihomo_dll/loop/guard.go` | 内核出口套接字登记、Windows 接口绑定判断、TUN 防回环和命中统计 |
 | `src/mihomo_dll/stats/view.go` | 限定只读连接快照中可展示的进程、目标和分流路径 |
@@ -27,6 +28,10 @@
 
 | 符号 | 签名 | 说明 |
 | --- | --- | --- |
+| `mihomo_gateway_open` | `int mihomo_gateway_open(int mtu)` | 在独立热点内核就绪后创建一个内存协议栈，成功返回 0，重复打开或初始化失败返回 -1 |
+| `mihomo_gateway_input` | `int mihomo_gateway_input(void* data, int length)` | 每次传入一个无以太网头的 IPv4 包，接收返回 0，失败返回 -1 |
+| `mihomo_gateway_output` | `int mihomo_gateway_output(void* data, int capacity)` | 调用方提供 65535 字节缓冲区，返回一个 IPv4 回包的字节数。等待 75 毫秒没有回包时返回 0，关闭或失败返回 -1 |
+| `mihomo_gateway_close` | `void mihomo_gateway_close(void)` | 取消等待读取的调用并释放内存协议栈，允许重复调用 |
 | `mihomo_route_totals` | `void mihomo_route_totals(long long* direct, long long* proxied)` | 返回当前进程直连和代理的上下行累计字节，桌面和热点各自读数。统计不包含内部拨号和健康检查 |
 | `mihomo_loop_stats` | `void mihomo_loop_stats(long long* blocked, long long* lastUnix)` | 两个指针均有效时写入当前进程的防回环命中次数与最后命中的 Unix 时间戳（秒）。首次命中前均为 0 |
 | `mihomo_connections` | `int mihomo_connections(char* buf, int cap)` | 读取当前进程活动连接的 UTF-8 JSON 快照，返回所需字节数，失败返回 -1 |
@@ -39,6 +44,14 @@
 | `mihomo_copy_last_error` | `int mihomo_copy_last_error(char* buf, int cap)` | 线程安全拷贝最近一次 UTF-8 错误信息（保证不截断多字节 UTF-8 字符），返回完整字节长度 |
 | `mihomo_last_error` | `const char* mihomo_last_error(void)` | 将最近一次错误信息拷贝至调用线程的线程本地缓冲区（Windows FLS，线程退出自动释放）并返回（同一线程下一次调用前有效，无堆分配泄漏；仍建议优先使用 `mihomo_copy_last_error`） |
 | `mihomo_version` | `const char* mihomo_version(void)` | 返回注入的内核版本字符串（如 `"v1.19.35"`） |
+
+## RC6 的热点内存网关
+
+「网卡直收」由热点工作进程匹配移动热点适配器，使用电脑管理员[另行安装的 Windows Packet Filter x64 驱动](https://www.ntkernel.com/windows-packet-filter/download/)接收该接口的入站帧。客户端不分发驱动。回送帧使用同一热点接口。电脑和热点进程各自运行内核，网卡直收不创建系统 TUN、不修改默认路由或 ICS 共享源。
+
+工作进程先启动热点内核，再调用 `mihomo_gateway_open`。独立的输入、输出线程使用调用方所有的缓冲区。内存网关复制输入的 IPv4 数据报，交给 gVisor 处理 TCP、UDP，端口 53 的普通 DNS 先交给热点解析器，其余请求沿用热点独立分流规则。内部连接元数据的 `TUN` 类型表示 mihomo 的处理入口，不能据此推断系统创建了虚拟网卡。停止时先关闭内存网关，再停止热点内核。
+
+`gateway_test.go` 中的另一个 gVisor 协议栈模拟手机。测试用内存回显和模拟解析器检查 TCP、UDP、网关及外部地址的普通 DNS 请求与响应，还覆盖无效包和关闭期间的读取。它不加载驱动，不测试真实网卡收发或上游网络。
 
 ## RC2 的分流与统计
 
@@ -193,16 +206,17 @@ powershell -NoProfile -ExecutionPolicy Bypass `
 
 使用已缓存的依赖离线构建时，可保留上一节的 Go 环境变量并省略 `-Proxy`。脚本要求上游 Git 工作区干净，标签为 `v1.19.35`，提交为 `af0c8cd6fe314e01cad8bb6bfbe3df717262a1a0`。构建过程如下。
 
-- 将 `src/mihomo_dll/mihomo_dll.go` 临时复制为 `$MihomoSrc\cmd\esnetauth_mihomo_dll_<进程号>_<随机串>\main.go`，复用上游的 `go.mod`、`go.sum` 和 `replace` 声明。脚本在该临时目录生成覆盖文件，核对插入点并在结束时清理。
+- 将 `src/mihomo_dll/mihomo_dll.go` 临时复制为 `$MihomoSrc\cmd\esnetauth_mihomo_dll_<进程号>_<随机串>\main.go`，复用上游的 `go.mod`、`go.sum` 和 `replace` 声明。脚本还把 `src/mihomo_dll/gateway.go` 复制至同一临时目录，生成覆盖文件，核对插入点并在结束时清理。
 - 使用 `CGO_ENABLED=1 GOOS=windows GOARCH=amd64`、`-buildmode=c-shared -tags with_gvisor -trimpath`。
 - 通过 `-ldflags` 注入 `github.com/metacubex/mihomo/constant.Version=v1.19.35` 与 UTC 构建时间。
 - 设置 `CGO_LDFLAGS="-static-libgcc -Wl,-Bstatic -lpthread -Wl,-Bdynamic"`，使 `mihomo.dll` 仅依赖 Windows 系统库（`KERNEL32.dll` + UCRT `api-ms-win-crt-*`），不依赖任何 MinGW 运行时 DLL。
 
-构建成功后保留 DLL 同目录的 `mihomo.dll.build.json`。`installer/build_installer.ps1` 会核对版本、提交和以下十个 SHA-256 值。可用 `Get-FileHash -Algorithm SHA256` 对照本次构建记录。构建时间写入 DLL，因此分次构建的二进制哈希可能不同。
+构建成功后保留 DLL 同目录的 `mihomo.dll.build.json`。`installer/build_installer.ps1` 会核对版本、提交和以下十一个 SHA-256 值。可用 `Get-FileHash -Algorithm SHA256` 对照本次构建记录。构建时间写入 DLL，因此分次构建的二进制哈希可能不同。
 
 | 构建记录字段 | 校验对象 |
 | --- | --- |
 | `sha256`、`wrapperSha256`、`builderSha256` | `mihomo.dll`、`src/mihomo_dll/mihomo_dll.go`、`tools/build_mihomo_dll.ps1` |
+| `gatewaySha256` | 热点内存网关 `src/mihomo_dll/gateway.go` |
 | `routeSha256`、`loopSha256`、`viewSha256` | 分流计数 `stats/route.go`、防回环 `loop/guard.go`、连接快照 `stats/view.go` |
 | `qualitySha256`、`qualityOverlaySha256` | 节点质量采样 `quality/quality.go` 和 `tools/overlay_quality.ps1` |
 | `dnsSha256`、`dnsOverlaySha256` | DNS 解析 `domestic/resolver.go` 和 `tools/overlay_dns.ps1` |

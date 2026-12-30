@@ -172,6 +172,13 @@ public partial class ProxyView : UserControl
         if (accepted && BtnStartMobile.IsEnabled && !_appCt.IsCancellationRequested) MobileStartRequested?.Invoke();
     }
 
+    private void OnGatewayDriver(object? sender, RoutedEventArgs e)
+    {
+        const string url = "https://www.ntkernel.com/windows-packet-filter/download/";
+        try { Process.Start(new ProcessStartInfo(url) { UseShellExecute = true }); }
+        catch (Exception) { ShowFeedback($"请在浏览器中打开 {url}", true); }
+    }
+
     private void OnHotspotSettings(object? sender, RoutedEventArgs e)
     {
         try
@@ -255,6 +262,14 @@ public partial class ProxyView : UserControl
         var missingNode = useProxy && ComboGatewayNode.SelectedIndex < 0;
         var canSubmit = _hostAvailable && !busy && !manual && !restore && !missingNode;
         ToggleGateway.IsEnabled = _gateway.Enabled ? _hostAvailable && !busy : canSubmit;
+        ComboGatewayEngine.IsEnabled = _hostAvailable && !busy && !_gateway.Enabled && !restore;
+        bool legacy = ComboGatewayEngine.SelectedIndex == 1;
+        BtnGatewayDriver.IsVisible = !legacy && !_gateway.Enabled && !restore;
+        BtnGatewayDriver.IsEnabled = !busy;
+        GatewayEngineHint.Text = legacy
+            ? "使用专用 TUN 并切换共享源，可能与电脑 TUN 冲突。"
+            : _gateway.Enabled ? "仅处理热点设备的 IPv4 流量，保留电脑出口。"
+            : "需单独安装 Windows Packet Filter x64。安装时可能短暂断网。";
         BtnDiagnoseHotspot.IsEnabled = !busy;
         BtnStartMobile.IsVisible = !_gateway.Enabled && !restore && !(HotspotDiagnosisPanel.IsVisible && _hotspotDetected);
         BtnStartMobile.IsEnabled = BtnStartMobile.IsVisible && _hostAvailable && !manual && !busy;
@@ -297,7 +312,7 @@ public partial class ProxyView : UserControl
         var proxy = ToggleGatewayProxy.IsChecked == true;
         return new GatewayOptions(Aggregate: ToggleGatewayAggregate.IsChecked == true, UseProxy: proxy,
             StrictUdp: proxy && ComboGatewayUdp.SelectedIndex == 1, Node: proxy ? _gatewayNode : "",
-            Global: proxy && ComboGatewayMode.SelectedIndex == 1);
+            Global: proxy && ComboGatewayMode.SelectedIndex == 1, Legacy: ComboGatewayEngine.SelectedIndex == 1);
     }
 
     private async void OnGatewayChanged(object? sender, RoutedEventArgs e)
@@ -320,7 +335,11 @@ public partial class ProxyView : UserControl
         bool accepted;
         try
         {
-            accepted = await Confirm.AskAsync(this, "允许切换 Windows 共享源？",
+            accepted = ComboGatewayEngine.SelectedIndex != 1
+                ? await Confirm.AskAsync(this, "开启网卡直收？",
+                    "请先开启 Windows 移动热点，只允许可信设备连接。程序将通过已安装的 Windows Packet Filter 驱动转发该热点的 IPv4 TCP、UDP 和 DNS。无需在手机上配置代理。\n\n" +
+                    "电脑的路由和共享源保持不变。IPv6、其他协议及停止共享后的流量仍由 Windows 处理，可能直连。", "开启直收")
+                : await Confirm.AskAsync(this, "允许切换 Windows 共享源？",
                 "请先在 Windows 中开启移动热点。程序会创建专用网卡及低优先级临时路由，将 Windows 连接共享（ICS）切换到该网卡。热点设备可能短暂重连。停止时将尝试恢复原共享源。\n\n" +
                 "仅接入可信设备。手机如已设置手动代理，请先关闭。电脑的代理和聚合策略保持不变。",
                 "同意切换并开启");

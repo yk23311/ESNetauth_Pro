@@ -87,6 +87,7 @@ $MihomoSrc = (Resolve-Path -LiteralPath $MihomoSrc).ProviderPath
 $routeSrc = Join-Path $repoRoot 'src\mihomo_dll\stats\route.go'
 $loopSrc = Join-Path $repoRoot 'src\mihomo_dll\loop\guard.go'
 $wrapperSrc = Join-Path $repoRoot 'src\mihomo_dll\mihomo_dll.go'
+$gatewaySrc = Join-Path $repoRoot 'src\mihomo_dll\gateway.go'
 if (-not (Test-Path $wrapperSrc)) {
     throw "未找到包装源码：$wrapperSrc"
 }
@@ -116,8 +117,20 @@ Write-Host "[build_mihomo_dll] OutDll: $OutDll"
 $stageName = "esnetauth_mihomo_dll_${PID}_" + ([guid]::NewGuid().ToString('N').Substring(0, 8))
 $stageDir = Join-Path $MihomoSrc ("cmd\" + $stageName)
 New-Item -ItemType Directory -Path $stageDir -ErrorAction Stop | Out-Null
+$virtualDirs = @()
 try {
+    # The Go overlay supplies these packages without a directory on disk.
+    # go vet needs a real working directory for each package.
+    foreach ($component in @('esnloop','esndns','esnquality')) {
+        $path = Join-Path $MihomoSrc "component\$component"
+        if (!(Test-Path -LiteralPath $path)) {
+            New-Item -ItemType Directory -Path $path -ErrorAction Stop | Out-Null
+            $virtualDirs += $path
+        }
+    }
     Copy-Item -Force $wrapperSrc (Join-Path $stageDir 'main.go')
+    Copy-Item -Force (Join-Path $repoRoot 'src\mihomo_dll\gateway_test.go') (Join-Path $stageDir 'gateway_test.go')
+    Copy-Item -Force $gatewaySrc (Join-Path $stageDir 'gateway.go')
     # Keep upstream intact. Count the same TCP/UDP bytes as the manager,
     # including the first payload, with one atomic add per transfer.
     $statDir = Join-Path $MihomoSrc 'tunnel\statistic'
@@ -245,6 +258,12 @@ return esnloop.Dial(&dialer.Dialer, network, address, func() (net.Conn, error) {
     [IO.File]::WriteAllText($overlayPath, (@{Replace=$replace} | ConvertTo-Json), [Text.UTF8Encoding]::new($false))
     Push-Location $MihomoSrc
     try {
+        # Exercise the same overlay and foreign-function entry points using
+        # isolated in-memory IPv4 endpoints. No mihomo_start or native device.
+        & $goExe test -overlay $overlayPath -tags with_gvisor -trimpath -count=1 -timeout 45s -run '^TestGateway' -v ("./cmd/" + $stageName)
+        if ($LASTEXITCODE -ne 0) {
+            throw "热点内存转发测试失败，退出码 $LASTEXITCODE"
+        }
         & $goExe build `
             -overlay $overlayPath `
             -buildmode=c-shared `
@@ -262,11 +281,12 @@ return esnloop.Dial(&dialer.Dialer, network, address, func() (net.Conn, error) {
 } finally {
     # Remove only the wrapper we created. Never recursively clear caller data.
     Remove-Item -LiteralPath (Join-Path $stageDir 'main.go') -Force -ErrorAction SilentlyContinue
-    foreach ($leaf in @('tracker.txt','paths.txt','tunnel.txt','dialer.txt','tfo.txt','bind_windows.txt','quality-adapter.txt',
+    foreach ($leaf in @('gateway.go','gateway_test.go','tracker.txt','paths.txt','tunnel.txt','dialer.txt','tfo.txt','bind_windows.txt','quality-adapter.txt',
         'quality-groups.txt','quality-healthcheck.txt','quality-urltest.txt','dns-resolver.txt','dns-doh.txt','overlay.json')) {
         Remove-Item -LiteralPath (Join-Path $stageDir $leaf) -Force -ErrorAction SilentlyContinue
     }
     [IO.Directory]::Delete($stageDir, $false)
+    foreach ($path in $virtualDirs) { [IO.Directory]::Delete($path, $false) }
 }
 
 $metadata = [ordered]@{
@@ -281,6 +301,7 @@ $metadata = [ordered]@{
     loopSha256 = (Get-FileHash -LiteralPath $loopSrc -Algorithm SHA256).Hash.ToLowerInvariant()
     builderSha256 = (Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash.ToLowerInvariant()
     wrapperSha256 = (Get-FileHash -LiteralPath $wrapperSrc -Algorithm SHA256).Hash.ToLowerInvariant()
+    gatewaySha256 = (Get-FileHash -LiteralPath $gatewaySrc -Algorithm SHA256).Hash.ToLowerInvariant()
     sha256 = (Get-FileHash -LiteralPath $OutDll -Algorithm SHA256).Hash.ToLowerInvariant()
 }
 [IO.File]::WriteAllText("$OutDll.build.json", ($metadata | ConvertTo-Json), [Text.UTF8Encoding]::new($false))

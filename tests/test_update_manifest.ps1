@@ -24,7 +24,13 @@ if ($default.Version -cne $gui.Version -or $default.Version -cne $gui.Informatio
     $default.AssemblyVersion -cne $gui.AssemblyVersion -or $default.AssemblyVersion -cne $gui.FileVersion) {
     throw 'Default package and GUI versions must agree'
 }
-foreach ($version in @('3.1.0', '3.1.0-rc1', '3.1.0-rc2', '3.1.0-rc3', '3.1.0-rc4', '3.1.0-rc5', '3.1.0-beta.2', '3.1.0-rc.2+local')) {
+$window = [xml][IO.File]::ReadAllText((Join-Path $root 'gui\ESNetauthPro.Gui\MainWindow.axaml'))
+$title = $window.SelectSingleNode('//*[@*[local-name()="Name" and .="TitleVersionText"]]')
+$inno = [IO.File]::ReadAllText((Join-Path $root 'installer\ESNetauth_Pro.iss'))
+if ($title.Text -cne "v$($default.Version)" -or !$inno.Contains('#define AppVersion "' + $default.Version + '"')) {
+    throw 'Default installer, main window and GUI project versions must agree'
+}
+foreach ($version in @('3.1.0', '3.1.0-rc1', '3.1.0-rc2', '3.1.0-rc3', '3.1.0-rc4', '3.1.0-rc5', '3.1.0-rc6', '3.1.0-beta.2', '3.1.0-rc.2+local')) {
     $package = & $getInfo $project $version
     $zip = "ESNetauth_Pro-v$version-win-x64.zip"
     if ($package.Version -cne $version -or $package.AssemblyVersion -cne '3.1.0.0' -or
@@ -38,4 +44,4 @@ foreach ($version in @('3.1.0-', '3.1.0-rc..1', '3.1.0.99999', '3.1.0/../beta'))
     try { $null = & $getInfo $project $version } catch { continue }
     throw "Invalid release version accepted: $version"
 }
-Write-Host "PASS Release metadata, GUI default $($default.Version), local names, versioned GitHub links and numeric fields."
+Write-Host "PASS Release metadata, installer, main window, GUI default $($default.Version), local names, versioned GitHub links and numeric fields."

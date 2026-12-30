@@ -47,6 +47,18 @@ typedef int (__cdecl *mihomo_validate_provider_fn)(const char* provider);
  */
 typedef int (__cdecl *mihomo_start_fn)(const char* home_dir, const char* config_path);
 
+/* The isolated hotspot process uses a bounded in-memory IPv4 stack with
+ * native TUN disabled. Open after mihomo_start, close before mihomo_stop.
+ * One datagram per call, no link-layer header. Buffers remain caller-owned.
+ * Open/input return 0 on success or -1 on error. Output returns bytes copied,
+ * 0 on an idle poll (75 ms), or -1 on error/close. Provide 65535 bytes.
+ * One input and one output thread can run concurrently. Close cancels reads.
+ */
+typedef int (__cdecl *mihomo_gateway_open_fn)(int mtu);
+typedef int (__cdecl *mihomo_gateway_input_fn)(void* data, int length);
+typedef int (__cdecl *mihomo_gateway_output_fn)(void* data, int capacity);
+typedef void (__cdecl *mihomo_gateway_close_fn)(void);
+
 /* Stops the in-process mihomo core, closing all proxy listeners, TUN, DNS, NTP,
  * active tracked connections, proxies/providers, and external-controller HTTP server,
  * then runs executor.Shutdown() and clears resolver global references.

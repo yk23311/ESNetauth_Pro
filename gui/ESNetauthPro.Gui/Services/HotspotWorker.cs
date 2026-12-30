@@ -15,13 +15,15 @@ using Microsoft.Win32.SafeHandles;
 
 namespace ESNetauthPro.Gui.Services;
 
-// The DLL owns process-wide Go state. An isolated process allows two TUNs
-// with separate controllers and no config reload of the desktop instance.
+// The DLL owns process-wide Go state. The isolated worker owns its own
+// controller, resolver, packet stack and policy, independent of the desktop.
 internal sealed class HotspotWorker : IGatewayWorker
 {
     private const string Prefix = "ESNetauth.Gateway.";
     private const string GeoSite = "GeoSite.dat", GeoIp = "geoip.metadb";
     private Process? _child;
+    private bool _capture;
+    private const int DriverReleaseError = 67;
     private string? _home;
     private NamedPipeServerStream? _pipe;
     private StreamReader? _reader;
@@ -37,6 +39,7 @@ internal sealed class HotspotWorker : IGatewayWorker
             Path.GetFileNameWithoutExtension(Environment.ProcessPath).Equals("dotnet",StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException("自动共享需要 Windows 单文件正式版。");
         if (_child != null) throw new InvalidOperationException("热点进程尚未退出。");
+        _capture = !plan.Options.Legacy;
         string pipeName = Prefix + Guid.NewGuid().ToString("N");
         try
         {
@@ -56,10 +59,15 @@ internal sealed class HotspotWorker : IGatewayWorker
             _writer = new(_pipe, new UTF8Encoding(false), 4096, true) { AutoFlush=true };
             var sessionId = Guid.NewGuid();
             _home = GatewaySession.HomePath(sessionId);
-            var address = Exchange(new("start",plan,sessionId),25).Stats?.TunnelAddress;
-            if (address == null || !Candidates.Contains(address))
-                throw new InvalidOperationException("未确认热点专用网卡地址。");
-            TunnelAddress = address;
+            var stats = Exchange(new("start",plan,sessionId),25).Stats;
+            if (plan.Options.Legacy)
+            {
+                if (stats == null || !Candidates.Contains(stats.TunnelAddress))
+                    throw new InvalidOperationException("未确认热点专用网卡地址。");
+                TunnelAddress = stats.TunnelAddress;
+            }
+            else if (stats?.Ingress == null || stats.TunnelAddress.Length!=0)
+                throw new InvalidOperationException("网卡直收未就绪。");
         }
         catch
         {
@@ -98,11 +106,13 @@ internal sealed class HotspotWorker : IGatewayWorker
             _child.Kill();
             if (!_child.WaitForExit(2500)) throw new InvalidOperationException("热点进程尚未退出。");
         }
+        bool driverUncertain=_capture && _child.ExitCode is not (0 or 1 or 2);
         _child.Dispose();
         _child=null;
         // The MMDB can remain memory-mapped by the DLL until process exit.
         if (_home!=null) CleanupHome(_home);
         _home=null;
+        if (driverUncertain) throw new IngressCleanupException();
     }
 
     [DllImport("kernel32.dll", SetLastError=true)]
@@ -128,6 +138,7 @@ internal sealed class HotspotWorker : IGatewayWorker
             using var session = new GatewaySession();
             return Serve(reader,writer,session.Execute);
         }
+        catch (IngressCleanupException) { return DriverReleaseError; }
         catch { return 1; }
     }
 
@@ -227,6 +238,7 @@ internal sealed class HotspotWorker : IGatewayWorker
 internal sealed class GatewaySession : IDisposable
 {
     private HotspotRoute? _route;
+    private HotspotIngress? _ingress;
     private readonly HttpClient _api = new(new HttpClientHandler {UseProxy=false, AllowAutoRedirect=false, UseCookies=false})
         {Timeout=TimeSpan.FromSeconds(3),MaxResponseContentBufferSize=8*1024*1024};
     private readonly object _routeGate=new();
@@ -296,13 +308,17 @@ internal sealed class GatewaySession : IDisposable
     private void Open(GatewayPlan plan,Guid sessionId)
     {
         if (_home!=null) throw new InvalidOperationException("已有热点实例。");
-        // sing-tun may reopen an existing Wintun by name even when it is
-        // down or has no IPv4 address. Preflight every adapter, not just Up.
-        var nics = NetworkInterface.GetAllNetworkInterfaces();
-        string address = HotspotWorker.SelectAddress(nics.Select(n => n.Name),
-            nics.SelectMany(n => n.GetIPProperties().UnicastAddresses.Select(a => (a.Address,a.PrefixLength))));
-        plan = plan with { TunnelAddress = address };
-        _route = new HotspotRoute(address);
+        if (plan.Options.Legacy)
+        {
+            // Wintun may reopen an existing adapter by name even when down.
+            if (plan.Ingress!=null) throw new InvalidOperationException("共享模式不一致。");
+            var nics = NetworkInterface.GetAllNetworkInterfaces();
+            string address = HotspotWorker.SelectAddress(nics.Select(n => n.Name),
+                nics.SelectMany(n => n.GetIPProperties().UnicastAddresses.Select(a => (a.Address,a.PrefixLength))));
+            plan = plan with { TunnelAddress = address };
+            _route = new HotspotRoute(address);
+        }
+        else if (plan.Ingress==null) throw new InvalidOperationException("缺少移动热点网卡标识。");
         _home=PrivateHome(sessionId);
         HotspotWorker.CopyGeoData(plan,AppContext.BaseDirectory,_home);
         string conf=Path.Combine(_home,"gateway.yaml");
@@ -333,7 +349,7 @@ internal sealed class GatewaySession : IDisposable
         if (start(_home,conf)!=0)
             throw new InvalidOperationException(plan.CnDomain || plan.CnIp
                 ? "热点专用内核启动失败，请检查国内规则库、驱动、节点配置及管理员权限。"
-                : "热点 TUN 启动失败，请核对驱动、节点配置及管理员权限。");
+                : "热点专用内核启动失败，请核对节点配置及管理员权限。");
         File.Delete(conf);
         ValidateUplink(plan);
         if (plan.Options.UseProxy)
@@ -349,6 +365,12 @@ internal sealed class GatewaySession : IDisposable
                 using var selected=Request(HttpMethod.Put,"proxies/selected",new {name=plan.Options.Node});
             }
         }
+        if (!plan.Options.Legacy)
+        {
+            _ingress=HotspotIngress.Open(plan.Ingress!,lib);
+            _plan=plan;
+            return;
+        }
         // Windows can still be completing duplicate address detection.
         for(int i=0;i<20;i++)
         {
@@ -357,7 +379,7 @@ internal sealed class GatewaySession : IDisposable
                 a.Address.ToString()==plan.TunnelAddress)) break;
             Thread.Sleep(100);
         }
-        _route.Acquire();
+        _route!.Acquire();
         var baseline=Counters();
         _initialSent=baseline.BytesSent;
         _initialReceived=baseline.BytesReceived;
@@ -388,7 +410,7 @@ internal sealed class GatewaySession : IDisposable
 
     private void Update(GatewayPlan plan)
     {
-        if (_plan==null || !_plan.SameCore(plan) || _home==null)
+        if (_plan==null || !_plan.SameCore(plan) || _plan.Ingress!=plan.Ingress || _home==null)
             throw new InvalidOperationException("热点配置已变化，请重新开启。");
         string file=Path.Combine(_home,"routes.yaml");
         File.WriteAllText(file+".next",plan.RenderLinks());
@@ -401,8 +423,8 @@ internal sealed class GatewaySession : IDisposable
     private GatewayStats Read()
     {
         if (_plan==null) throw new InvalidOperationException("热点服务尚未就绪。");
-        string routeDetail;
-        lock (_routeGate)
+        string routeDetail="";
+        if (_plan.Options.Legacy) lock (_routeGate)
         {
             if (_routeError!=null) throw new InvalidOperationException("热点路由检查失败，已停止续期。" + (_routeError is InvalidOperationException ? _routeError.Message : ""),_routeError);
             _route!.Renew();
@@ -414,10 +436,16 @@ internal sealed class GatewaySession : IDisposable
             foreach(var row in list.EnumerateArray())
                 if (row.TryGetProperty("metadata",out var meta) && meta.TryGetProperty("type",out var type) &&
                     string.Equals(type.GetString(),"Tun",StringComparison.OrdinalIgnoreCase)) count++;
-        // These deltas can include OS traffic and do not identify client devices.
-        var counters=Counters();
         var routes = RouteMeter.ReadCore();
         var loops = RouteMeter.ReadLoops();
+        if (!_plan.Options.Legacy)
+        {
+            var packets=_ingress!.Snapshot();
+            return new(count,packets.Upload,packets.Download,_nodes,routes.Direct,routes.Proxy,
+                Environment.ProcessId,"",loops.Blocked,loops.LastUnix,Ingress:packets.Counters);
+        }
+        // Legacy adapter deltas may include traffic from the host itself.
+        var counters=Counters();
         return new(count,Math.Max(0,counters.BytesSent-_initialSent),Math.Max(0,counters.BytesReceived-_initialReceived),
             _nodes,routes.Direct,routes.Proxy,Environment.ProcessId,_plan.TunnelAddress,loops.Blocked,loops.LastUnix,routeDetail);
     }
@@ -427,6 +455,7 @@ internal sealed class GatewaySession : IDisposable
         _api.Dispose();
         try
         {
+            _ingress?.Dispose();
             lock (_routeGate)
             {
                 _watchdog?.Dispose();

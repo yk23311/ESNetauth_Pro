@@ -1,4 +1,4 @@
-# 本机 HTTP API 契约 · Windows 3.1.0-rc5
+# 本机 HTTP API 契约 · Windows 3.1.0-rc6
 
 桌面 GUI 客户端调用以下 `/api/*` 接口（旧版 `portal/` WebUI 已移除）。
 
@@ -157,7 +157,7 @@ Windows 保存账号密码时使用当前用户的 DPAPI，首次加载旧配置
 
 ```json
 {
-  "version": "3.1.0-rc5",
+  "version": "3.1.0-rc6",
   "active_revision": 4,
   "preferred_web_port": 8888,
   "listening_web_port": 53177,
@@ -251,6 +251,7 @@ Windows 保存账号密码时使用当前用户的 DPAPI，首次加载旧配置
   - `bypass_processes` 省略时保留现有列表；传入后经校验写回 `bypass_processes.txt`（传入 `[]` 可清空）。
   - 校验规则：必须是字符串数组，每项自动去除首尾空白、去空、按大小写不敏感去重；最多 64 项、每项最长 128 字符，禁止逗号 `,`、路径分隔符 `/` `\`、控制字符、以 `#` 开头以及纯通配项（如 `*`、`?`、`?*`）；非法输入返回 `400`。加载文件时遇到损坏或非法条目记录 `WARN` 日志并跳过。
   - 当 `network_proxy=true` 且代理内核运行中时，修改 `bypass_processes` 会重新生成 `proxy-mihomo.yaml` 并重启 mihomo 生效（重启失败自动回滚）。
+- 自动共享默认使用「网卡直收」，需要单独安装 Windows Packet Filter x64 驱动。入口选择由 GUI 管理，不新增 HTTP 接口。`tun_now` 仅表示电脑 TUN，不能用来判断手机是否正在通过热点内核联网。
 - Windows 自动共享的模式、节点、UDP 策略及聚合开关只在本次运行中有效，不会修改电脑的 `mode`。热点规则模式读取相同的 `cn_domain`、`cn_ip`、`cn_aggregate`。参与聚合还需启用热点链路聚合。热点全局模式跳过国内分流。手动代理可跟随电脑策略。两种共享均不改变 Web API 的绑定和权限。移动热点与 TUN 网卡不参与认证或出口聚合。
 - 规则生成顺序与生效边界：
   - 生成的 `proxy-mihomo.yaml` 显式写入 `find-process-mode: strict`，先执行热点入口防护、热点独立出口和内部模式选择。在规则模式中，后续业务规则按以下顺序组装。

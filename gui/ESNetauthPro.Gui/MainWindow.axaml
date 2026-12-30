@@ -57,7 +57,7 @@
             <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="8">
               <Ellipse x:Name="TitleStatusDot" Width="7" Height="7" Classes="core-state"/>
               <TextBlock x:Name="TitleStatusText" Grid.Column="1" Text="连接中…" Classes="muted" TextTrimming="CharacterEllipsis"/>
-              <TextBlock x:Name="TitleVersionText" Grid.Column="2" Text="v3.1.0-rc5" Classes="muted" FontSize="12"/>
+              <TextBlock x:Name="TitleVersionText" Grid.Column="2" Text="v3.1.0-rc6" Classes="muted" FontSize="12"/>
             </Grid>
           </Border>
         </Grid>

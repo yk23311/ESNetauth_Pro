@@ -498,10 +498,20 @@
                   <Path Classes="icon" Data="M2,8Q12,-1 22,8 M5,12Q12,5 19,12 M8,16Q12,12 16,16 M11,20H13"/>
                   <StackPanel Grid.Column="1" Spacing="4">
                     <TextBlock Text="自动共享 · 仅本次运行" Classes="card-title"/>
-                    <TextBlock Text="先开启 Windows 移动热点，已开启可直接使用。" Classes="muted" TextWrapping="Wrap"/>
-                    <TextBlock Text="开启自动共享后，手机连上热点 Wi-Fi 即可，无需手动设置代理。" Classes="muted" TextWrapping="Wrap"/>
+                    <TextBlock Text="先开启 Windows 移动热点。手机连接 Wi-Fi 后无需设置代理。" Classes="muted" TextWrapping="Wrap"/>
                   </StackPanel>
                   <ToggleSwitch x:Name="ToggleGateway" Grid.Column="2" AutomationProperties.Name="自动共享" IsCheckedChanged="OnGatewayChanged"/>
+                </Grid>
+                <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="12">
+                  <ComboBox x:Name="ComboGatewayEngine" AutomationProperties.Name="热点转发方式"
+                            MinWidth="128" VerticalAlignment="Center" SelectedIndex="0" SelectionChanged="OnGatewaySelectionChanged">
+                    <ComboBoxItem Content="网卡直收"/>
+                    <ComboBoxItem Content="兼容模式"/>
+                  </ComboBox>
+                  <TextBlock Grid.Column="1" x:Name="GatewayEngineHint" Classes="muted" VerticalAlignment="Center" TextWrapping="Wrap"
+                             Text="首次使用需单独安装 Windows Packet Filter x64。"/>
+                  <Button Grid.Column="2" x:Name="BtnGatewayDriver" Classes="outline" Content="官方驱动 ↗"
+                          ToolTip.Tip="打开 NT Kernel 下载页。安装驱动可能短暂断网。" Click="OnGatewayDriver"/>
                 </Grid>
                 <Border Classes="subcard" Padding="14,9">
                   <Grid ColumnDefinitions="*,*,*" ColumnSpacing="12">

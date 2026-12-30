@@ -41,7 +41,10 @@ internal static class HotspotDiagnostics
         string detail = state.Detail;
         if (state.Enabled && !state.Pending && stats != null)
         {
-            detail = $"专用路由 {stats.TunnelAddress}/30";
+            detail = stats.Ingress is { } c
+                ? $"网卡直收 · {c.Devices} 台设备 · TCP {c.Tcp} 包 · UDP {c.Udp} 包 · DNS {c.Dns} 包\n" +
+                  $"回送 {c.Replies} 包 · 丢弃 {c.Dropped} 包 · 上游直连 {stats.DirectBytes:N0} B · 代理 {stats.ProxyBytes:N0} B"
+                : $"专用路由 {stats.TunnelAddress}/30";
             if (!string.IsNullOrWhiteSpace(stats.RouteDetail)) detail += $"\n{stats.RouteDetail}";
         }
         return Describe(snapshot, state.Enabled, state.Pending, usable, detail);

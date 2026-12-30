@@ -185,6 +185,9 @@ await RunTest("rc2_daily_traffic_sources_and_reset", () =>
 // 1. SemVer parsing & comparison (including hyphenated pre-release and 4-part versions)
 await RunTest("semver_compare", () =>
 {
+    Assert(UpdateService.IsNewerVersion("3.1.0-rc6","3.1.0-rc5"), "upgrade rc5 to rc6");
+    Assert(!UpdateService.IsNewerVersion("3.1.0-rc5","3.1.0-rc6"), "no downgrade to rc5");
+    Assert(UpdateService.IsNewerVersion("3.1.0","3.1.0-rc6"), "release supersedes rc6");
     Assert(UpdateService.IsNewerVersion("3.1.0-rc5","3.1.0-rc4"), "upgrade rc4 to rc5");
     Assert(!UpdateService.IsNewerVersion("3.1.0-rc4","3.1.0-rc5"), "no downgrade to rc4");
     Assert(UpdateService.IsNewerVersion("3.1.0","3.1.0-rc5"), "release supersedes rc5");
@@ -467,6 +470,8 @@ await RunTest("apply_whitelist_and_secure_workdir", async () =>
             ["LICENSE"] = "license",
             ["THIRD-PARTY-NOTICES.txt"] = "notices",
             // Must be ignored by updater even if present in zip:
+            ["ndisrd.sys"] = "external driver",
+            ["ndisapi.dll"] = "external library",
             ["rules.txt"] = "OVERWRITTEN_BAD",
             ["bypass_processes.txt"] = "OVERWRITTEN_BAD",
             ["config.json"] = "OVERWRITTEN_BAD"
@@ -505,6 +510,8 @@ await RunTest("apply_whitelist_and_secure_workdir", async () =>
             Assert(File.ReadAllText(Path.Combine(destDir, "ESNetauth_Pro.exe")) == "new-exe-2.3.0", "exe replaced");
             Assert(File.ReadAllText(Path.Combine(destDir, "ESNetauthProHost.dll")) == "new-dll-2.3.0", "dll replaced");
             Assert(File.ReadAllText(Path.Combine(destDir, "mihomo.dll")) == "new-mihomo", "new whitelisted file copied");
+            Assert(!File.Exists(Path.Combine(destDir, "ndisrd.sys")) && !File.Exists(Path.Combine(destDir, "ndisapi.dll")),
+                "updating the desktop app must not deploy an external packet driver or library");
             Assert(File.ReadAllText(Path.Combine(destDir, "rules.default.txt")) == "new-default-rules", "rules.default replaced");
             Assert(File.ReadAllText(Path.Combine(destDir, "使用说明.txt")) == "new-readme", "readme replaced");
 
@@ -853,6 +860,13 @@ await RunTest("separate_release_channels_and_prerelease_order", async () =>
     missing=true;
     await AssertThrowsAsync<InvalidDataException>(()=>Check("beta","3.0.2"),"missing beta manifest");
     Assert(seen.Count==6 && seen.Last()==GuiSettings.DefaultBetaUpdateUrl,"no fallback request on 404");
+
+    missing=false;
+    beta="3.1.0-rc6";
+    var rc6=await Check("beta","3.1.0-rc5");
+    Assert(rc6.UpdateAvailable && rc6.Manifest.Version==beta && seen.Last()==GuiSettings.DefaultBetaUpdateUrl &&
+        rc6.Manifest.ResolvedPackageSource.EndsWith("/v3.1.0-rc6/ESNetauth_Pro-v3.1.0-rc6-win-x64.zip"),
+        "rc5 can fetch the rc6 package from beta");
 });
 
 await RunTest("redirect_manifest_base_and_credentials", async () =>

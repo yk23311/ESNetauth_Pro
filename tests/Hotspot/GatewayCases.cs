@@ -101,6 +101,7 @@ internal static class GatewayCases
         ExerciseDomestic(snapshot,lan.Name);
         ExerciseModes(snapshot);
         ExerciseDatabases(snapshot);
+        ExerciseIngress(snapshot);
         ExerciseLifecycle(snapshot);
         ExerciseDualTunnel(snapshot);
         ExerciseWorker(plan);
@@ -183,7 +184,8 @@ internal static class GatewayCases
         }
         var f=new Fake();
         var gateway=new HotspotGateway(f,f,f);
-        var rule=GatewayPlan.Create(links,new(),new(UseProxy:true),5);
+        var rule=GatewayPlan.Create(links,new(),new(UseProxy:true,Legacy:true),5);
+        global=global with { Legacy=true };
         gateway.Apply(rule);
         gateway.Refresh(GatewayPlan.Create(links,new(){Mode="global",TunNow=true,NetworkProxy=true},rule.Options,5));
         Assert(f.Events.SequenceEqual(["start","attach"]),"desktop changes restarted hotspot");
@@ -246,6 +248,66 @@ internal static class GatewayCases
         }
     }
 
+    private static void ExerciseIngress(LinksSnapshot links)
+    {
+        foreach (var pcTun in new[]{true,false})
+        foreach (var proxy in new[]{false,true})
+        foreach (var global in new[]{false,true})
+        foreach (var aggregate in new[]{false,true})
+        foreach (var strict in new[]{false,true})
+        {
+            var pc = new ProxyStatusDto { TunNow=pcTun, NetworkProxy=!proxy };
+            var policy = GatewayPlan.Create(links,pc,new(aggregate,proxy,strict,"test",global),42);
+            using var doc = JsonDocument.Parse(policy.Render(12345,"test"));
+            Assert(!doc.RootElement.GetProperty("tun").GetProperty("enable").GetBoolean(),"no second TUN");
+            Assert(policy.Links.Length==(aggregate ? 2 : 1) && policy.Options.UseProxy==proxy &&
+                policy.Options.Global==(proxy && global) && policy.Options.StrictUdp==(proxy && strict),"independent policy");
+            var f = new Fake { AttachFailure=true, RestoreFailure=true,
+                BeforeStart=p=>Assert(p.Ingress?.Id=="ap" && !p.Options.Legacy, "ingress identity required") };
+            var gateway = new HotspotGateway(f,f,f);
+            gateway.Apply(policy);
+            Assert(gateway.State.Enabled && f.Events.SequenceEqual(["start"]) && !f.Pending &&
+                gateway.State.Status.Contains("等待"), "direct ingress must never change Windows sharing");
+            f.Stats = new(1,93,0,[]);
+            gateway.Refresh(policy);
+            Assert(gateway.State.Status.Contains("回包") && gateway.State.Download==0,"no upstream claim without response");
+            f.Stats = new(1,93,60,[]);
+            gateway.Refresh(policy with { Links=[policy.Links[0]] });
+            Assert(gateway.State.Enabled && gateway.State.Download==60 && !gateway.State.Status.Contains("等待"),
+                "phone response counters");
+            f.NoHotspot=true;
+            gateway.Refresh(policy);
+            Assert(!gateway.State.Enabled && !f.Running && !f.Events.Contains("restore") && !f.Events.Contains("attach"),
+                "lost hotspot must release ingress only");
+        }
+        var owner = new Fake();
+        var capture = new HotspotGateway(owner,owner,owner);
+        var live = GatewayPlan.Create(links,new(){TunNow=true},new(),0);
+        capture.Apply(live);
+        owner.PendingJournal();
+        capture.Stop();
+        Assert(!owner.Running && !owner.Events.Contains("restore") && owner.Pending && capture.State.Pending,
+            "direct stop must leave a foreign ICS journal alone");
+        capture.Stop(recover:true);
+        Assert(!owner.Pending && !capture.State.Pending,"explicit legacy recovery after capture");
+        capture.Apply(live with { Links=[new GatewayLink("AP",1)] });
+        Assert(!capture.State.Enabled && !owner.Running,"hotspot cannot be an uplink");
+        capture.Apply(live);
+        capture.Refresh(live with { Links=[new GatewayLink("AP",1)] });
+        Assert(!capture.State.Enabled && !owner.Running,"hotplug feedback loop");
+        capture.Apply(live);
+        owner.DriverCleanupFailure=true;
+        capture.Apply(GatewayPlan.Create(links,new(),new(UseProxy:true),42));
+        Assert(!capture.State.Pending && !capture.OwnsSession && capture.State.Detail.Contains("驱动") &&
+            !owner.Running,"driver cleanup failed must not claim normal shutdown or require ICS rollback");
+        var fail = new Fake { BeforeStart=_=>throw new InvalidOperationException("驱动未安装") };
+        var blocked = new HotspotGateway(fail,fail,fail);
+        blocked.Apply(GatewayPlan.Create(links,new(){TunNow=true},new(),0));
+        Assert(!blocked.State.Enabled && blocked.State.Detail.Contains("驱动未安装") &&
+            !fail.Pending && !fail.Events.Contains("attach"),"no automatic fallback after failed capture");
+        Console.WriteLine("PASS  32 ingress policy combinations without adapter routes or ICS switch, missing driver and lost adapter");
+    }
+
     private static void ExerciseWorker(GatewayPlan plan)
     {
         var occupied = new (IPAddress Address, int Prefix)[] {
@@ -287,7 +349,7 @@ internal static class GatewayCases
     {
         var f=new Fake();
         var gateway=new HotspotGateway(f,f,f);
-        var plan=GatewayPlan.Create(links,new(),new(),0);
+        var plan=GatewayPlan.Create(links,new(),new(Legacy:true),0);
         Assert(!gateway.State.Enabled && f.Events.Count==0,"auto activation");
         f.Attach(new("test","192.168.137.1",24,"AP"));
         gateway.InspectRecovery();
@@ -354,7 +416,9 @@ internal static class GatewayCases
             var table = RouteCases.WithDesktop();
             var f = new Fake { Route=table.Start() };
             var gateway = new HotspotGateway(f,f,f);
-            var plan = GatewayPlan.Create(links,pc,options,42);
+            var plan = GatewayPlan.Create(links,pc,options with { Legacy=true },42);
+            using var rendered = JsonDocument.Parse(plan.Render(1234,"test"));
+            Assert(rendered.RootElement.GetProperty("tun").GetProperty("enable").GetBoolean(),"legacy TUN disabled");
             gateway.Apply(plan);
             Assert(gateway.State.Enabled && f.Events.SequenceEqual(["start","attach"]) &&
                 gateway.State.Detail.Contains("聚合 2 条线路") &&
@@ -371,9 +435,19 @@ internal static class GatewayCases
         }
         var blocked = RouteCases.WithDesktop();
         blocked.ScopedView = (_, _) => blocked.Desktop!.Value;
+        var driver = new Fake { BeforeStart=plan=>
+        {
+            if (plan.Options.Legacy) blocked.Start().Acquire();
+            else Assert(plan.Ingress?.Id=="ap","no dedicated interface required");
+        }};
+        var isolated = new HotspotGateway(driver,driver,driver);
+        isolated.Apply(GatewayPlan.Create(links,pc,new(true,true),42));
+        Assert(isolated.State.Enabled && blocked.Writes==0 && driver.Events.SequenceEqual(["start"]),
+            "desktop 41 wins every route lookup, yet new engine must never create 58");
+        isolated.Stop();
         var failure = new Fake { Route=blocked.Start() };
         var paused = new HotspotGateway(failure,failure,failure);
-        var policy = GatewayPlan.Create(links,pc,new(true,true),42);
+        var policy = GatewayPlan.Create(links,pc,new(true,true,Legacy:true),42);
         paused.Apply(policy);
         Assert(!paused.State.Enabled && !failure.Events.Contains("attach") && blocked.Live==null &&
             paused.State.Detail.Contains("准备专用网卡和路由") && paused.State.Detail.Contains("41") &&
@@ -390,8 +464,9 @@ internal static class GatewayCases
     private sealed class Fake : IHotspotSharing, IHotspotPlatform, IGatewayWorker
     {
         public bool Pending {get;private set;}
+        public void PendingJournal()=>Pending=true;
         public bool Running {get;private set;}
-        public bool Attached, AttachFailure, RestoreFailure, NoHotspot;
+        public bool Attached, AttachFailure, RestoreFailure, NoHotspot, DriverCleanupFailure;
         public List<string> Events = [];
         public GatewayStats Stats = new(0,0,0,[]);
         public Action<GatewayPlan>? BeforeStart;
@@ -404,7 +479,11 @@ internal static class GatewayCases
             return Route == null ? Stats : Stats with { RouteDetail = Route.RouteDetail };
         }
         public void UpdateLinks(GatewayPlan plan) => Events.Add("links");
-        public void Stop() { Route?.Dispose(); Running=false; Events.Add("stop"); }
+        public void Stop()
+        {
+            Route?.Dispose(); Running=false; Events.Add("stop");
+            if (DriverCleanupFailure) throw new IngressCleanupException();
+        }
         public string TunnelAddress => GatewayPlan.Address;
         public void Attach(HotspotNetwork network, string expectedAddress = GatewayPlan.Address) {
             Events.Add("attach");

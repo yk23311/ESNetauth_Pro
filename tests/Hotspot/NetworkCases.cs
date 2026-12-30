@@ -40,6 +40,13 @@ internal static class NetworkCases
               pausedReport.Contains("以太网") && !pausedReport.Contains(stats.TunnelAddress) &&
               !pausedReport.Contains(stats.RouteDetail), "暂停后应保留失败阶段和两个接口号，不能沿用上次运行数据");
         var active = new GatewayState(true, false, false, "专用网卡已检测到流量", "聚合 2 条线路 · 规则代理", 1, 2, 3);
+        var incoming = stats with { Ingress = new(14,12,3,21,1,2), RouteDetail="", TunnelAddress="",
+            DirectBytes=789, ProxyBytes=123 };
+        var reportNew=HotspotDiagnostics.Describe(connected,active,incoming,2);
+        Check(reportNew.Contains("网卡直收") && reportNew.Contains("TCP 14") && reportNew.Contains("UDP 12") &&
+            reportNew.Contains("DNS 3") && reportNew.Contains("回送 21") && reportNew.Contains("丢弃 1") &&
+            reportNew.Contains("直连 789") && reportNew.Contains("代理 123") && !reportNew.Contains("专用路由"),"直收上下行诊断");
+        Check(!HotspotDiagnostics.Describe(connected,paused,incoming,2).Contains("TCP 14"),"失效会话的计数不应残留");
         var runningReport = HotspotDiagnostics.Describe(connected, active, stats, 2);
         Check(runningReport.Contains("自动共享运行中") && runningReport.Contains("专用路由 198.19.253.1/30") &&
               runningReport.Contains(stats.RouteDetail), "运行时应展示真实网段、专用接口和校验方式");

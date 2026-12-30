@@ -304,6 +304,8 @@ connection snapshots (mihomo_connections) and manual test cancellation
 (mihomo_cancel_delay). See src/mihomo_dll/stats/view.go for field filters.
 The DLL build record includes qualitySha256, qualityOverlaySha256 and
 viewSha256. See docs/21-mihomo-DLL.md for all inputs and offline checks.
+The in-memory hotspot gateway in src/mihomo_dll/gateway.go uses the
+gVisor stack via sing-tun. Its source digest is recorded as gatewaySha256.
 The Windows x64 build embeds Wintun through sing-tun v0.4.30.
 https://github.com/MetaCubeX/sing-tun/tree/v0.4.30/internal/wintun
 The upstream license follows.
@@ -982,3 +984,10 @@ may consider it more useful to permit linking proprietary applications with
 the library.  If this is what you want to do, use the GNU Lesser General
 Public License instead of this License.  But first, please read
 <https://www.gnu.org/licenses/why-not-lgpl.html>.
+
+7. Windows Packet Filter (NT Kernel), external dependency
+The hotspot adapter mode uses the separately installed Windows Packet
+Filter x64 driver (ndisrd). The installer, portable archive and updater
+do not distribute or install this driver. The legacy hotspot mode and
+manual proxy do not require it.
+https://www.ntkernel.com/windows-packet-filter/download/

@@ -92,7 +92,7 @@ public partial class MainWindow
         if (_hostStartFailed) return;
         _changingGateway = true;
         int epoch = Interlocked.Increment(ref _gatewayEpoch);
-        ProxyPage.SetGatewayState(_gateway.State with { Busy = true, Status = "正在准备热点专用网卡…" });
+        ProxyPage.SetGatewayState(_gateway.State with { Busy = true, Status = options.Legacy ? "正在准备热点专用网卡…" : "正在核对热点网卡和驱动…" });
         var links = _gatewayLinks;
         var proxy = _gatewayProxy;
         try
@@ -122,7 +122,7 @@ public partial class MainWindow
     {
         if (_cts.IsCancellationRequested || _isExiting) return;
         ProxyPage.SetGatewayState(GatewayStopping
-            ? _gateway.State with { Busy = true, Status = "正在等待 Windows 恢复原共享源…",
+            ? _gateway.State with { Busy = true, Status = "正在停止热点转发…",
                 Detail = "操作完成前无法重新开启共享。若长时间没有响应，可选择退出。" }
             : _gateway.State);
         if (_gateway.Nodes.Length>0) ProxyPage.SetGatewayNodes(_gateway.Nodes);
@@ -197,7 +197,7 @@ public partial class MainWindow
     {
         var stop = BeginGatewayStop();
         if (!stop.IsCompleted && !_hostStartFailed)
-            SetConnectionIndicator(null, "正在恢复热点共享", "正在等待 Windows 确认原共享源…");
+            SetConnectionIndicator(null, "正在停止热点转发", "正在等待热点服务退出…");
         try { return await stop.WaitAsync(GatewayStopTimeout); }
         catch (TimeoutException)
         {

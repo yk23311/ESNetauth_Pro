@@ -49,7 +49,7 @@ $package = Get-EsnPackageInfo $csproj $Version
 $Version = $package.Version
 $assemblyVersion = $package.AssemblyVersion
 if (!$PSBoundParameters.ContainsKey('Notes')) {
-    $Notes = "v$Version 测试版修复双 TUN 环境下热点专用路由选错接口的问题。新增启动重试和冲突诊断，保护电脑原有网络出口。保留热点链路聚合、独立代理和 UDP 转发。默认更新源仍为 GitHub 正式版。安装更新会重启客户端，可能短暂断网。"
+    $Notes = "v$Version 测试版新增热点「网卡直收」，无需第二个 TUN、临时路由或切换共享源。支持热点链路聚合、独立代理、IPv4 TCP、UDP 和 DNS。使用网卡直收须自行安装 Windows Packet Filter x64 驱动，客户端不附带或自动安装。保留兼容模式和手动代理。默认更新源仍为 GitHub 正式版。安装驱动或更新客户端可能短暂断网。"
 }
 
 if ([string]::IsNullOrWhiteSpace($OutputDir)) {
@@ -222,9 +222,10 @@ if ($provenance.qualitySha256 -ne (Get-FileHash -LiteralPath (Join-Path $repoRoo
     $provenance.dnsOverlaySha256 -ne (Get-FileHash -LiteralPath (Join-Path $repoRoot 'tools\overlay_dns.ps1')).Hash -or
     $provenance.viewSha256 -ne (Get-FileHash -LiteralPath (Join-Path $repoRoot 'src\mihomo_dll\stats\view.go')).Hash -or
     $provenance.loopSha256 -ne (Get-FileHash -LiteralPath (Join-Path $repoRoot 'src\mihomo_dll\loop\guard.go')).Hash -or
+    $provenance.gatewaySha256 -ne (Get-FileHash -LiteralPath (Join-Path $repoRoot 'src\mihomo_dll\gateway.go')).Hash -or
     $provenance.routeSha256 -ne (Get-FileHash -LiteralPath (Join-Path $repoRoot 'src\mihomo_dll\stats\route.go')).Hash -or
     $provenance.builderSha256 -ne (Get-FileHash -LiteralPath (Join-Path $repoRoot 'tools\build_mihomo_dll.ps1')).Hash) {
-    throw "内核统计源码或编译脚本与构建记录不一致。$rebuildMessage"
+    throw "内核源码或编译脚本与构建记录不一致。$rebuildMessage"
 }
 if ($provenance.wrapperSha256 -ne $wrapperHash) {
     throw "mihomo.dll 构建记录中的 wrapperSha256 缺失或与当前 mihomo_dll.go 不一致。$rebuildMessage"

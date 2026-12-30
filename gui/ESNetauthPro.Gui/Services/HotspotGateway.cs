@@ -5,14 +5,15 @@ using Map = System.Collections.Generic.Dictionary<string, object>;
 namespace ESNetauthPro.Gui.Services;
 
 public sealed record GatewayOptions(bool Aggregate = true, bool UseProxy = false, bool StrictUdp = false,
-                                    string Node = "", bool Global = false);
+                                    string Node = "", bool Global = false, bool Legacy = false);
 public sealed record GatewayState(bool Enabled, bool Busy, bool Pending, string Status, string Detail,
                                   int Connections, long Upload, long Download);
 
 internal sealed record GatewayStats(int Connections, long Upload, long Download, string[] Nodes,
                                     long DirectBytes = 0, long ProxyBytes = 0, int Session = 0,
                                     string TunnelAddress = GatewayPlan.Address, long Blocked = 0, long LastBlocked = 0,
-                                    string RouteDetail = "");
+                                    string RouteDetail = "", IngressStats? Ingress = null);
+internal sealed record IngressStats(long Tcp, long Udp, long Dns, long Replies, long Dropped, int Devices);
 internal sealed record GatewayLink(string Name, int Weight);
 
 internal sealed record GatewayPlan(GatewayOptions Options, bool Pin, string Primary, GatewayLink[] Links, long Revision,
@@ -21,6 +22,8 @@ internal sealed record GatewayPlan(GatewayOptions Options, bool Pin, string Prim
     internal const string Device = "ESNetauth-Hotspot";
     internal const string Address = "198.19.254.1";
     public string TunnelAddress { get; init; } = Address;
+    // Set only after the parent has identified the active private adapter.
+    public HotspotNetwork? Ingress { get; init; }
     private static readonly string[] DomesticSuffixes = ["music.163.com","music.126.net",
         "cn","xn--fiqs8s","xn--55qx5d","xn--io0a7i"];
 
@@ -29,7 +32,7 @@ internal sealed record GatewayPlan(GatewayOptions Options, bool Pin, string Prim
         if (options.UseProxy && revision == 0)
             throw new InvalidOperationException("请先在订阅管理中导入节点或更新订阅。");
         // Compare effective options only. Desktop mode, TUN and disabled proxy settings must not restart sharing.
-        if (!options.UseProxy) options = new(options.Aggregate);
+        if (!options.UseProxy) options = new(options.Aggregate, Legacy: options.Legacy);
         bool pin = pc.PinProxy && options.UseProxy;
         bool ruleMode = options.UseProxy && !options.Global;
         bool domain = ruleMode && pc.CnDomain;
@@ -111,7 +114,7 @@ internal sealed record GatewayPlan(GatewayOptions Options, bool Pin, string Prim
             ["find-process-mode"]="off", ["profile"]=new Map {["store-selected"]=false},
             ["tun"]=new Map
             {
-                ["enable"]=true, ["device"]=Device, ["stack"]="gvisor", ["mtu"]=1500,
+                ["enable"]=Options.Legacy, ["device"]=Device, ["stack"]="gvisor", ["mtu"]=1500,
                 ["auto-route"]=false, ["auto-detect-interface"]=false, ["strict-route"]=false,
                 ["dns-mode"]="disabled", ["dns-hijack"]=new[]{"any:53","tcp://any:53"},
                 ["disable-icmp-forwarding"]=true
@@ -204,6 +207,14 @@ internal sealed class HotspotGateway(IHotspotPlatform platform, IHotspotSharing 
 {
     private HotspotNetwork? _network;
     private GatewayPlan? _plan;
+    private bool _ownsIngress;
+
+    private static void CheckExit(HotspotNetwork network, GatewayPlan plan)
+    {
+        if (plan.Links.Any(link=>string.Equals(link.Name,network.Name,StringComparison.OrdinalIgnoreCase)) ||
+            string.Equals(plan.Primary,network.Name,StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("移动热点自身不能作为上行网卡，请检查聚合线路和主网卡。");
+    }
     public bool OwnsSession { get; private set; }
     public GatewayState State { get; private set; } = new(false,false,false,"自动共享已关闭","",0,0,0);
     public string[] Nodes { get; private set; } = [];
@@ -221,7 +232,7 @@ internal sealed class HotspotGateway(IHotspotPlatform platform, IHotspotSharing 
         {
             if (_plan.Equivalent(plan)) { Refresh(plan); return; }
             Stop();
-            if (State.Pending) return;
+            if (State.Pending || State.Detail.Length>0) return;
         }
         string stage = "识别移动热点";
         try
@@ -230,12 +241,22 @@ internal sealed class HotspotGateway(IHotspotPlatform platform, IHotspotSharing 
             if (sharing.Pending) { InspectRecovery(); return; }
             var snapshot = platform.Inspect();
             _network = snapshot.Network ?? throw new InvalidOperationException(snapshot.Detail);
+            CheckExit(_network,plan);
             OwnsSession = true;
-            stage = "准备专用网卡和路由";
-            worker.Start(plan);
-            stage = "切换 Windows 共享源";
-            sharing.Attach(_network, worker.TunnelAddress);
-            if (!sharing.IsAttached(_network)) throw new InvalidOperationException("Windows 未确认热点共享源。");
+            _ownsIngress = !plan.Options.Legacy;
+            if (plan.Options.Legacy)
+            {
+                stage = "准备专用网卡和路由";
+                worker.Start(plan);
+                stage = "切换 Windows 共享源";
+                sharing.Attach(_network, worker.TunnelAddress);
+                if (!sharing.IsAttached(_network)) throw new InvalidOperationException("Windows 未确认热点共享源。");
+            }
+            else
+            {
+                stage = "网卡直收";
+                worker.Start(plan with { Ingress = _network });
+            }
             stage = "确认转发状态";
             _plan = plan;
             Present(worker.Read());
@@ -248,12 +269,14 @@ internal sealed class HotspotGateway(IHotspotPlatform platform, IHotspotSharing 
         if (_plan == null) return;
         try
         {
-            if (_network == null || !worker.Running || !sharing.IsAttached(_network))
+            if (_network == null || !worker.Running || (_plan.Options.Legacy
+                ? !sharing.IsAttached(_network) : platform.Inspect().Network != _network))
                 throw new InvalidOperationException("热点、专用内核或 Windows 共享状态已改变。");
+            CheckExit(_network,plan);
             if (!_plan.SameCore(plan)) { Apply(plan); return; }
             if (!_plan.Equivalent(plan))
             {
-                worker.UpdateLinks(plan);
+                worker.UpdateLinks(plan.Options.Legacy ? plan : plan with { Ingress = _network });
                 _plan = plan;
             }
             Present(worker.Read());
@@ -269,6 +292,16 @@ internal sealed class HotspotGateway(IHotspotPlatform platform, IHotspotSharing 
         string uplink = _plan!.Options.Aggregate ? $"聚合 {_plan.Links.Length} 条线路" : "主网卡";
         string mode = !_plan.Options.UseProxy ? "直连" :
             (_plan.Options.Global ? "全局代理" : "规则代理") + (_plan.Pin ? " · 节点固定主网卡" : "");
+        if (!_plan.Options.Legacy)
+        {
+            string status = stats.Download > 0 ? "已向热点设备回送数据" :
+                stats.Upload > 0 ? "已收到设备流量，等待回包" : "网卡直收已开启，等待设备流量";
+            string detail = $"网卡直收 · {uplink} · {mode} · {_network!.Address}";
+            if (stats.Ingress is { } counters)
+                detail += $" · {counters.Devices} 台设备";
+            State = new(true,false,false,status,detail,stats.Connections,stats.Upload,stats.Download);
+            return;
+        }
         State = new(true,false,false,observed ? "专用网卡已检测到流量" : "共享源已切换，等待设备流量",
             $"{uplink} · {mode} · {_network!.Address}" + (observed ? " · 未核验设备来源" : "。若手机上网后仍无流量，请停止共享并恢复原网络。"),
             stats.Connections,stats.Upload,stats.Download);
@@ -284,11 +317,20 @@ internal sealed class HotspotGateway(IHotspotPlatform platform, IHotspotSharing 
         _network = null;
         try
         {
-            if (sharing.Pending) sharing.Restore();
-            if (sharing.Pending) throw new InvalidOperationException("Windows 共享源尚未恢复。");
+            if (!_ownsIngress && (OwnsSession || recover))
+            {
+                if (sharing.Pending) sharing.Restore();
+                if (sharing.Pending) throw new InvalidOperationException("Windows 共享源尚未恢复。");
+            }
             worker.Stop();
-            OwnsSession = false;
+            OwnsSession = _ownsIngress = false;
+            if (sharing.Pending) { InspectRecovery(); return; }
             State = new(false,false,false,detail.Length == 0 ? "自动共享已关闭" : "自动共享已暂停",detail,0,0,0);
+        }
+        catch (IngressCleanupException ex)
+        {
+            OwnsSession = _ownsIngress = false;
+            State = new(false,false,sharing.Pending,"未确认热点驱动状态",ex.Message,0,0,0);
         }
         catch (Exception ex)
         {
