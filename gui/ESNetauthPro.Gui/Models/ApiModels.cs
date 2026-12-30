@@ -78,6 +78,10 @@ public sealed class ProxyStatusDto
 
     [JsonPropertyName("tun_now")]
     public bool TunNow { get; set; }
+    [JsonPropertyName("tun_health")]
+    public string TunHealth { get; set; } = "";
+    [JsonPropertyName("tun_generation")]
+    public int TunGeneration { get; set; }
 
     [JsonPropertyName("system_proxy")]
     public bool SystemProxy { get; set; }

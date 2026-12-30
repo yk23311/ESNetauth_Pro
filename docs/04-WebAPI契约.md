@@ -1,4 +1,4 @@
-# 本机 HTTP API 契约 · Windows 3.1.0-rc7
+# 本机 HTTP API 契约 · Windows 3.1.0-rc8
 
 桌面 GUI 客户端调用以下 `/api/*` 接口（旧版 `portal/` WebUI 已移除）。
 
@@ -157,7 +157,7 @@ Windows 保存账号密码时使用当前用户的 DPAPI，首次加载旧配置
 
 ```json
 {
-  "version": "3.1.0-rc7",
+  "version": "3.1.0-rc8",
   "active_revision": 4,
   "preferred_web_port": 8888,
   "listening_web_port": 53177,
@@ -244,13 +244,15 @@ Windows 保存账号密码时使用当前用户的 DPAPI，首次加载旧配置
 ### 请求与状态
 
 - `GET /api/proxy/status` 返回运行态、配置和 `bypass_processes`。订阅地址只显示 `subscription_configured` 和 `subscription_host`，兼容字段 `subscription_url` 始终为空。实际状态看 `mode_now`、`tun_now` 和 `system_proxy_now`，发出命令后应检查 `api_ready`。
-- `POST /api/proxy/tun` 和 `POST /api/proxy/system_proxy` 仅接收带布尔字段 `enabled` 的 JSON 对象。缺少字段、类型错误、空请求或解析失败均返回 400，保留当前状态。仅当代理内核就绪时才能启用。
+- `POST /api/proxy/tun` 和 `POST /api/proxy/system_proxy` 接收带布尔字段 `enabled` 的 JSON 对象。缺少字段、类型错误、空请求或解析失败均返回 400，保留当前状态。仅当代理内核就绪时才能启用。
 - 系统代理开启前先保存旧的 `ProxyEnable` 与 `ProxyServer`，区分原值为空和注册表项不存在。保留 Windows 原有例外列表。启动时若检测到上次未清理的快照，先恢复再尝试启动代理。若其他程序已经更改服务器地址，客户端保留外部修改。
 - `POST /api/proxy/settings` 接收 `{link_aggregation?: bool, network_proxy?: bool, pin_proxy?: bool, cn_domain?: bool, cn_ip?: bool, cn_aggregate?: bool, windows_direct?: bool, windows_update_aggregate?: bool, mode?: "rule"|"global"|"direct", bypass_processes?: string[]}`。
   - `pin_proxy` 省略时保留原值，默认 `false`，持久化在 `proxy.json`。开启后代理节点使用主网卡，禁用按网卡测速。`GET /api/proxy/status` 返回 `pin_proxy` 和 `waiting_for_primary`，后者表示电脑代理节点正在等待主网卡。直连仍可聚合。
   - `bypass_processes` 省略时保留现有列表；传入后经校验写回 `bypass_processes.txt`（传入 `[]` 可清空）。
   - 校验规则：必须是字符串数组，每项自动去除首尾空白、去空、按大小写不敏感去重；最多 64 项、每项最长 128 字符，禁止逗号 `,`、路径分隔符 `/` `\`、控制字符、以 `#` 开头以及纯通配项（如 `*`、`?`、`?*`）；非法输入返回 `400`。加载文件时遇到损坏或非法条目记录 `WARN` 日志并跳过。
   - 当 `network_proxy=true` 且代理内核运行中时，修改 `bypass_processes` 会重新生成 `proxy-mihomo.yaml` 并重启 mihomo 生效（重启失败自动回滚）。
+- `tun_health` 取值为 `off`、`checking`、`healthy`、`offline`、`unknown`、`degraded`、`recovering` 或 `failed`。仅确认本机 TUN 健康时 `tun_now=true`。读取状态不会触发恢复或联网探测。
+- 首次安装驱动前记下当前 TUN 的正整数 `tun_generation`。安装成功后仅当有有效代次时向 `POST /api/proxy/tun` 提交 `{"enabled":true,"rebind":代次}` 以请求复核重绑。代次失效、TUN 已关闭或同代请求已登记时忽略，不会凭通知重新启用 TUN。
 - 热点共享由 GUI 的显式开关控制。Windows 单独开启的热点继续由系统转发。客户端只使用网卡直收，缺少驱动时提示从官方下载安装。没有新增 HTTP 接口。`tun_now` 只代表电脑 TUN。
 - 热点的代理、节点、UDP 策略、分流模式及聚合偏好单独保存，默认不启动。规则模式读取 `cn_domain`、`cn_ip`、`cn_aggregate`。热点全局模式跳过国内分流。移动热点与 TUN 网卡不参与认证或出口聚合。
 - 规则生成顺序与生效边界：

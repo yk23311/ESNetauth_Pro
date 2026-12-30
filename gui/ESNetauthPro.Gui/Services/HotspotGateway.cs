@@ -213,21 +213,45 @@ internal sealed class HotspotGateway(IHotspotPlatform platform, IHotspotSharing 
             State = new(false,false,true,"旧版共享尚未恢复","请先恢复 Windows 共享源。",0,0,0);
     }
 
-    public void Apply(GatewayPlan plan)
+    public void RefreshCurrent()
     {
+        if (_plan != null) Refresh(_plan);
+    }
+
+    // Only a user edit can roll back. Never retry a failed cleanup, an
+    // automatic refresh, or a lease that changed while the worker stopped.
+    public bool ApplyEdit(GatewayPlan plan, CancellationToken ct)
+    {
+        var old = _plan;
+        bool canRestore = TryApply(plan);
+        if (State.Enabled) return true;
+        if (old == null || !canRestore || ct.IsCancellationRequested) return false;
+        var error = State.Detail;
+        Apply(old);
+        if (State.Enabled)
+            State = State with { Status = "未能切换出口，已恢复原设置", Detail = State.Detail + " · " + error };
+        return false;
+    }
+
+    public void Apply(GatewayPlan plan) => TryApply(plan);
+
+    // True only when starting the replacement failed cleanly and rollback is safe.
+    private bool TryApply(GatewayPlan plan)
+    {
+        bool starting = false;
         var previous = _network;
         if (_plan != null)
         {
-            if (_plan.Equivalent(plan)) { Refresh(plan); return; }
+            if (_plan.Equivalent(plan)) { Refresh(plan); return false; }
             Stop();
-            if (State.Pending || State.Detail.Length>0) return;
+            if (State.Pending || State.Detail.Length>0) return false;
         }
         string stage = "识别移动热点";
         try
         {
             LastStats = null;
             if (OwnsSession) throw new InvalidOperationException("上一次热点转发尚未停止。");
-            if (sharing.Pending) { InspectRecovery(); return; }
+            if (sharing.Pending) { InspectRecovery(); return false; }
             var snapshot = platform.Inspect();
             _network = snapshot.Network ?? throw new InvalidOperationException(snapshot.Detail);
             if (previous != null && _network != previous)
@@ -235,14 +259,20 @@ internal sealed class HotspotGateway(IHotspotPlatform platform, IHotspotSharing 
             CheckExit(_network,plan);
             stage = "启动热点转发";
             OwnsSession = true;
+            starting = true;
             worker.Start(plan with { Ingress = _network });
+            starting = false;
             stage = "确认转发状态";
             if (!worker.Running || platform.Inspect().Network != _network)
                 throw new InvalidOperationException("移动热点已关闭或网卡已变化。");
             _plan = plan;
             Present(worker.Read());
+            return false;
         }
-        catch (Exception ex) { Stop($"{stage} · {Explain(ex)}"); }
+        catch (Exception ex)
+        {
+            return StopCore($"{stage} · {Explain(ex)}", false) && starting && ex is not IngressCleanupException;
+        }
     }
 
     public void Refresh(GatewayPlan plan)
@@ -282,7 +312,9 @@ internal sealed class HotspotGateway(IHotspotPlatform platform, IHotspotSharing 
     public void Fail(Exception error) => Stop(Explain(error));
     private static string Explain(Exception ex) => ex is InvalidOperationException ? ex.Message : "热点转发服务不可用，请检查移动热点与系统权限。";
 
-    public void Stop(string detail = "", bool recover = false)
+    public void Stop(string detail = "", bool recover = false) => StopCore(detail, recover);
+
+    private bool StopCore(string detail, bool recover)
     {
         _plan = null;
         _network = null;
@@ -298,8 +330,9 @@ internal sealed class HotspotGateway(IHotspotPlatform platform, IHotspotSharing 
                 // Only a separate, explicit recovery action may touch a previous version's journal.
                 sharing.Restore();
             }
-            if (sharing.Pending) { InspectRecovery(); return; }
+            if (sharing.Pending) { InspectRecovery(); return false; }
             State = new(false,false,false,detail.Length == 0 ? "热点共享已关闭" : "热点共享已暂停",detail,0,0,0);
+            return true;
         }
         catch (IngressCleanupException ex)
         {
@@ -310,5 +343,6 @@ internal sealed class HotspotGateway(IHotspotPlatform platform, IHotspotSharing 
         {
             State = new(false,false,true,"尚未完成恢复，请重试",Explain(ex),0,0,0);
         }
+        return false;
     }
 }

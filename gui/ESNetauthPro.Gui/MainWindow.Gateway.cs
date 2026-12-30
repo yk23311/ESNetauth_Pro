@@ -16,6 +16,22 @@ public partial class MainWindow
     private int _gatewayEpoch;
     private LinksSnapshot? _gatewayLinks;
     private ProxyStatusDto? _gatewayProxy;
+    private readonly Queue<string> _gatewayEvents = new();
+    private string? _lastTopology;
+
+    private void RecordGateway(string message)
+    {
+        if (_gatewayEvents.Count >= 8) _gatewayEvents.Dequeue();
+        _gatewayEvents.Enqueue($"{DateTime.Now:HH:mm:ss}  {message}");
+    }
+
+    private async Task<HotspotInputs> ReadInputsAsync(CancellationToken ct)
+    {
+        var links = _api.GetLinksAsync(ct);
+        var status = _api.GetProxyStatusAsync(ct);
+        await Task.WhenAll(links, status).ConfigureAwait(false);
+        return new(links.Result, status.Result);
+    }
 
     private static GatewayPlan Plan(LinksSnapshot? links, ProxyStatusDto? proxy, GatewayOptions options)
     {
@@ -51,6 +67,7 @@ public partial class MainWindow
             !l.Name.Equals(GatewayPlan.Device,StringComparison.OrdinalIgnoreCase) &&
             !l.Name.Equals(WindowsHotspotPlatform.TunName,StringComparison.OrdinalIgnoreCase)) ?? 0;
         var report = HotspotDiagnostics.Describe(snapshot, _gateway.State, _gateway.LastStats, usable);
+        if (_gatewayEvents.Count > 0) report += "\n最近事件\n" + string.Join("\n", _gatewayEvents);
         ProxyPage.SetHotspotDiagnostic(report, false, snapshot.Network != null);
     }
 
@@ -80,34 +97,60 @@ public partial class MainWindow
         });
         try
         {
+            var readiness = new HotspotReadiness(ReadInputsAsync, _api.NotifyDriverRebindAsync);
+            var links = _gatewayLinks;
+            var proxy = _gatewayProxy;
             if (!editing)
             {
-                // Check the chosen route and node provider before prompting to install.
-                _ = Plan(_gatewayLinks, _gatewayProxy, options);
-                if (!await EnsureHotspotDriverAsync(request.Token))
+                var before = await ReadInputsAsync(request.Token);
+                _ = Plan(before.Links, before.Proxy, options);
+                int generation = before.Proxy.TunGeneration;
+                var driver = await EnsureHotspotDriverAsync(request.Token);
+                if (driver.Outcome != DriverOutcome.Ready)
                 {
                     if (epoch == _gatewayEpoch) PresentGateway();
                     return;
                 }
                 if (epoch != _gatewayEpoch || _isExiting || request.IsCancellationRequested) return;
-                ProxyPage.SetGatewayState(_gateway.State with { Busy = true, Status = "正在开启热点共享…", Detail = "" });
+                RecordGateway(driver.InstalledNow ? "驱动安装完成，等待网络恢复" : "驱动已安装，复核上行");
+                ProxyPage.SetGatewayState(_gateway.State with { Busy = true, Status = "正在确认电脑网络状态…",
+                    Detail = driver.InstalledNow ? "等待网卡重新绑定和电脑 TUN 自检完成。" : "正在检查可用上行和电脑代理。" });
+                (links, proxy) = await readiness.WaitAsync(driver.InstalledNow ? generation : 0,
+                    driver.InstalledNow ? 3 : 1, request.Token);
+                await Task.Run(HotspotNdis.CheckAvailable, request.Token);
+                if (epoch != _gatewayEpoch || _isExiting || request.IsCancellationRequested) return;
+                ProxyPage.SetGatewayState(_gateway.State with { Busy = true, Status = "正在开启热点共享…",
+                    Detail = "移动热点就绪后将再次检查电脑出口。" });
             }
-            var links = _gatewayLinks;
-            var proxy = _gatewayProxy;
+            async Task<GatewayPlan> Recheck(CancellationToken ct)
+            {
+                var fresh = await readiness.WaitAsync(0, 3, ct).ConfigureAwait(false);
+                return Plan(fresh.Links, fresh.Proxy, options);
+            }
+            bool applied = false;
             await Task.Run(async () =>
             {
                 await _gatewayGate.WaitAsync(request.Token);
                 try
                 {
                     if (epoch != Volatile.Read(ref _gatewayEpoch) || editing != _gateway.State.Enabled) return;
-                    await _gateway.ApplyAsync(Plan(links, proxy, options), links!, request.Token);
+                    applied = await _gateway.ApplyAsync(Plan(links, proxy, options), links!, request.Token,
+                        editing ? null : Recheck);
                 }
                 finally { _gatewayGate.Release(); }
             });
             if (epoch != _gatewayEpoch || _isExiting) return;
-            _activeGateway = _gateway.State.Enabled ? options : null;
+            if (!_gateway.State.Enabled) _activeGateway = null;
+            if (applied && _gateway.State.Enabled)
+            {
+                _activeGateway = options;
+                var saved = ProxyPage.CurrentGatewayOptions;
+                ProxyPage.CommitGatewayOptions(saved);
+                SaveGatewayOptions(saved);
+                RecordGateway("共享已生效 · " + (!options.UseProxy ? "直连" : options.Global ? "全局代理" : "规则代理"));
+            }
+            else RecordGateway(editing ? "热点出口变更未生效" : "热点启动未完成");
             PresentGateway();
-            if (_activeGateway != null) SaveGatewayOptions(ProxyPage.CurrentGatewayOptions);
         }
         catch (OperationCanceledException) when (request.IsCancellationRequested)
         {
@@ -116,8 +159,11 @@ public partial class MainWindow
         catch (Exception ex)
         {
             if (epoch == _gatewayEpoch && !_isExiting)
+            {
+                RecordGateway("热点设置检查未通过");
                 ProxyPage.SetGatewayState(_gateway.State with { Status = "未能应用热点设置",
                     Detail = ex is InvalidOperationException ? ex.Message : "请检查当前热点和代理配置。" });
+            }
         }
         finally { _changingGateway = false; _gatewayRequest = null; }
     }
@@ -134,6 +180,14 @@ public partial class MainWindow
 
     private void TrackGateway(LinksSnapshot? links,ProxyStatusDto? proxy)
     {
+        if (_changingGateway || _activeGateway != null)
+        {
+            string? topology = links == null ? null : HotspotReadiness.Topology(links);
+            if (topology != _lastTopology) RecordGateway(topology == null ? "等待电脑网络状态" : "已更新上行网卡状态");
+            if (proxy != null && proxy.TunHealth != _gatewayProxy?.TunHealth)
+                RecordGateway("电脑 TUN · " + Views.ProxyView.DescribeTun(proxy));
+            _lastTopology = topology;
+        }
         _gatewayLinks=links;
         _gatewayProxy=proxy;
         if (!_changingGateway && !_checkingGateway && !_isExiting && _activeGateway is { } options)
@@ -152,12 +206,17 @@ public partial class MainWindow
                 try
                 {
                     if (epoch != Volatile.Read(ref _gatewayEpoch)) return;
-                    await _gateway.RefreshAsync(() => Plan(links, proxy, options));
+                    await _gateway.RefreshAsync(links == null || proxy == null || links.Pending
+                        ? null : () => Plan(links, proxy, options));
                 }
                 finally { _gatewayGate.Release(); }
             });
             if (epoch!=_gatewayEpoch || _isExiting) return;
-            if (!_gateway.State.Enabled) _activeGateway=null;
+            if (!_gateway.State.Enabled)
+            {
+                RecordGateway("热点转发已停止");
+                _activeGateway=null;
+            }
             PresentGateway();
         }
         finally { _checkingGateway=false; }
@@ -195,8 +254,12 @@ public partial class MainWindow
 
     private async Task ObserveGatewayStopAsync(Task<bool> stop, int epoch)
     {
-        await stop;
-        if (epoch == _gatewayEpoch) PresentGateway();
+        bool stopped = await stop;
+        if (epoch == _gatewayEpoch)
+        {
+            RecordGateway(stopped ? "已关闭热点转发" : "未能确认热点转发已关闭");
+            PresentGateway();
+        }
     }
 
     private async Task<bool> WaitForGatewayStopAsync()

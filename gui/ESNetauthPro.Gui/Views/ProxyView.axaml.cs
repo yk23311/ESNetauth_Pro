@@ -43,6 +43,9 @@ public partial class ProxyView : UserControl
     private GatewayState _gateway = new(false, false, false, "热点共享已关闭", "", 0, 0, 0);
     private bool _syncingGateway;
     private bool _sendingGateway;
+    private bool _editingGateway;
+    private GatewayOptions _appliedGateway = new();
+    private string? _gatewayEditError;
     private bool _hostAvailable = true;
     private bool _allowRecovery;
     private string[] _gatewayNodes = [];
@@ -148,16 +151,36 @@ public partial class ProxyView : UserControl
     {
         if (state.Busy && !_diagnosticBusy) HotspotDiagnosisPanel.IsVisible = false;
         _gateway = state;
+        var rejected = _editingGateway && !state.Busy;
+        if (!state.Enabled) _gatewayEditError = null;
+        else if (rejected) _gatewayEditError = state.Detail;
         UpdateLoopHeading();
         GatewayStatus.Text = state.Status;
-        GatewayStatus.Classes.Set("good", state.Enabled && !state.Busy);
-        GatewayStatus.Classes.Set("warning", state.Busy || (!state.Enabled && (state.Pending || state.Detail.Length > 0)));
+        GatewayStatus.Classes.Set("good", state.Enabled && !state.Busy && !rejected);
+        GatewayStatus.Classes.Set("warning", rejected || state.Busy || (!state.Enabled && (state.Pending || state.Detail.Length > 0)));
         GatewayDetail.Text = state.Detail;
         GatewayDevices.Text = state.Enabled ? state.Devices.ToString() : "—";
         GatewayConnections.Text = state.Enabled ? state.Connections.ToString() : "—";
         GatewayUpload.Text = state.Enabled ? FormatBytes(state.Upload) : "—";
         GatewayDownload.Text = state.Enabled ? FormatBytes(state.Download) : "—";
-        UpdateSharingControls();
+        if (rejected && !_sendingGateway) RestoreGatewayOptions();
+        else UpdateSharingControls();
+    }
+
+    // Only the host knows if the worker accepted the new policy. Keep the full
+    // selection here, including hidden node and UDP choices when proxy is off.
+    public void CommitGatewayOptions(GatewayOptions options)
+    {
+        _appliedGateway = options;
+        _gatewayEditError = null;
+        _editingGateway = false;
+    }
+
+    private void RestoreGatewayOptions()
+    {
+        if (!_editingGateway || _gateway.Busy) return;
+        _editingGateway = false;
+        LoadGatewayOptions(_appliedGateway);
     }
 
     // Loading the outlet policy must never start sharing. Keep the proxy draft
@@ -212,17 +235,35 @@ public partial class ProxyView : UserControl
     private void OnGatewaySelectionChanged(object? sender, SelectionChangedEventArgs e)
     {
         if (!_isInitialized || _syncingGateway) return;
+        if (sender is ComboBox { SelectedIndex: < 0 }) return;
         if (sender == ComboGatewayNode && ComboGatewayNode.SelectedItem is string selected)
         {
             _gatewayNode = ComboGatewayNode.SelectedIndex == 0 ? "" : selected;
             ToolTip.SetTip(ComboGatewayNode, selected);
         }
-        UpdateSharingControls();
+        OnGatewayOptionChanged(sender, e);
     }
 
     private void OnGatewayOptionChanged(object? sender, RoutedEventArgs e)
     {
-        if (_isInitialized && !_syncingGateway) UpdateSharingControls();
+        if (!_isInitialized || _syncingGateway || _appCt.IsCancellationRequested) return;
+        UpdateSharingControls();
+        if (!_gateway.Enabled || !GatewayOptionsPanel.IsEnabled || _sendingGateway ||
+            (ToggleGatewayProxy.IsChecked == true && ComboGatewayNode.SelectedIndex < 0)) return;
+
+        var options = EffectiveOptions(CurrentGatewayOptions);
+        if (options == EffectiveOptions(_appliedGateway)) return;
+        _editingGateway = true;
+        _sendingGateway = true;
+        try { GatewayRequested?.Invoke(options); }
+        finally
+        {
+            _sendingGateway = false;
+            // A rejected request may return synchronously inside IsCheckedChanged.
+            // Let Avalonia finish moving the switch before restoring its position.
+            if (_editingGateway && !_gateway.Busy)
+                Avalonia.Threading.Dispatcher.UIThread.Post(RestoreGatewayOptions);
+        }
     }
 
     private void UpdateSharingControls()
@@ -234,14 +275,14 @@ public partial class ProxyView : UserControl
             finally { _syncingGateway = false; }
         }
 
-        var busy = _gateway.Busy || _diagnosticBusy;
+        var busy = _gateway.Busy || _diagnosticBusy || _editingGateway;
         var restore = !_gateway.Enabled && _gateway.Pending;
         // Keep recovery for unfinished sessions from earlier releases.
         var recoveryOnly = !_hostAvailable && _allowRecovery && (restore || _gateway.Busy);
         if (recoveryOnly && !Page4.IsVisible) SelectPage(4);
         IsEnabled = _hostAvailable || recoveryOnly;
         var useProxy = ToggleGatewayProxy.IsChecked == true;
-        var missingNode = useProxy && ComboGatewayNode.SelectedIndex < 0;
+        var missingNode = (useProxy || _gateway.Enabled) && ComboGatewayNode.SelectedIndex < 0;
         var canSubmit = _hostAvailable && !busy && !restore && !missingNode;
         ToggleGateway.IsEnabled = _gateway.Enabled ? _hostAvailable && !busy : canSubmit;
         GatewayHint.Text = _gateway.Enabled
@@ -256,16 +297,25 @@ public partial class ProxyView : UserControl
         BtnRetryGateway.IsEnabled = canSubmit;
         BtnRestoreGateway.IsVisible = restore;
         BtnRestoreGateway.IsEnabled = !busy;
-        BtnApplyGateway.IsVisible = _gateway.Enabled;
-        BtnApplyGateway.IsEnabled = canSubmit;
         GatewayOptionsPanel.IsEnabled = _hostAvailable && !busy && !restore;
-        GatewayPolicyHint.Text = _gateway.Enabled
-            ? "修改后点「应用」，热点可能短暂重连。"
-            : "独立于电脑的聚合和代理开关。";
-        GatewayProxyOptions.IsVisible = useProxy;
+        // A removed subscription node must not leave a direct session showing
+        // an enabled proxy. Allow choosing a replacement or turning proxy off.
+        ToggleGatewayProxy.IsEnabled = useProxy || !missingNode;
+        ToggleGatewayAggregate.IsEnabled = !_gateway.Enabled || !useProxy || !missingNode;
+        ComboGatewayMode.IsEnabled = ComboGatewayUdp.IsEnabled = !_gateway.Enabled || !missingNode;
+        var mode = !_appliedGateway.UseProxy ? "直连" : _appliedGateway.Global ? "全局代理" : "规则代理";
+        // Regular counter refreshes replace the status row. Keep the reason for
+        // rejecting a policy visible until the next success or session end.
+        GatewayPolicyHint.Classes.Set("warning", _gatewayEditError != null && !_editingGateway);
+        GatewayPolicyHint.Text = !_gateway.Enabled ? "独立于电脑的聚合和代理开关。"
+            : _editingGateway ? "正在更新热点出口…"
+            : _gatewayEditError != null ? $"上次修改未生效，仍为{mode}。" + (_gatewayEditError == _gateway.Detail ? "" : _gatewayEditError)
+            : missingNode && useProxy ? $"当前为{mode}，请重新选择节点。"
+            : $"当前为{mode}，修改后立即生效，热点可能短暂重连。";
+        GatewayProxyOptions.IsVisible = useProxy || missingNode;
         GatewayNodeWarning.IsVisible = missingNode || (useProxy && _gatewayNodes.Length == 0);
         GatewayNodeWarningText.Text = missingNode
-            ? "原节点已不在列表中，请重新选择。"
+            ? useProxy ? "原节点已不在列表中，请重新选择。" : "原节点已移除。如需开启热点代理，请先选择节点。"
             : _gatewayNode.Length == 0
                 ? "开启时将从已导入的订阅中自动选择节点。"
                 : "开启时将从已导入的订阅中核对所选节点。";
@@ -279,11 +329,8 @@ public partial class ProxyView : UserControl
         GatewayUdpHint.Text = modeHint + udpHint;
     }
 
-    private GatewayOptions ReadGatewayOptions()
-    {
-        var options = CurrentGatewayOptions;
-        return options.UseProxy ? options : new GatewayOptions(Aggregate: options.Aggregate);
-    }
+    private static GatewayOptions EffectiveOptions(GatewayOptions options) =>
+        options.UseProxy ? options : new GatewayOptions(Aggregate: options.Aggregate);
 
     private void OnGatewayChanged(object? sender, RoutedEventArgs e)
     {
@@ -295,19 +342,13 @@ public partial class ProxyView : UserControl
         try
         {
             if (enable != _gateway.Enabled && ToggleGateway.IsEnabled)
-                GatewayRequested?.Invoke(enable ? ReadGatewayOptions() : null);
+                GatewayRequested?.Invoke(enable ? EffectiveOptions(CurrentGatewayOptions) : null);
         }
         finally
         {
             _sendingGateway = false;
             Avalonia.Threading.Dispatcher.UIThread.Post(UpdateSharingControls);
         }
-    }
-
-    private void OnApplyGateway(object? sender, RoutedEventArgs e)
-    {
-        if (!_appCt.IsCancellationRequested && _gateway.Enabled && BtnApplyGateway.IsEnabled)
-            GatewayRequested?.Invoke(ReadGatewayOptions());
     }
 
     private void OnRestoreGateway(object? sender, RoutedEventArgs e)
@@ -333,6 +374,22 @@ public partial class ProxyView : UserControl
         UpdateNodesHintText();
         if (_canUseProxyNodes && _refreshNodesRequested is not null)
             _ = _refreshNodesRequested();
+    }
+
+    internal static string DescribeTun(ProxyStatusDto status)
+    {
+        if (!status.Tun) return status.TunNow ? "仍在运行，待关闭" : "已关闭";
+        return status.TunHealth switch
+        {
+            "healthy" => "虚拟网卡和路由正常",
+            "checking" => "正在检测虚拟网卡和路由",
+            "offline" => "上游网络未就绪",
+            "degraded" => "虚拟网卡或路由异常，正在复查",
+            "recovering" => "正在恢复虚拟网卡和路由",
+            "failed" => "自动恢复失败，请检查代理内核日志",
+            "off" => "待开启",
+            _ => status.TunNow ? "已启用，运行状态未确认" : "已请求开启，运行状态未确认"
+        };
     }
 
     public void UpdateProxyStatus(ProxyStatusDto status)
@@ -369,8 +426,15 @@ public partial class ProxyView : UserControl
             static string Describe(bool requested, bool actual)
                 => requested == actual ? (actual ? "已开启" : "已关闭")
                     : requested ? "待开启" : "仍在运行，待关闭";
+            var tun = DescribeTun(status);
+            TunAdminHint.Text = status.Tun || status.TunNow
+                ? tun + (status.Elevated ? "" : " · 需要管理员权限")
+                : status.Elevated ? "通过虚拟网卡转发流量" : "需要管理员权限";
+            TunAdminHint.Classes.Set("good", status.Tun && status.TunHealth == "healthy");
+            TunAdminHint.Classes.Set("warning", status.Tun && status.TunHealth is "degraded" or "recovering");
+            TunAdminHint.Classes.Set("problem", status.Tun && status.TunHealth == "failed");
             EffectiveSettingsText.Text =
-                $"系统代理{Describe(status.SystemProxy, status.SystemProxyNow)} · TUN {Describe(status.Tun, status.TunNow)}" +
+                $"系统代理{Describe(status.SystemProxy, status.SystemProxyNow)} · TUN {tun}" +
                 (string.Equals(status.Mode, status.ModeNow, StringComparison.OrdinalIgnoreCase)
                     ? "" : $" · 分流模式 {status.Mode} 待生效");
 
@@ -433,7 +497,6 @@ public partial class ProxyView : UserControl
         ApiReadyText.IsVisible = status.Running;
         ApiReadyText.Classes.Set("good", status.ApiReady);
         SystemHint.Text = _canApplyProxy ? "将系统代理指向本机代理端口" : "需先开启网络代理或链路聚合";
-        TunAdminHint.Text = status.Elevated ? "通过虚拟网卡转发流量" : "需要管理员权限";
         if (_waitingForPrimary)
         {
             NodeTitle.Text = "代理节点已暂停";

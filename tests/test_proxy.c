@@ -77,6 +77,7 @@ static bool mock_adapters(na_adapter_visitor visit, void* ctx)
 static int running;
 static unsigned starts, stops, provider_puts;
 static uint64_t generation;
+static bool links_busy;
 static uint64_t mock_generation(const na_web_t* app) { (void)app; return generation; }
 static size_t links_online;
 static unsigned weights[3] = {30, 10, 20};
@@ -183,6 +184,7 @@ static BOOL mock_read(char* out, DWORD cap, DWORD* n)
 #define na_links_routes mock_routes
 #define na_links_primary mock_primary
 #define na_links_generation mock_generation
+#define na_links_busy(app) ((void)(app), links_busy)
 #define na_links_portals mock_portals
 #define WinHttpOpen(...) ((HINTERNET)(uintptr_t)1)
 #define WinHttpSetTimeouts(s, a, b, c, d) ((void)(s), (void)(a), TRUE)
@@ -195,7 +197,21 @@ static BOOL mock_read(char* out, DWORD cap, DWORD* n)
 #define WinHttpReadData(s, out, cap, n) mock_read(out, cap, n)
 #define WinHttpCloseHandle(s) ((void)(s))
 #define GetTickCount64 mock_ticks
+#define NA_TUN_PROBE_FAKE 1
+#define OpenProcessToken(proc, access, token) ((*(token) = CreateEventW(NULL, FALSE, FALSE, NULL)) != NULL)
+#define GetTokenInformation(token, type, data, size, n) ((void)(n), (data)->TokenIsElevated = 1, TRUE)
 #include "../src/apps/websrv/proxy.c"
+#include "tun_health_cases.h"
+
+static enum na_tun_health probe_result;
+static uint64_t probe_stamp;
+static unsigned probe_calls;
+static enum na_tun_health na_tun_probe(uint64_t* stamp)
+{
+    ++probe_calls;
+    *stamp = probe_stamp;
+    return probe_result;
+}
 
 static void verify_file(const char* path, const char* expected)
 {
@@ -474,7 +490,7 @@ static void check_input(struct na_proxy* p)
                                      .body = invalid[i], .body_len = strlen(invalid[i])};
         na_http_reply_t res = {0};
         bool enabled = true;
-        CHECK(!read_enabled(&req, &res, &enabled));
+        CHECK(!read_enabled(&req, &res, &enabled, NULL));
         CHECK(res.status == 400 && enabled);
         free(res.body);
     }
@@ -697,6 +713,7 @@ static void post_proxy(na_web_t* app, const char* path, const char* body, unsign
         .content_type = "application/json", .body = body, .body_len = strlen(body)};
     na_http_reply_t res = {0};
     if (!strcmp(path, "/api/proxy/settings")) na_proxy_api_settings(&req, &res, app);
+    else if (!strcmp(path, "/api/proxy/tun")) na_proxy_api_tun(&req, &res, app);
     else na_proxy_api_delay(&req, &res, app);
     CHECK(res.status == expected);
     free(res.body);
@@ -1107,8 +1124,158 @@ static void check_cn_routing(struct na_proxy* p)
     app->links = NULL;
 }
 
+/* All observations, including elevation, IP Helper and the DLL, are synthetic. */
+static long check_tun_status(struct na_proxy* p, const char* expected)
+{
+    const unsigned before = probe_calls;
+    char* status = status_json(p);
+    na_json_t* j = na_json_parse(status, NULL, 0);
+    const char* state = body_string(j, "tun_health");
+    long epoch = -1;
+    CHECK(state && !strcmp(state, expected));
+    CHECK(na_json_int(na_json_get(j, "tun_generation"), &epoch));
+    bool live = !strcmp(expected, "healthy");
+    CHECK(na_json_bool(na_json_get(j, "tun_now"), !live) == live);
+    CHECK(probe_calls == before); /* UI polling never drives recovery. */
+    na_json_free(j);
+    free(status);
+    return epoch;
+}
+
+static void sample_tun(na_web_t* app, enum na_tun_health sample, unsigned count)
+{
+    probe_result = sample;
+    while (count--) tick_after(app, 2100);
+}
+
+static void check_tun_watchdog(struct na_proxy* p)
+{
+    const char* tun = "/api/proxy/tun";
+    const char* settings = "/api/proxy/settings";
+    na_web_t* app = p->app;
+    app->links = (struct na_links*)(uintptr_t)1;
+    primary_name = "Ethernet 3";
+    links_online = 2;
+    ++generation;
+    post_proxy(app, settings, "{\"network_proxy\":true,\"pin_proxy\":false,\"link_aggregation\":true}", 200);
+    sample_tun(app, NA_TUN_MISSING, 3);
+    CHECK(!probe_calls && p->api_ready && check_tun_status(p, "off") == 0);
+    post_proxy(app, tun, "{\"enabled\":true}", 200);
+    long epoch = check_tun_status(p, "checking");
+    CHECK(epoch > 0);
+    unsigned before = starts;
+    probe_stamp = 41;
+    sample_tun(app, NA_TUN_OK, 1);
+    CHECK(check_tun_status(p, "healthy") == epoch && probe_calls == 1);
+    tick_after(app, 50);
+    CHECK(probe_calls == 1);
+
+    sample_tun(app, NA_TUN_MISSING, 2);
+    check_tun_status(p, "degraded");
+    sample_tun(app, NA_TUN_UNKNOWN, 5);
+    check_tun_status(p, "unknown");
+    sample_tun(app, NA_TUN_OFFLINE, 5);
+    check_tun_status(p, "offline");
+    sample_tun(app, NA_TUN_OK, 2);
+    check_tun_status(p, "healthy");
+    CHECK(starts == before);
+
+    /* Driver reinstall may keep the same LUID and restore all route rows. */
+    char notify[100];
+    snprintf(notify, sizeof notify, "{\"enabled\":true,\"rebind\":%ld}", epoch);
+    post_proxy(app, tun, "{\"enabled\":true,\"rebind\":true}", 400);
+    post_proxy(app, tun, "{\"enabled\":false,\"rebind\":1}", 400);
+    post_proxy(app, tun, notify, 200);
+    check_tun_status(p, "degraded");
+    sample_tun(app, NA_TUN_OFFLINE, 3);
+    sample_tun(app, NA_TUN_OK, 2);
+    post_proxy(app, tun, notify, 200);
+    CHECK(starts == before);
+    sample_tun(app, NA_TUN_OK, 1);
+    ++before;
+    CHECK(starts == before && p->want_tun && p->network_proxy && p->link_aggregation && !p->pin_proxy);
+    check_tun_status(p, "recovering");
+    sample_tun(app, NA_TUN_OK, 1);
+    CHECK(check_tun_status(p, "healthy") != epoch);
+    post_proxy(app, tun, notify, 200);
+    sample_tun(app, NA_TUN_OK, 3);
+    CHECK(starts == before);
+
+    /* A stable new TUN identity also invalidates the old core's binding. */
+    ++probe_stamp;
+    sample_tun(app, NA_TUN_OK, 3);
+    check_tun_status(p, "degraded");
+    CHECK(starts == before); /* still cooling down */
+    sample_tun(app, NA_TUN_OK, 4);
+    ++before;
+    CHECK(starts == before);
+    sample_tun(app, NA_TUN_MISSING, 15);
+    CHECK(starts == before);
+    check_tun_status(p, "failed");
+    sample_tun(app, NA_TUN_OK, 32); /* sustained recovery re-arms the budget */
+    check_tun_status(p, "healthy");
+
+    app->session_reinit_pending = true;
+    sample_tun(app, NA_TUN_MISSING, 4);
+    app->session_reinit_pending = false;
+    app->shutdown_state = NA_SHUTDOWN_RUNNING;
+    sample_tun(app, NA_TUN_MISSING, 4);
+    app->shutdown_state = NA_SHUTDOWN_NONE;
+    g_worker_busy = 1;
+    sample_tun(app, NA_TUN_MISSING, 4);
+    g_worker_busy = 0;
+    links_busy = true;
+    sample_tun(app, NA_TUN_MISSING, 4);
+    links_busy = false;
+    sample_tun(app, NA_TUN_MISSING, 2);
+    CHECK(starts == before);
+    char* saved = read_generated(p->settings_path);
+    fail_starts = 1;
+    sample_tun(app, NA_TUN_MISSING, 1);
+    ++before;
+    CHECK(starts == before && !p->running && p->want_tun && p->network_proxy && p->link_aggregation);
+    check_tun_status(p, "failed");
+    verify_file(p->settings_path, saved);
+    free(saved);
+    sample_tun(app, NA_TUN_OFFLINE, 15);
+    links_online = 0;
+    ++generation;
+    sample_tun(app, NA_TUN_MISSING, 4);
+    check_tun_status(p, "offline");
+    CHECK(starts == before);
+    links_online = 2;
+    ++generation;
+    sample_tun(app, NA_TUN_MISSING, 3);
+    ++before;
+    CHECK(starts == before);
+    sample_tun(app, NA_TUN_OK, 32);
+    check_tun_status(p, "healthy");
+
+    /* A DLL exit during hotplug must not erase settings, bypass the budget
+     * or start another instance while an apparently live TUN is present. */
+    running = 0;
+    sample_tun(app, NA_TUN_OK, 5);
+    CHECK(!p->running && starts == before && p->network_proxy && p->want_tun);
+    check_tun_status(p, "unknown");
+    sample_tun(app, NA_TUN_MISSING, 3);
+    ++before;
+    CHECK(starts == before);
+    sample_tun(app, NA_TUN_OK, 2);
+    check_tun_status(p, "healthy");
+
+    post_proxy(app, tun, "{\"enabled\":false}", 200);
+    post_proxy(app, tun, notify, 200);
+    before = starts;
+    sample_tun(app, NA_TUN_MISSING, 10);
+    CHECK(!p->want_tun && starts == before && check_tun_status(p, "off") == 0);
+    post_proxy(app, settings, "{\"network_proxy\":false,\"link_aggregation\":false}", 200);
+    CHECK(na_pf_file_delete(p->routes_path));
+    app->links = NULL;
+}
+
 int main(void)
 {
+    test_tun_health_cases();
     char dir[128], path[160];
     snprintf(dir, sizeof dir, "proxy-regression-%lu-%llu", (unsigned long)GetCurrentProcessId(),
              (unsigned long long)GetTickCount64());
@@ -1137,6 +1304,7 @@ int main(void)
     check_aggregation(p);
     check_pin_proxy(p);
     check_cn_routing(p);
+    check_tun_watchdog(p);
     CHECK(na_pf_file_delete(p->sub_path));
     CHECK(na_pf_file_delete(p->nodes_path));
     CHECK(na_pf_file_delete(p->yaml_path));

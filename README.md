@@ -1,6 +1,6 @@
 # ESNetauth_Pro
 
-**湖南电信校园网 Windows 客户端** · v3.1.0-rc7 · Windows 10/11 x64 · MIT
+**湖南电信校园网 Windows 客户端** · v3.1.0-rc8 · Windows 10/11 x64 · MIT
 
 每张网卡独立探测、认证和保持会话。多张以太网卡、Wi-Fi 网卡和无需认证的普通网络可以同时使用。内置 mihomo 支持按新连接加权分流、订阅节点、进程直连和 TUN。
 
@@ -33,14 +33,14 @@
 
 ## 下载与校验
 
-[GitHub 最新正式版](https://github.com/yk23311/ESNetauth_Pro/releases/latest) · [v3.1.0-rc7 测试版](https://github.com/yk23311/ESNetauth_Pro/releases/tag/v3.1.0-rc7) · 使用本地构建时，安装包、ZIP 和更新清单请取自同一输出目录。
+[GitHub 最新正式版](https://github.com/yk23311/ESNetauth_Pro/releases/latest) · [v3.1.0-rc8 测试版](https://github.com/yk23311/ESNetauth_Pro/releases/tag/v3.1.0-rc8) · 使用本地构建时，安装包、ZIP 和更新清单请取自同一输出目录。
 
-当前分支源码为测试版 **3.1.0-rc7**。请使用同一构建中的 GUI、宿主 DLL 和 mihomo DLL。安装包和 ZIP 的实际 SHA-256 见各自随附的 `.sha256` 文件，ZIP 内的 `SHA256SUMS.txt` 列出各文件的校验值。旧版本的校验值不能用于新包。
+当前分支源码为测试版 **3.1.0-rc8**。请使用同一构建中的 GUI、宿主 DLL 和 mihomo DLL。安装包和 ZIP 的实际 SHA-256 见各自随附的 `.sha256` 文件，ZIP 内的 `SHA256SUMS.txt` 列出各文件的校验值。旧版本的校验值不能用于新包。
 
 ## 安装
 
 ### 安装版（推荐）
-1. 双击 `ESNetauth_Pro-Setup-3.1.0-rc7-win-x64.exe` → UAC 选「是」；
+1. 双击 `ESNetauth_Pro-Setup-3.1.0-rc8-win-x64.exe` → UAC 选「是」；
 2. 按向导装到 `Program Files\ESNetauth_Pro`（开始菜单 + 桌面快捷方式）；
 3. 如需热点共享，可在安装时确认下载并安装驱动。跳过后仍可启动程序并使用其他功能。
 4. 卸载：Windows 设置 → 应用，或安装目录的 `unins000.exe`。
@@ -50,7 +50,7 @@
 - 安装到 Program Files 属全局安装，需要管理员。
 
 ### 绿色版
-解压 `ESNetauth_Pro-v3.1.0-rc7-win-x64.zip` 到任意目录，运行 `ESNetauth_Pro.exe`（会弹 UAC）。
+解压 `ESNetauth_Pro-v3.1.0-rc8-win-x64.zip` 到任意目录，运行 `ESNetauth_Pro.exe`（会弹 UAC）。
 
 ### 升级与迁移
 
@@ -133,8 +133,10 @@
 1. 打开「代理 → 热点共享」，开启共享开关。软件会沿用 Windows 保存的热点名称、密码和频段。点「热点设置」可以修改这些信息，请只允许可信设备接入。
 2. 安装版在交互安装时检查 [Windows Packet Filter x64](https://www.ntkernel.com/windows-packet-filter/download/)。跳过、便携版或在线升级时，可在首次开启共享时补装。确认后自动从官方 GitHub 下载，校验文件和签名，再安装。**官方安装程序会添加受信任的发布者证书，可能短暂断网。** 已登记的驱动不会被覆盖。使用前请阅读 `THIRD-PARTY-NOTICES.txt` 中的许可。
 3. 等待热点入口就绪后，让手机连接 Wi-Fi。手机的 Wi-Fi 代理保持「无」。聚合默认开启，新连接按在线网卡的权重分配。关闭聚合后走主网卡。
-4. 热点网络代理默认关闭，可自动选择或指定已导入的节点。规则模式沿用国内直连开关，全局模式跳过国内直连。热点不套用电脑的进程名单、自定义规则或订阅规则。共享期间修改出口后点「应用」，已有连接可能重建。
+4. 热点网络代理默认关闭，可自动选择或指定已导入的节点。规则模式沿用国内直连开关，全局模式跳过国内直连。热点不套用电脑的进程名单、自定义规则或订阅规则。共享运行中切换代理、节点、模式或聚合时立即提交。请以页面显示的直连、规则代理或全局代理为准。切换期间已有连接可能重建。
 5. 单独在 Windows 设置中开启热点，客户端不接管。此时再打开软件开关会接管当前热点，关闭开关或退出软件时保留原热点。软件自行启动且能确认身份的热点在结束共享时一并关闭。Windows 关闭或更换热点时停止转发。重启软件只保留上次生效的出口偏好。
+
+首次补装驱动后，程序会等待上行稳定，再启动共享。移动热点就绪后会重新读取上行与电脑 TUN 状态。「热点诊断」显示本次运行的最近事件。电脑 TUN 每隔约两秒检查接口、地址和路由。确认异常后会限次重启电脑代理内核，现有连接可能中断。上行离线或其他虚拟网卡导致归属不明时会暂停恢复。检测结果只说明本地接管状态，无法证明节点可访问外网。
 
 | 热点出口 | IPv4 TCP 和 UDP |
 |---|---|
@@ -223,9 +225,9 @@ PROCESS-NAME,somegame.exe,dual-direct
 | 通道 | GitHub 默认清单 | 接收的版本 |
 | --- | --- | --- |
 | 正式版 | [最新正式版](https://github.com/yk23311/ESNetauth_Pro/releases/latest/download/update.json) | 正式发布的版本 |
-| 测试版 | [最新预发布版](https://raw.githubusercontent.com/yk23311/ESNetauth_Pro/beta/updates/beta.json) | 仅预发布版本，例如 `3.1.0-rc7` |
+| 测试版 | [最新预发布版](https://raw.githubusercontent.com/yk23311/ESNetauth_Pro/beta/updates/beta.json) | 仅预发布版本，例如 `3.1.0-rc8` |
 
-从旧版本升级会保留原有地址作为正式版源。「恢复默认」仅重置当前通道，保存后生效。切换通道需重新检查更新，不会自动安装或降级。测试版暂未发布时不会转查正式版。版本顺序为 `3.1.0-rc1` → `3.1.0-rc2` → `3.1.0-rc3` → `3.1.0-rc4` → `3.1.0-rc5` → `3.1.0-rc6` → `3.1.0-rc7` → `3.1.0`。RC1 至 RC6 用户可在测试版通道检查 RC7，正式版发布后可切回正式版。
+从旧版本升级会保留原有地址作为正式版源。「恢复默认」仅重置当前通道，保存后生效。切换通道需重新检查更新，不会自动安装或降级。测试版暂未发布时不会转查正式版。版本顺序为 `3.1.0-rc1` → `3.1.0-rc2` → `3.1.0-rc3` → `3.1.0-rc4` → `3.1.0-rc5` → `3.1.0-rc6` → `3.1.0-rc7` → `3.1.0-rc8` → `3.1.0`。RC1 至 RC6 用户可在测试版通道检查 RC7，正式版发布后可切回正式版。
 
 旧版客户端如需接收测试版，可手动填写以下清单地址并保存。如果已使用本地 `3.1.0` 构建，更新器不会降级到 RC。
 
@@ -240,8 +242,8 @@ https://raw.githubusercontent.com/yk23311/ESNetauth_Pro/beta/updates/beta.json
 ### 更新清单 `update.json`
 ```json
 {
-  "version": "3.1.0-rc7",
-  "url": "ESNetauth_Pro-v3.1.0-rc7-win-x64.zip",
+  "version": "3.1.0-rc8",
+  "url": "ESNetauth_Pro-v3.1.0-rc8-win-x64.zip",
   "sha256": "<zip 的 sha256>",
   "notes": "更新说明",
   "date": "2026-12-30"
@@ -316,7 +318,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\installer\build_installer.
 
 发布到 GitHub Releases 时追加 `-GitHubRelease`，随 ZIP 上传带固定版本下载地址的 `update.json` 和保留相对路径的 `update-local.json`。常规构建只生成使用相对路径的 `update.json`。测试版在 GitHub 标为预发布，核对已上传的版本化 ZIP 后，将在线 `update.json` 同步至 `beta` 分支的 `updates/beta.json`。
 
-自动完成：单文件 self-contained 发布（`PublishSingleFile`）→ UAC 清单校验 → 组装 staging → 生成 `ESNetauth_Pro-v3.1.0-rc7-win-x64.zip` / `update.json` → 用 Inno Setup 编译安装包。
+自动完成：单文件 self-contained 发布（`PublishSingleFile`）→ UAC 清单校验 → 组装 staging → 生成 `ESNetauth_Pro-v3.1.0-rc8-win-x64.zip` / `update.json` → 用 Inno Setup 编译安装包。
 
 ### 目录结构
 

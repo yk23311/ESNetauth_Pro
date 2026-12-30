@@ -24,7 +24,7 @@ public partial class MainWindow
             ProxyPage.SetHotspotDiagnostic("本次出口设置已生效，但未能保存。请检查设置目录权限。", false);
     }
 
-    private async Task<bool> EnsureHotspotDriverAsync(CancellationToken ct)
+    private async Task<DriverResult> EnsureHotspotDriverAsync(CancellationToken ct)
     {
         var result = await DriverProvisioning.Windows().EnsureAsync(async () =>
         {
@@ -37,12 +37,7 @@ public partial class MainWindow
         }, ct);
         ct.ThrowIfCancellationRequested();
         if (result.Outcome != DriverOutcome.Ready)
-        {
             ProxyPage.SetHotspotDiagnostic(result.Message, false);
-            return false;
-        }
-        // An installed service may be stopped, pending a reboot or owned by another application.
-        await Task.Run(HotspotNdis.CheckAvailable, ct);
-        return true;
+        return result;
     }
 }

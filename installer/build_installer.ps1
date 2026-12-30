@@ -49,7 +49,7 @@ $package = Get-EsnPackageInfo $csproj $Version
 $Version = $package.Version
 $assemblyVersion = $package.AssemblyVersion
 if (!$PSBoundParameters.ContainsKey('Notes')) {
-    $Notes = "v$Version 测试版支持一键开启热点共享，Windows 设置单独开启仍为普通热点。仅使用网卡直收，不再创建第二个 TUN 或临时路由。保留热点链路聚合、独立代理、IPv4 TCP、UDP 和 DNS。驱动缺失时可确认从官方下载安装，安装驱动可能短暂断网。移除兼容模式与手动代理。默认更新源仍为 GitHub 正式版。"
+    $Notes = "v$Version 测试版修复首次安装热点驱动后电脑 TUN 状态失真，新增接口与路由检测、限次自动恢复。热点独立代理开关即时生效，切换失败会提示实际出口。保留网卡直收、链路聚合、IPv4 TCP、UDP 和 DNS。安装驱动或恢复代理时连接可能短暂中断。默认更新源仍为 GitHub 正式版。"
 }
 
 if ([string]::IsNullOrWhiteSpace($OutputDir)) {

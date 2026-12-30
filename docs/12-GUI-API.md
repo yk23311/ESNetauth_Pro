@@ -1,4 +1,4 @@
-# ESNetauth_Pro GUI API 合同（Avalonia，3.1.0-rc7）
+# ESNetauth_Pro GUI API 合同（Avalonia，3.1.0-rc8）
 
 GUI 从当前进程的宿主 DLL 获取实际回环端口和实例凭据。每个 `/api/*` 请求带 `X-ESNetauth-Token`，不使用系统代理，不跟随重定向。宿主未就绪或已停止时禁用相关操作。JSON 使用 UTF-8，非 2xx 响应携带错误信息。
 
@@ -29,7 +29,7 @@ GUI 从当前进程的宿主 DLL 获取实际回环端口和实例凭据。每�
 
 退出或关闭时先停止独立工作进程。仅对本次由软件启动、且网卡、IPv4 地址创建时间等仍匹配的热点请求关闭。关闭或变化后不会自动重新接管。状态无法确认时请在 Windows 中核对。程序只将成功应用的出口偏好保存至 gui-settings.json，不保存启用状态。
 
-- `GatewayOptions` 控制热点侧 `Aggregate`（默认开）、`UseProxy`（默认关）、`StrictUdp`（默认关）、`Node`（空字符串表示自动选择）和 `Global`（默认关）。开启后修改需点「应用」。按网卡的 `effective_weight` 分配新连接，未启用聚合时使用主网卡。电脑和热点共用 `pin_proxy` 偏好，但各自选择是否启用节点。
+- `GatewayOptions` 控制热点侧 `Aggregate`（默认开）、`UseProxy`（默认关）、`StrictUdp`（默认关）、`Node`（空字符串表示自动选择）和 `Global`（默认关）。共享运行时变更立即串行提交，提交期间锁定控件，仅在成功后保存。切换失败时按实际会话回显，清理不确定或网卡身份变化时停止重试。按网卡的 `effective_weight` 分配新连接，未启用聚合时使用主网卡。电脑和热点共用 `pin_proxy` 偏好，但各自选择是否启用节点。
 - `UseProxy=true` 时展示热点分流模式。`Global=false` 的规则模式读取 `cn_domain`、`cn_ip` 和 `cn_aggregate`。国内直连仅在 `Aggregate` 和 `cn_aggregate` 同时开启时走加权聚合组 `uplink`，否则绑定主网卡。其余流量交给 `selected`。`Global=true` 跳过国内分流，仍保留热点入口防护和 UDP 策略。热点不读取电脑的 `mode`、进程名单或 `rules.txt`。
 - 热点规则模式沿用网易云音乐专属域名与通用国内域名的开关，不查询手机端进程。开启热点代理时，节点地址经 `pinned` 或 `uplink` 做加密解析，国内域名经其直连出口解析，其他普通域名经 `selected` 查询境外 DoH。热点全局模式跳过国内域名策略。关闭热点代理后使用 `uplink` 做国内加密解析。
 - 经用户确认后，由同一可执行文件启动独立热点工作进程，使用仅当前用户可访问的随机命名管道，校验父子进程。专用内核的控制器绑定随机回环端口并使用随机密钥。专用配置位于受保护的临时目录，正常停止时清理。热点只复制已导入的节点，不导入订阅内的规则。切换节点、更新订阅或策略变化可能重建热点会话。
@@ -47,7 +47,7 @@ GUI 从当前进程的宿主 DLL 获取实际回环端口和实例凭据。每�
 ### GET /api/proxy/status
 `available`, `running`, `api_ready`, `pid`, `mode`("rule"|"global"|"direct"), `system_proxy`, `system_proxy_now`, `tun`, `elevated`(bool 管理员), `link_aggregation`, `network_proxy`, `pin_proxy`, `cn_domain`, `cn_ip`, `cn_aggregate`, `waiting_for_primary`, `enabled`, `main_nic`("ethernet"|"wifi"), `proxy_port`(7899), `api_port`(9099), `subscription_configured`, `subscription_host`, `updated_at`, `node_count`, `upload`, `download`, `total`, `expire`(unix 秒), `import_name`(空=订阅节点来源), `bypass_processes`(string[] 不走代理的进程列表), `last_error`
 
-完整订阅地址不再回传，兼容字段 `subscription_url` 保留为空字符串。`mode`、`system_proxy` 和 `tun` 表示设置值，实际生效状态分别查看 `mode_now`、`system_proxy_now` 和 `tun_now`。内核未就绪时 `mode_now` 为空字符串。`rules_warning` 提供规则加载警告。
+完整订阅地址不再回传，兼容字段 `subscription_url` 保留为空字符串。`mode`、`system_proxy` 和 `tun` 表示设置值，实际生效状态分别查看 `mode_now`、`system_proxy_now` 和 `tun_now`。内核未就绪时 `mode_now` 为空字符串。`rules_warning` 提供规则加载警告。`tun_health` 显示本机接口和路由的检查结果，`tun_now` 仅在健康时为真。启用共享前后重新读取网络状态，热点运行中最多容忍两次缺失的电脑状态快照，每次仍复核热点身份和工作进程。
 
 `stop_unconfirmed=true` 表示尚未确认内核停止，服务将继续检查。再次提交全关请求也会复核。若设置已应用但无法保存，接口返回 500 并给出当前运行状态，调用方应重新读取状态。
 
@@ -80,7 +80,7 @@ GUI 从当前进程的宿主 DLL 获取实际回环端口和实例凭据。每�
 ### 其它 POST
 `enabled` 必须是 JSON 布尔值。缺失、类型错误或无效请求体返回 400，原有开关保持不变。
 - `/api/proxy/system_proxy` `{enabled: bool}`（需 api_ready；enabled=true 失败会 400）
-- `/api/proxy/tun` `{enabled: bool}`（内核未就绪时启用返回 409，非管理员启用返回 400）
+- `/api/proxy/tun` `{enabled: bool}` 或首次补装驱动后的 `{enabled: true, rebind: 正整数 tun_generation}`，失效通知不会重新开启 TUN。普通开关（内核未就绪时启用返回 409，非管理员启用返回 400）
 - `/api/proxy/subscribe` `{url}` → 提交下载任务，最多 4 MiB，验证成功后更新节点和地址
 - `/api/proxy/refresh` `{}` → 根据已保存的地址提交下载任务
 - `/api/proxy/import` `{name: "file.yaml", text: "<整个 Clash YAML 文本>"}` → 只取 `proxies:` 节点（改 proxy-nodes.yaml 并设 import_name）；无 proxies 返回 400

@@ -7,7 +7,7 @@ using System.Security.Cryptography;
 namespace ESNetauthPro.Gui.Services;
 
 internal enum DriverOutcome { Ready, Declined, Reboot, Failed }
-internal sealed record DriverResult(DriverOutcome Outcome, string Message);
+internal sealed record DriverResult(DriverOutcome Outcome, string Message, bool InstalledNow = false);
 
 // Identical entry point for the interactive installer and a first-use repair.
 // No caller-supplied URL, installer arguments or payload path in production.
@@ -85,7 +85,7 @@ internal sealed class DriverProvisioning(
             if (code==3010)
                 return new(DriverOutcome.Reboot,"热点驱动需要重启电脑才能生效。请在方便时自行重启。");
             if (code!=0) return Fail($"热点驱动安装未完成（Windows Installer {code}），请稍后重试。");
-            return installed() ? Ready : Fail("安装后未检测到热点驱动，请在 Windows 中检查安装状态。");
+            return installed() ? Ready with { InstalledNow = true } : Fail("安装后未检测到热点驱动，请在 Windows 中检查安装状态。");
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
         catch (PlatformNotSupportedException) { return Fail("热点共享仅支持 Windows x64。"); }

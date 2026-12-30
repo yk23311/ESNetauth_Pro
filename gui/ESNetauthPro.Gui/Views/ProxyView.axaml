@@ -524,10 +524,9 @@
                 </Border>
               </StackPanel>
             </Border>
-            <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="12" MinHeight="34">
+            <Grid ColumnDefinitions="Auto,*" ColumnSpacing="12" MinHeight="34">
               <TextBlock Text="热点出口" Classes="card-title" VerticalAlignment="Center"/>
               <TextBlock x:Name="GatewayPolicyHint" Grid.Column="1" Text="独立于电脑的聚合和代理开关。" Classes="muted" VerticalAlignment="Center" TextWrapping="Wrap"/>
-              <Button x:Name="BtnApplyGateway" Grid.Column="2" Classes="primary" MinHeight="34" Padding="18,5" Content="应用" Click="OnApplyGateway" IsVisible="False"/>
             </Grid>
             <Border Classes="card" Padding="20,0,20,14">
               <StackPanel x:Name="GatewayOptionsPanel" Spacing="12">
@@ -537,7 +536,8 @@
                       <TextBlock Text="热点链路聚合" Classes="value"/>
                       <TextBlock Text="按网卡权重分配新连接" Classes="muted" TextWrapping="Wrap"/>
                     </StackPanel>
-                    <ToggleSwitch x:Name="ToggleGatewayAggregate" Grid.Column="1" AutomationProperties.Name="热点链路聚合" IsChecked="True"/>
+                    <ToggleSwitch x:Name="ToggleGatewayAggregate" Grid.Column="1" AutomationProperties.Name="热点链路聚合"
+                                  IsChecked="True" IsCheckedChanged="OnGatewayOptionChanged"/>
                   </Grid>
                   <Border Grid.Column="1" Background="{DynamicResource Hairline}" Margin="0,5"/>
                   <Grid Grid.Column="2" ColumnDefinitions="*,Auto" ColumnSpacing="10">

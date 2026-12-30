@@ -44,7 +44,10 @@ internal static class DriverCases
             },dir.FullName,body.Length,digest);
             async Task<DriverOutcome> Install(bool yes=true)
             {
+                int before=installs;
                 var result=await driver.EnsureAsync(()=>Task.FromResult(yes),CancellationToken.None);
+                Check(result.InstalledNow == (installs > before && result.Outcome == DriverOutcome.Ready),
+                    "rc8 rebind hint requires a successful new installation");
                 Check(!dir.EnumerateFileSystemInfos().Any(),"left files");
                 return result.Outcome;
             }

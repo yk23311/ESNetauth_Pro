@@ -15,6 +15,7 @@ internal sealed class HotspotSession : IHotspotPlatform
     private readonly HotspotMobile.Command _command;
     private readonly HotspotGateway _gateway;
     private Lease? _lease;
+    private int _missed;
     private string _notice = "";
 
     public HotspotSession(IHotspotPlatform platform, IHotspotSharing sharing, IGatewayWorker worker,
@@ -57,25 +58,30 @@ internal sealed class HotspotSession : IHotspotPlatform
         snapshot.Network == lease.Network && _stamp(lease.Network) == lease.Stamp &&
         (lease.Upstream == null || snapshot.Upstream == null || snapshot.Upstream == lease.Upstream);
 
-    public async Task ApplyAsync(GatewayPlan plan, LinksSnapshot links, CancellationToken ct)
+    public async Task<bool> ApplyAsync(GatewayPlan plan, LinksSnapshot links, CancellationToken ct,
+        Func<CancellationToken, Task<GatewayPlan>>? afterAcquire = null)
     {
         _notice = "";
+        _missed = 0;
+        bool applied = false;
         try
         {
             ct.ThrowIfCancellationRequested();
             if (_lease == null)
             {
                 InspectRecovery();
-                if (_gateway.State.Pending) return;
+                if (_gateway.State.Pending) return false;
                 await AcquireAsync(links, ct).ConfigureAwait(false);
+                if (afterAcquire != null) plan = await afterAcquire(ct).ConfigureAwait(false);
             }
             ct.ThrowIfCancellationRequested();
-            _gateway.Apply(plan);
+            applied = _gateway.ApplyEdit(plan, ct);
             if (ct.IsCancellationRequested && _gateway.State.Enabled) _gateway.Stop();
         }
         catch (OperationCanceledException) { _gateway.Stop("已取消热点共享。"); }
         catch (Exception ex) { _gateway.Fail(ex); }
         if (!_gateway.State.Enabled) await ReleaseAsync().ConfigureAwait(false);
+        return applied && _gateway.State.Enabled;
     }
 
     private async Task AcquireAsync(LinksSnapshot links, CancellationToken ct)
@@ -124,10 +130,22 @@ internal sealed class HotspotSession : IHotspotPlatform
     private Task<HotspotSnapshot> InspectAsync(CancellationToken ct) =>
         Task.Run(_platform.Inspect, ct).WaitAsync(TimeSpan.FromSeconds(5), ct);
 
-    public async Task RefreshAsync(Func<GatewayPlan> plan)
+    public async Task RefreshAsync(Func<GatewayPlan>? plan)
     {
         if (!_gateway.State.Enabled) return;
-        try { _gateway.Refresh(plan()); }
+        try
+        {
+            if (plan == null)
+            {
+                if (++_missed >= 3) throw new InvalidOperationException("持续无法获取电脑网络状态，请检查代理服务。");
+                _gateway.RefreshCurrent();
+            }
+            else
+            {
+                _missed = 0;
+                _gateway.Refresh(plan());
+            }
+        }
         catch (Exception ex) { _gateway.Fail(ex); }
         if (!_gateway.State.Enabled) await ReleaseAsync().ConfigureAwait(false);
     }

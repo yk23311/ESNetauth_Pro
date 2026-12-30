@@ -21,6 +21,7 @@ BOOL WINAPI InternetSetOptionW(HINTERNET hInternet, DWORD dwOption, LPVOID lpBuf
 
 #include "websrv.h"
 #include "proxy.h"
+#include "tun_health.h"
 #include "links.h"
 #include "mihomo_dll.h"
 
@@ -47,6 +48,11 @@ BOOL WINAPI InternetSetOptionW(HINTERNET hInternet, DWORD dwOption, LPVOID lpBuf
 #define PROXY_NODES_FILE "proxy-nodes.yaml"
 #define PROXY_ROUTES_FILE "proxy-links.yaml"
 #define PROXY_ROUTES_DEBOUNCE_MS 350u
+#define TUN_PROBE_MS 2000u
+#define TUN_CONFIRM_SAMPLES 3u
+#define TUN_RETRY_MS 20000u
+#define TUN_MAX_ATTEMPTS 2u
+#define TUN_REARM_MS 60000u
 #define PROXY_CONFIG_FILE "proxy-mihomo.yaml"
 #define PROXY_JOURNAL_FILE "proxy.na-tmp-provider"
 #define PROXY_LOG_FILE "proxy-mihomo.log"
@@ -84,6 +90,23 @@ struct routing_settings {
     bool windows_direct, windows_update_aggregate;
 };
 
+/* Runtime-only. A generation identifies the active core, never a Windows
+ * interface. Neither the binding stamp nor the driver event is persisted. */
+enum tun_state {
+    TUN_CHECKING, TUN_HEALTHY, TUN_OFFLINE, TUN_UNKNOWN,
+    TUN_DEGRADED, TUN_RECOVERING, TUN_FAILED
+};
+
+struct tun_watch {
+    enum tun_state state;
+    unsigned generation;
+    uint64_t stamp, next_probe, retry_after, healthy_since;
+    unsigned attempts, faults;
+    enum na_tun_health last_sample;
+    uint64_t last_stamp, last_links;
+    bool rebind, retry_start;
+};
+
 struct na_proxy {
     na_web_t* app;
     char dir[1024];
@@ -114,6 +137,7 @@ struct na_proxy {
     char mode[16];
     bool want_system_proxy;
     bool want_tun;
+    struct tun_watch tun;
     bool link_aggregation; /* 直连按可用线路加权分配 */
     bool network_proxy;    /* 网络代理：使用订阅节点 */
     bool pin_proxy;        /* 订阅节点、健康检查和测速只走主网卡 */
@@ -2895,6 +2919,7 @@ static bool proxy_start(struct na_proxy* p, char* err, size_t errcap)
     }
     p->pid = GetCurrentProcessId();
     set_routes(p, routes);
+    p->tun = (struct tun_watch){.generation = p->tun.generation % INT32_MAX + 1};
     p->api_ready = false;
     p->next_api_probe = (uint64_t)GetTickCount64();
     p->last_error[0] = '\0';
@@ -3050,6 +3075,122 @@ static bool primary_changed(const struct na_proxy* p)
     return p->waiting_for_primary || type != p->bound_type || strcmp(name, p->bound_interface);
 }
 
+static void tun_state_changed(struct na_proxy* p, enum tun_state state)
+{
+    if (p->tun.state == state) return;
+    p->tun.state = state;
+    static const char* const notes[] = {
+        "正在检查桌面 TUN", "桌面 TUN 接口和路由正常", "桌面 TUN 正在等待可用上行",
+        "无法确认桌面 TUN 状态，已暂停自动恢复", "桌面 TUN 接口或路由发生变化，正在复核",
+        "正在重新绑定桌面 TUN", "桌面 TUN 未恢复，请检查网络或重新开启 TUN"
+    };
+    na_web_log(p->app, state == TUN_FAILED || state == TUN_UNKNOWN ? NA_LOG_WARN : NA_LOG_INFO, notes[state]);
+}
+
+/* The public status endpoint reads this cache only. Never promote a running
+ * DLL, a saved preference or a successful start to a healthy TUN. */
+static const char* tun_status(const struct na_proxy* p)
+{
+    static const char* const names[] = {
+        "checking", "healthy", "offline", "unknown", "degraded", "recovering", "failed"
+    };
+    if (!p->want_tun) return "off";
+    if (p->stop_unconfirmed) return "failed";
+    if (p->waiting_for_links || p->waiting_for_primary || p->pause_pending) return "offline";
+    if (!p->tun.retry_start && (!p->running || !p->api_ready))
+        return p->tun.state == TUN_RECOVERING ? "recovering" : "checking";
+    return names[p->tun.state];
+}
+
+static void tun_online_route(void* ctx, const char* id, const char* name, unsigned weight, unsigned type)
+{
+    (void)id; (void)name; (void)type;
+    if (weight) *(bool*)ctx = true;
+}
+
+static bool tun_uplink_ready(const struct na_proxy* p)
+{
+    na_web_t* app = p->app;
+    if (p->waiting_for_links || p->waiting_for_primary || app->manual_offline) return false;
+    if (!app->links)
+        return !app->active.enabled || app->engine.status == NA_ENGINE_ONLINE || app->engine.status == NA_ENGINE_OPEN;
+    if (p->link_aggregation) {
+        /* During a failed restart routes.count still describes the old core. */
+        bool online = false;
+        if (!na_links_routes(app, tun_online_route, &online) || !online) return false;
+        if (!proxy_pinned(p)) return true;
+    }
+    char name[sizeof p->bound_interface];
+    unsigned type;
+    return na_links_primary(app, name, sizeof name, &type);
+}
+
+/* Run on the owner thread after current link/mode changes. A driver may
+ * leave a stale packet handle even after Windows puts the route back. */
+static void tun_tick(struct na_proxy* p, uint64_t now)
+{
+    struct tun_watch* t = &p->tun;
+    na_web_t* app = p->app;
+    if (!p->want_tun || !proxy_core_needed(p) || now < t->next_probe ||
+        (!p->api_ready && !t->retry_start)) return;
+    t->next_probe = now + TUN_PROBE_MS;
+    uint64_t stamp = 0;
+    enum na_tun_health sample = tun_uplink_ready(p) ? na_tun_probe(&stamp) : NA_TUN_OFFLINE;
+    if (!p->running && sample == NA_TUN_OK) sample = NA_TUN_UNKNOWN;
+    if (sample == NA_TUN_UNKNOWN || sample == NA_TUN_OFFLINE) {
+        t->faults = 0;
+        t->healthy_since = 0;
+        tun_state_changed(p, sample == NA_TUN_UNKNOWN ? TUN_UNKNOWN : TUN_OFFLINE);
+        return;
+    }
+    if (sample == NA_TUN_OK && !t->retry_start && !t->rebind && (!t->stamp || t->stamp == stamp)) {
+        t->stamp = stamp;
+        t->faults = 0;
+        if (!t->healthy_since) t->healthy_since = now;
+        if (now - t->healthy_since >= TUN_REARM_MS) t->attempts = 0;
+        tun_state_changed(p, TUN_HEALTHY);
+        return;
+    }
+
+    t->healthy_since = 0;
+    const uint64_t links = na_links_generation(app);
+    if (sample != t->last_sample || stamp != t->last_stamp || links != t->last_links) t->faults = 0;
+    t->last_sample = sample;
+    t->last_stamp = stamp;
+    t->last_links = links;
+    const bool busy = p->job || InterlockedCompareExchange(&g_worker_busy, 0, 0) ||
+        p->credentials_locked || p->recovery_pending || app->session_reinit_pending ||
+        app->apply_pending || app->cleanup_pending || app->force_logout_pending ||
+        app->exit_requested || app->engine.pending != NA_COMMAND_NONE || na_links_busy(app);
+    if (busy) t->faults = 0;
+    else if (t->faults < TUN_CONFIRM_SAMPLES) ++t->faults;
+    const bool confirmed = t->faults >= TUN_CONFIRM_SAMPLES;
+    const bool exhausted = t->attempts >= TUN_MAX_ATTEMPTS;
+    if (!confirmed || exhausted || now < t->retry_after) {
+        tun_state_changed(p, t->retry_start || (exhausted && confirmed) ? TUN_FAILED : TUN_DEGRADED);
+        return;
+    }
+
+    /* Use the normal stop/start path, including its system-proxy rollback.
+     * A failed start must not slip into the generic unbounded retry loop. */
+    const unsigned attempts = t->attempts + 1;
+    char err[256] = {0};
+    tun_state_changed(p, TUN_RECOVERING);
+    if ((p->running && !proxy_stop_for_restart(p, err, sizeof err)) ||
+        !start_or_restore(p, err, sizeof err)) {
+        t->retry_start = true;
+        tun_state_changed(p, TUN_FAILED);
+    } else {
+        t->retry_start = false;
+        if (p->running) t->state = TUN_RECOVERING;
+    }
+    t->faults = 0;
+    t->attempts = attempts;
+    const uint64_t finished = GetTickCount64();
+    t->next_probe = finished + TUN_PROBE_MS;
+    t->retry_after = finished + TUN_RETRY_MS;
+}
+
 void na_proxy_tick(na_web_t* app)
 {
     struct na_proxy* p = app->proxy;
@@ -3080,7 +3221,11 @@ void na_proxy_tick(na_web_t* app)
             }
             na_web_log(app, NA_LOG_WARN, p->last_error);
             (void)restore_system_proxy(p);
-            if (proxy_core_needed(p) || p->want_system_proxy || p->want_tun) {
+            if (p->want_tun && proxy_core_needed(p)) {
+                p->tun.retry_start = true;
+                p->tun.faults = 0;
+                tun_state_changed(p, TUN_FAILED);
+            } else if (proxy_core_needed(p) || p->want_system_proxy || p->want_tun) {
                 p->link_aggregation = false;
                 p->network_proxy = false;
                 p->want_system_proxy = false;
@@ -3102,7 +3247,12 @@ void na_proxy_tick(na_web_t* app)
                 after_ready(p);
             }
         }
+        if (p->running) tun_tick(p, now);
     } else if (proxy_core_needed(p)) {
+        if (p->want_tun && p->tun.retry_start) {
+            tun_tick(p, now);
+            return;
+        }
         if (p->waiting_for_links && p->link_aggregation && app->links) {
             if (na_links_generation(app) == p->routes.generation) return;
             if (!p->routes_due) p->routes_due = now + PROXY_ROUTES_DEBOUNCE_MS;
@@ -3277,7 +3427,9 @@ static char* status_json(struct na_proxy* p)
     na_json_write(&w, "\"stop_unconfirmed\":%s,", jb(p->stop_unconfirmed));
     na_json_write(&w, "\"waiting_for_links\":%s,\"aggregation_count\":%zu,",
                   jb(p->waiting_for_links && p->link_aggregation), p->running ? p->routes.count : 0);
-    na_json_write(&w, "\"tun_now\":%s,\"mode_now\":", jb(p->running && p->want_tun));
+    const char* health = tun_status(p);
+    na_json_write(&w, "\"tun_now\":%s,\"tun_health\":\"%s\",\"tun_generation\":%u,\"mode_now\":",
+                  jb(!strcmp(health, "healthy")), health, p->want_tun && p->running ? p->tun.generation : 0);
     na_json_write_string(&w, p->api_ready ? p->mode : "");
     na_json_write(&w, ",\"subscription_url\":\"\",\"subscription_configured\":%s,\"subscription_host\":",
                   jb(p->sub_url[0] != '\0'));
@@ -3829,13 +3981,18 @@ rollback_settings:
     na_web_error_detail(res, error_status, err);
 }
 
-static bool read_enabled(const na_http_request_in_t* req, na_http_reply_t* res, bool* enabled)
+static bool read_enabled(const na_http_request_in_t* req, na_http_reply_t* res, bool* enabled, long* rebind)
 {
     na_json_t* body = na_web_parse_body(req);
     const na_json_t* field = na_json_get(body, "enabled");
-    const bool valid = na_json_is_object(body) && na_json_is_bool(field);
+    bool valid = na_json_is_object(body) && na_json_is_bool(field);
     if (valid) *enabled = na_json_bool(field, false);
     else na_web_error_detail(res, 400, "必须提供布尔类型的 enabled");
+    const na_json_t* generation = rebind ? na_json_get(body, "rebind") : NULL;
+    if (valid && generation && (!*enabled || !na_json_int(generation, rebind) || *rebind <= 0)) {
+        valid = false;
+        na_web_error_detail(res, 400, "重绑通知必须提供 enabled=true 和正整数 rebind");
+    }
     na_json_free(body);
     return valid;
 }
@@ -3847,7 +4004,7 @@ void na_proxy_api_system_proxy(const na_http_request_in_t* req, na_http_reply_t*
     if (!proxy_mutation_allowed(app, res)) return;
     struct na_proxy* p = app->proxy;
     bool enabled;
-    if (!read_enabled(req, res, &enabled)) return;
+    if (!read_enabled(req, res, &enabled, NULL)) return;
     if (enabled) {
         if (!p->api_ready) { na_web_error_detail(res, 400, "请先开启「链路聚合」或「网络代理」再开启系统代理"); return; }
         if (!system_proxy_enable(p)) { na_web_error_detail(res, 500, "写入系统代理设置失败"); return; }
@@ -3875,7 +4032,19 @@ void na_proxy_api_tun(const na_http_request_in_t* req, na_http_reply_t* res, voi
     if (!proxy_mutation_allowed(app, res)) return;
     struct na_proxy* p = app->proxy;
     bool enabled;
-    if (!read_enabled(req, res, &enabled)) return;
+    long rebind = 0;
+    if (!read_enabled(req, res, &enabled, &rebind)) return;
+    if (rebind) {
+        /* A late driver-install notification must neither enable TUN nor
+         * restart a newer core that has already recovered independently. */
+        if (p->want_tun && p->running && p->tun.generation == (unsigned)rebind && !p->tun.rebind) {
+            p->tun.rebind = true;
+            p->tun.faults = 0;
+            tun_state_changed(p, TUN_DEGRADED);
+        }
+        reply_status(p, res);
+        return;
+    }
     if (enabled && (!p->api_ready || !p->running || !proxy_core_needed(p))) {
         na_web_error_detail(res, 409, "请先启动链路聚合或网络代理，等待内核就绪");
         return;

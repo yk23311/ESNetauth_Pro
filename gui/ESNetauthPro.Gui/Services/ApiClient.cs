@@ -111,6 +111,19 @@ public sealed class ApiClient : IDisposable
     public async Task SetTunAsync(bool enabled, CancellationToken ct = default)
         => await PostJsonAsync("/api/proxy/tun", new { enabled }, TimeSpan.FromSeconds(12), ct).ConfigureAwait(false);
 
+    internal async Task NotifyDriverRebindAsync(int generation, CancellationToken ct)
+    {
+        try
+        {
+            await PostJsonAsync("/api/proxy/tun", new { enabled = true, rebind = generation },
+                TimeSpan.FromSeconds(5), ct).ConfigureAwait(false);
+        }
+        catch (ApiException ex) when (ex.StatusCode == 409)
+        {
+            throw new InvalidOperationException("正在切换网络会话，请稍后重试。", ex);
+        }
+    }
+
     public async Task SubscribeProxyAsync(string url, CancellationToken ct = default)
         => await RunProxyJobAsync("/api/proxy/subscribe", new { url }, ct).ConfigureAwait(false);
 

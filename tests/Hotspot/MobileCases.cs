@@ -32,6 +32,7 @@ internal static class MobileCases
         var tun = primary with { Id = "{22222222-0000-0000-0000-000000000000}", Name = WindowsHotspotPlatform.TunName, Physical = false };
         LinksSnapshot links = new() { PrimaryId = primary.Id, Links = [tun, wifi, primary] };
         var plan = GatewayPlan.Create(links, new() { TunNow = true }, new(), 0);
+        await ReadinessCases.Run(links);
         var f = new Fake { Network = Ap };
         var s = f.Session();
         Check(f.Inspections == 0 && !s.State.Enabled, "系统自行开启时不接管");
@@ -41,6 +42,28 @@ internal static class MobileCases
         Check(s.State.Enabled && f.Events.SequenceEqual(["open"]), "已有热点只接管");
         await s.StopAsync();
         Check(f.Events.SequenceEqual(["open", "close"]) && f.Network == Ap, "停止后保留已有热点");
+
+        f = new Fake();
+        s = f.Session();
+        var through = plan with { Options = new(true,true), Revision = 1 };
+        await s.ApplyAsync(plan, links, default, _ => Task.FromResult(through));
+        Check(f.Last == through.Options, "使用开热点后复核的出口");
+        f.RejectNext = true;
+        bool changed = await s.ApplyAsync(plan, links, default);
+        Check(!changed && s.State.Enabled && f.Last == through.Options && !f.Events.Contains("stop") &&
+            s.State.Status.Contains("原设置") && s.State.Detail.Contains("模拟节点失效"), "失败保留原代理，不重启系统热点");
+        await s.RefreshAsync(null);
+        Check(s.State.Enabled && f.Last == through.Options, "短暂缺少电脑状态不会拆除热点");
+        await s.RefreshAsync(() => through);
+        f.Generation++;
+        await s.RefreshAsync(null);
+        Check(!s.State.Enabled && !f.Events.Contains("stop"), "等待电脑状态期间仍校验网卡身份");
+        f = new Fake { Network = Ap };
+        s = f.Session();
+        await s.ApplyAsync(plan, links, default);
+        for (int i=0;i<3;i++) await s.RefreshAsync(null);
+        Check(!s.State.Enabled && f.Network == Ap, "连续失去状态后释放转发，保留外部热点");
+        Console.WriteLine("PASS  rc8 recheck after AP start, rollback, bounded missing polls and lease checks (fakes)");
 
         f = new Fake { Wait = 2 };
         s = f.Session();
@@ -135,6 +158,8 @@ internal static class MobileCases
         public readonly List<string> Events = [];
         public HotspotNetwork? Network;
         public int Wait, Inspections;
+        public GatewayOptions? Last;
+        public bool RejectNext;
         public long Generation = 42;
         public bool ReplaceDuringStop, FailOpen, FailClose, WithPending, Ambiguous;
         public string Start = "started", Stop = "stopped";
@@ -168,6 +193,8 @@ internal static class MobileCases
         void IGatewayWorker.Start(GatewayPlan plan)
         {
             Check(plan.Ingress == Ap, "缺少热点接口");
+            if (RejectNext) { RejectNext = false; throw new InvalidOperationException("模拟节点失效"); }
+            Last = plan.Options;
             if (FailOpen) throw new InvalidOperationException("驱动未绑定");
             Running = true;
             Events.Add("open");
