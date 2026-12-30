@@ -1,7 +1,7 @@
 {
-  "version": "3.1.0-rc5",
-  "url": "https://github.com/yk23311/ESNetauth_Pro/releases/download/v3.1.0-rc5/ESNetauth_Pro-v3.1.0-rc5-win-x64.zip",
-  "sha256": "aa743b6dc460da311d016e1cc0e44e07d6b1f96da2e92d4e284c85c09204476a",
-  "notes": "v3.1.0-rc5 测试版修复双 TUN 环境下热点专用路由选错接口的问题。新增启动重试和冲突诊断，保护电脑原有网络出口。保留热点链路聚合、独立代理和 UDP 转发。默认更新源仍为 GitHub 正式版。安装更新会重启客户端，可能短暂断网。",
+  "version": "3.1.0-rc6",
+  "url": "https://github.com/yk23311/ESNetauth_Pro/releases/download/v3.1.0-rc6/ESNetauth_Pro-v3.1.0-rc6-win-x64.zip",
+  "sha256": "9ac0966a3e387eca9cc09e7b387ae6cae94105c9cf722a01c8cace5b5ccf0e50",
+  "notes": "v3.1.0-rc6 测试版新增热点「网卡直收」，无需第二个 TUN、临时路由或切换共享源。支持热点链路聚合、独立代理、IPv4 TCP、UDP 和 DNS。使用网卡直收须自行安装 Windows Packet Filter x64 驱动，客户端不附带或自动安装。保留兼容模式和手动代理。默认更新源仍为 GitHub 正式版。安装驱动或更新客户端可能短暂断网。",
   "date": "2026-12-30"
 }
