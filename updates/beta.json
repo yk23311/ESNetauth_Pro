@@ -1,7 +1,7 @@
 {
-  "version": "3.1.0-rc7",
-  "url": "https://github.com/yk23311/ESNetauth_Pro/releases/download/v3.1.0-rc7/ESNetauth_Pro-v3.1.0-rc7-win-x64.zip",
-  "sha256": "a7b82dc2e9371bc8451ddf0ace926f222dec2e5e4ab6008a376c80d37d8378f1",
-  "notes": "v3.1.0-rc7 测试版支持一键开启热点共享，Windows 设置单独开启仍为普通热点。仅使用网卡直收，不再创建第二个 TUN 或临时路由。保留热点链路聚合、独立代理、IPv4 TCP、UDP 和 DNS。驱动缺失时可确认从官方下载安装，安装驱动可能短暂断网。移除兼容模式与手动代理。默认更新源仍为 GitHub 正式版。",
+  "version": "3.1.0-rc8",
+  "url": "https://github.com/yk23311/ESNetauth_Pro/releases/download/v3.1.0-rc8/ESNetauth_Pro-v3.1.0-rc8-win-x64.zip",
+  "sha256": "60cd0cb28481041395064b2e55e581a2db2633102570f7128b2ba89ffa1f1ed1",
+  "notes": "v3.1.0-rc8 测试版修复首次安装热点驱动后电脑 TUN 状态失真，新增接口与路由检测、限次自动恢复。热点独立代理开关即时生效，切换失败会提示实际出口。保留网卡直收、链路聚合、IPv4 TCP、UDP 和 DNS。安装驱动或恢复代理时连接可能短暂中断。默认更新源仍为 GitHub 正式版。",
   "date": "2026-12-30"
 }
