@@ -1,4 +1,4 @@
-# 本机 HTTP API 契约 · Windows 3.1.0-rc2
+# 本机 HTTP API 契约 · Windows 3.1.0-rc3
 
 桌面 GUI 客户端调用以下 `/api/*` 接口（旧版 `portal/` WebUI 已移除）。
 
@@ -157,7 +157,7 @@ Windows 保存账号密码时使用当前用户的 DPAPI，首次加载旧配置
 
 ```json
 {
-  "version": "3.1.0-rc2",
+  "version": "3.1.0-rc3",
   "active_revision": 4,
   "preferred_web_port": 8888,
   "listening_web_port": 53177,
@@ -210,7 +210,7 @@ Windows 保存账号密码时使用当前用户的 DPAPI，首次加载旧配置
 
 - 清理尚未开始时取消会立即返回 `idle`。进行中的注销会先安全收尾，取消请求返回 202，随后回到 `idle`。所有网卡的注销结果汇总在 main_logout_ok 和 main_logout_error。重试使用原卡、原账号与原地址，不发起新登录。确认进入 idle 前不要提交新连接。取消不撤销已完成的注销。已确认退出后再取消返回 409。
 
-## GET /api/proxy/status 与 POST /api/proxy/settings（国内直连、进程名单与自定义分流）
+## GET /api/proxy/status 与 POST /api/proxy/settings（系统服务、国内直连、进程名单与自定义分流）
 
 代理基础设置持久化在配置目录的 `proxy.json`，按进程直连名单独立持久化在配置目录的 `bypass_processes.txt`（UTF-8 文本，一行一个进程名，支持 `*` 与 `?` 通配符，允许空行与 `#` 注释行；代码中无内置默认名单，文件缺失时为空列表；仓库 `packaging/bypass_processes.txt` 提供网心云 PCDN 模板）。若 `bypass_processes.txt` 不存在但旧版 `proxy.json` 含 `bypass_processes` 数组，启动时自动一次性迁移到 `bypass_processes.txt`，此后始终以 `bypass_processes.txt` 为准（不再读写 `proxy.json` 的 `bypass_processes` 字段）。其余代理接口详见 [GUI API 合同](12-GUI-API.md)。
 
@@ -222,24 +222,31 @@ Windows 保存账号密码时使用当前用户的 DPAPI，首次加载旧配置
 - **校验与转义安全**：格式非法、含控制字符、括号不匹配、第四段非 `no-resolve`/`src`、目标无效或在当前开关模式下不可用、以及位于 `MATCH` 之后的行均记录 `WARN` 日志并跳过（单文件最多读取 4096 条规则、单行最长 1024 字节）。所有写入 `proxy-mihomo.yaml` 的自定义规则均采用 YAML 单引号转义（`'` 转为 `''`），避免注入或语法破坏。
 - **内置直连保护**　`rules.txt` 缺失时，程序尝试从 `rules.default.txt` 恢复。恢复失败会跳过用户规则。规则模式仍保留门户、本机、私网和 `100.64.0.0/10` 等网段的直连保护。
 
-### 国内直连设置
+### Windows 系统服务与国内直连设置
 
-`GET /api/proxy/status` 和成功的 `POST /api/proxy/settings` 均返回以下三个布尔字段。旧版 `proxy.json` 缺少的字段默认为 `true`。提交时省略字段会保留原值，传入字符串、数字或 `null` 会返回 400。
+`GET /api/proxy/status` 和成功的 `POST /api/proxy/settings` 均返回以下五个布尔字段。旧版 `proxy.json` 缺少的字段默认为 `true`。提交时省略字段会保留原值，传入字符串、数字或 `null` 会返回 400。
 
 | 字段 | 作用 |
 | --- | --- |
 | `cn_domain` | 启用 `.cn`、`.中国`、`.公司`、`.网络` 后缀和 `GEOSITE,CN` 匹配。 |
 | `cn_ip` | 启用 `GEOIP,CN` 匹配。规则允许解析未命中域名库的目标，直接访问 IP 时也会检查。 |
 | `cn_aggregate` | 在电脑的 `link_aggregation=true` 时将上述命中的新连接交给 `dual-direct` 按网卡权重分配，否则走 `DIRECT`。此字段单独开启不会启用链路聚合。 |
+| `windows_direct` | 在电脑规则模式下，将识别到的 Windows 连通性探测、时间同步、Teredo 和更新下载流量直连。关闭后这些请求继续匹配国内、订阅及兜底规则。 |
+| `windows_update_aggregate` | 当 `windows_direct` 和电脑的 `link_aggregation` 同时开启时，将命中更新下载规则的新连接交给 `dual-direct` 按权重分配。关闭后更新下载和系统探测使用相同的单一出口。 |
 
-例如提交 `{"cn_aggregate":false}` 可保留现有域名和 IP 开关，只关闭国内直连参与聚合。三项设置持久化到 `proxy.json`，即使网络代理和链路聚合都关闭也可预先设置。若任一功能在用，修改会触发重新生成配置和重启内核。失败后应重新读取状态并核对 `api_ready`、`last_error` 和 `rules_warning`。
+例如，提交 `{"windows_direct":true,"windows_update_aggregate":false}` 保留系统服务直连，让更新下载也固定走一条线路。单独提交 `{"cn_aggregate":false}` 只关闭国内直连参与聚合，保留已有的 Windows 策略。
+
+- **出口选择**　未启用聚合时，系统探测从电脑主网卡发出。启用动态聚合时，`na-windows-direct` 选择当前聚合列表中第一张可用网卡，权重变化不会将这些请求分散到多条线路。网卡离线后随可用列表更新。`pin_proxy` 只约束代理节点拨号。
+- **匹配条件**　连通性探测和时间服务按专用域名匹配。`svchost.exe` 的 UDP 123 和 UDP 3544 分别按时间同步与 Teredo 处理。无法识别进程时，UDP 3544 还可以匹配 `teredo.ipv6.microsoft.com`、`win10.ipv6.microsoft.com` 和 `win1910.ipv6.microsoft.com`。其他程序访问任意 IP 的 UDP 3544 继续匹配后续规则。局域网发现使用的链路本地组播、SSDP 和受限广播保留在本地网络。
+- **更新范围**　Windows Update 和 Microsoft Store 下载按 `windowsupdate.com`、`windowsupdate.microsoft.com`、`update.microsoft.com` 和 `delivery.mp.microsoft.com` 及其子域名匹配。Defender 定义更新还匹配 `definitionupdates.microsoft.com`。其他 Microsoft 产品的登录、网站和通用下载域名继续遵循原有分流。聚合以新连接为单位。
+- **保存与恢复**　五项设置保存在 `proxy.json`，即使网络代理和链路聚合都关闭也可预先设置。生效规则变动时会重新生成配置并重启内核。单独修改 `windows_update_aggregate` 时，若系统服务直连或聚合已关闭，只保存偏好。写入或重启失败时恢复原设置并尝试恢复原运行状态。调用方应重新读取状态并核对 `api_ready`、`last_error` 和 `rules_warning`。
 
 ### 请求与状态
 
 - `GET /api/proxy/status` 返回运行态、配置和 `bypass_processes`。订阅地址只显示 `subscription_configured` 和 `subscription_host`，兼容字段 `subscription_url` 始终为空。实际状态看 `mode_now`、`tun_now` 和 `system_proxy_now`，发出命令后应检查 `api_ready`。
 - `POST /api/proxy/tun` 和 `POST /api/proxy/system_proxy` 仅接收带布尔字段 `enabled` 的 JSON 对象。缺少字段、类型错误、空请求或解析失败均返回 400，保留当前状态。仅当代理内核就绪时才能启用。
 - 系统代理开启前先保存旧的 `ProxyEnable` 与 `ProxyServer`，区分原值为空和注册表项不存在。保留 Windows 原有例外列表。启动时若检测到上次未清理的快照，先恢复再尝试启动代理。若其他程序已经更改服务器地址，客户端保留外部修改。
-- `POST /api/proxy/settings` 接收 `{link_aggregation?: bool, network_proxy?: bool, pin_proxy?: bool, cn_domain?: bool, cn_ip?: bool, cn_aggregate?: bool, mode?: "rule"|"global"|"direct", bypass_processes?: string[]}`。
+- `POST /api/proxy/settings` 接收 `{link_aggregation?: bool, network_proxy?: bool, pin_proxy?: bool, cn_domain?: bool, cn_ip?: bool, cn_aggregate?: bool, windows_direct?: bool, windows_update_aggregate?: bool, mode?: "rule"|"global"|"direct", bypass_processes?: string[]}`。
   - `pin_proxy` 省略时保留原值，默认 `false`，持久化在 `proxy.json`。开启后代理节点使用主网卡，禁用按网卡测速。`GET /api/proxy/status` 返回 `pin_proxy` 和 `waiting_for_primary`，后者表示电脑代理节点正在等待主网卡。直连仍可聚合。
   - `bypass_processes` 省略时保留现有列表；传入后经校验写回 `bypass_processes.txt`（传入 `[]` 可清空）。
   - 校验规则：必须是字符串数组，每项自动去除首尾空白、去空、按大小写不敏感去重；最多 64 项、每项最长 128 字符，禁止逗号 `,`、路径分隔符 `/` `\`、控制字符、以 `#` 开头以及纯通配项（如 `*`、`?`、`?*`）；非法输入返回 `400`。加载文件时遇到损坏或非法条目记录 `WARN` 日志并跳过。
@@ -251,13 +258,14 @@ Windows 保存账号密码时使用当前用户的 DPAPI，首次加载旧配置
     2. **自定义拒绝规则**。优先处理 `rules.txt` 中目标为 `REJECT` 或 `REJECT-DROP` 的具体规则，`MATCH` 单独保留为兜底。
     3. **进程直连**。仅 `network_proxy=true` 时读取 `bypass_processes.txt`，生成 `PROCESS-NAME,<name>,DIRECT`。名称含 `*` 或 `?` 时使用 `PROCESS-NAME-WILDCARD`。
     4. **其他自定义例外**。按文件顺序处理 `rules.txt` 中其余具体规则。
-    5. **国内直连**。先按后缀和域名库匹配，再按 IP 匹配。缺少本地规则库时跳过依赖该库的规则，通过 `rules_warning` 提示。域名开关开启时仍保留后缀匹配。
-    6. **自定义兜底或订阅规则**。若存在有效的自定义 `MATCH`，写入后跳过订阅规则。否则仅在 `network_proxy=true` 时读取订阅文件中的 `rules:`。订阅目标 `DIRECT` 随聚合开关改为 `dual-direct` 或 `DIRECT`，保留 `REJECT`、`REJECT-DROP`、`PASS`，其余目标改为 `proxy-select`。
-    7. **自动兜底**。之前未输出 `MATCH` 时，网络代理开启则用 `MATCH,proxy-select`，仅聚合开启则用 `MATCH,dual-direct`，其余用 `MATCH,DIRECT`。
-  - 客户端仍报告 `rule`、`global`、`direct`。内核保持规则模式，内部 `na-mode` 选择器通过一次 PUT 切换策略。`rule` 选择 `PASS` 继续匹配业务规则。`global` 跳过进程、自定义和国内直连规则，有节点时通过 `na-global-only` 使用 `proxy-select`，节点不支持的 UDP 会被拒绝。仅启用聚合时全局走 `dual-direct`。`direct` 直接走 `DIRECT`。
-  - 进程识别依赖操作系统查询进程路径权限（管理员 / TUN 模式已满足）；非管理员系统代理模式下若目标进程为高权限/系统服务，或高频短连接在查表前已关闭导致识别失败，规则不命中并静默回落到后续规则 / `MATCH`。
-  - 仅开启聚合时不生成进程直连和订阅规则，仍应用门户、本地、自定义和国内直连规则，跳过依赖 `proxy-select` 或 `proxy-auto` 的行。
-  - 电脑系统代理与 TUN 都使用内核的 DNS 解析，只有 TUN 开启 `fake-ip`。节点和直连解析使用国内 DoH，启用 `cn_domain` 时相应的后缀和 `geosite:cn` 也走国内解析。代理节点可用时，其余域名通过 `proxy-select` 查询境外 DoH。未启用代理或固定出口正等待主网卡时使用国内解析。
+    5. **Windows 直连**　开启 `windows_direct` 时匹配系统探测、局域网发现与更新下载。
+    6. **国内直连**　先按后缀和域名库匹配，再按 IP 匹配。缺少本地规则库时跳过依赖该库的规则，通过 `rules_warning` 提示。域名开关开启时仍保留后缀匹配。
+    7. **自定义兜底或订阅规则**　若存在有效的自定义 `MATCH`，写入后跳过订阅规则。否则仅在 `network_proxy=true` 时读取订阅文件中的 `rules:`。订阅目标 `DIRECT` 随聚合开关改为 `dual-direct` 或 `DIRECT`，保留 `REJECT`、`REJECT-DROP`、`PASS`，其余目标改为 `proxy-select`。
+    8. **自动兜底**　之前未输出 `MATCH` 时，网络代理开启则用 `MATCH,proxy-select`，仅聚合开启则用 `MATCH,dual-direct`，其余用 `MATCH,DIRECT`。
+  - 客户端仍报告 `rule`、`global`、`direct`。内核保持规则模式，内部 `na-mode` 选择器通过一次 PUT 切换策略。`rule` 选择 `PASS` 继续匹配业务规则。`global` 跳过进程、自定义、Windows 和国内直连规则，有节点时通过 `na-global-only` 使用 `proxy-select`，节点不支持的 UDP 会被拒绝。仅启用聚合时全局走 `dual-direct`。`direct` 直接走 `DIRECT`。
+  - 进程识别依赖操作系统查询进程路径的权限。权限不足或连接已关闭时，依赖进程名的规则会跳过，继续检查域名等条件。
+  - 仅开启聚合时不生成用户进程直连名单和订阅规则，仍应用门户、本地、自定义、Windows 和国内直连规则，跳过依赖 `proxy-select` 或 `proxy-auto` 的行。
+  - 电脑系统代理与 TUN 都使用内核的 DNS 解析，只有 TUN 开启 `fake-ip`。节点和直连解析使用国内 DoH。`windows_direct` 和 `cn_domain` 分别控制 Windows 专用域名、国内后缀和 `geosite:cn` 的国内解析策略。代理节点可用时，其余域名通过 `proxy-select` 查询境外 DoH。未启用代理或固定出口正等待主网卡时使用国内解析。
 
 ## 订阅与测速任务
 

@@ -83,7 +83,7 @@ public sealed class ApiClient : IDisposable
         bool? pinProxy = null,
         bool? cnDomain = null,
         bool? cnIp = null,
-        bool? cnAggregate = null)
+        bool? cnAggregate = null, bool? windowsDirect = null, bool? windowsUpdateAggregate = null)
     {
         var payload = new Dictionary<string, object>();
         if (linkAggregation.HasValue) payload["link_aggregation"] = linkAggregation.Value;
@@ -92,6 +92,8 @@ public sealed class ApiClient : IDisposable
         if (cnDomain.HasValue) payload["cn_domain"] = cnDomain.Value;
         if (cnIp.HasValue) payload["cn_ip"] = cnIp.Value;
         if (cnAggregate.HasValue) payload["cn_aggregate"] = cnAggregate.Value;
+        if (windowsDirect.HasValue) payload["windows_direct"] = windowsDirect.Value;
+        if (windowsUpdateAggregate.HasValue) payload["windows_update_aggregate"] = windowsUpdateAggregate.Value;
         if (!string.IsNullOrWhiteSpace(mode)) payload["mode"] = mode;
         if (bypassProcesses is not null) payload["bypass_processes"] = bypassProcesses;
 

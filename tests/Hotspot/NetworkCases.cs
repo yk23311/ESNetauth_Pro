@@ -25,6 +25,11 @@ internal static class NetworkCases
                 throw new InvalidOperationException("模拟热点识别失败：" + message);
         }
 
+        Check(Inspect([ap with {Description="Microsoft Wi‑Fi Direct Virtual Adapter #4"},wan],new([wan.Id],[ap.Id])).Network!=null, "Wi‑Fi Direct 驱动的非断行连字符");
+        Check(Inspect([ap with {Description="Microsoft Wifi Direct Virtual Adapter #2"},wan],new([wan.Id],[ap.Id])).Network!=null, "WiFi Direct 驱动别名");
+        var report=HotspotDiagnostics.Describe(Inspect([ap,wan,tun],new([wan.Id],[ap.Id])),false,false,2,"");
+        Check(report.Contains("192.168.137.1") && report.Contains("以太网") && report.Contains("2") && report.Contains("已识别"),"诊断未识别当前 ICS 源和下游");
+        Check(HotspotDiagnostics.Describe(Inspect([]),false,false,0,"").Contains("等待"),"无热点不应诊断为已开启");
         Check(Inspect([]).Network == null, "无活动网卡");
         Check(Inspect([wan, tun], shared) is { Network: null, TunReady: true, TunShared: false },
             "热点已关闭，ICS 记录仍在");

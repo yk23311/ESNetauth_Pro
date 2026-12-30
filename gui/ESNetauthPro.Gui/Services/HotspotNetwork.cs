@@ -27,7 +27,23 @@ public sealed record HotspotNetwork(string Id, string Address, int PrefixLength,
     }
 }
 
-public sealed record HotspotSnapshot(HotspotNetwork? Network, bool TunReady, bool TunShared, string Detail);
+public sealed record HotspotSnapshot(HotspotNetwork? Network, bool TunReady, bool TunShared, string Detail)
+{
+    public string? Upstream { get; init; }
+}
+
+internal static class HotspotDiagnostics
+{
+    public static string Describe(HotspotSnapshot snapshot, bool active, bool pending, int usable, string detail)
+    {
+        string network = snapshot.Network is { } ap
+            ? $"已识别移动热点 · {ap.Name} · {ap.Address}/{ap.PrefixLength}"
+            : snapshot.Detail;
+        string state = pending ? "请先恢复原共享源" : active ? "自动共享运行中" : "自动共享未运行";
+        return $"{network}\nWindows 共享源 · {snapshot.Upstream ?? "未确认"}　可用线路 · {usable}\n{state}" +
+            (string.IsNullOrEmpty(detail) ? "" : $" · {detail}");
+    }
+}
 
 public interface IHotspotPlatform
 {
@@ -80,7 +96,8 @@ public sealed class WindowsHotspotPlatform : IHotspotPlatform
     private static bool IsCandidate(Adapter adapter)
     {
         // Descriptions come from the driver. Connection names are user-editable.
-        var description = adapter.Description;
+        var description = adapter.Description.Replace('‑','-')
+            .Replace("WiFi Direct","Wi-Fi Direct",StringComparison.OrdinalIgnoreCase);
         return !adapter.HasGateway && HotspotNetwork.IsValidHost(adapter.Address, adapter.PrefixLength) &&
             (description.Contains("Microsoft Wi-Fi Direct", StringComparison.OrdinalIgnoreCase) ||
              description.Contains("Microsoft Hosted Network", StringComparison.OrdinalIgnoreCase) ||
@@ -117,7 +134,10 @@ public sealed class WindowsHotspotPlatform : IHotspotPlatform
             !tunReady ? "TUN 网卡未就绪，可使用手动代理。" :
             sharing is not { Public.Length: 1, Private.Length: 1 } ? "无法确认 Windows 共享来源，可使用手动代理。" :
             "当前热点未共享 TUN，可使用手动代理。";
-        return new(network, tunReady, shared, detail);
+        return new(network, tunReady, shared, detail)
+        {
+            Upstream = sharing?.Public is [var source] ? adapters.FirstOrDefault(a => a.Id == source)?.Name : null
+        };
     }
 
     private static bool Overlaps(Adapter left, Adapter right) =>

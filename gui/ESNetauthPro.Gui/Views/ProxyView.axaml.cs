@@ -55,6 +55,9 @@ public partial class ProxyView : UserControl
     public event Action<bool>? HotspotRequested;
     public event Action<bool>? HotspotProxyRequested;
     public event Action<GatewayOptions?>? GatewayRequested;
+    public event Action? HotspotDiagnosticRequested;
+    public event Action? MobileStartRequested;
+    private bool _diagnosticBusy, _hotspotDetected, _desktopTun;
     public event Action<bool>? RuleDataRequested;
 
     public ProxyView()
@@ -123,6 +126,51 @@ public partial class ProxyView : UserControl
         UpdateSharingControls();
     }
 
+    public void SetHotspotDiagnostic(string detail, bool busy, bool detected = false)
+    {
+        _diagnosticBusy = busy;
+        _hotspotDetected = detected;
+        HotspotDiagnostic.Text = detail;
+        HotspotDiagnosisPanel.IsVisible = detail.Length > 0;
+        BtnCloseDiagnosis.IsEnabled = !busy;
+        UpdateSharingControls();
+    }
+
+    private void OnCloseDiagnosis(object? sender, RoutedEventArgs e)
+    {
+        if (!_diagnosticBusy) SetHotspotDiagnostic("", false);
+    }
+
+    private void OnDiagnoseHotspot(object? sender, RoutedEventArgs e)
+    {
+        if (BtnDiagnoseHotspot.IsEnabled && !_appCt.IsCancellationRequested) HotspotDiagnosticRequested?.Invoke();
+    }
+
+    private void OnRetryGateway(object? sender, RoutedEventArgs e)
+    {
+        if (BtnRetryGateway.IsVisible && ToggleGateway.IsEnabled) ToggleGateway.IsChecked = true;
+    }
+
+    private async void OnStartMobile(object? sender, RoutedEventArgs e)
+    {
+        if (!BtnStartMobile.IsEnabled || _appCt.IsCancellationRequested) return;
+        _confirmingGateway = true;
+        UpdateSharingControls();
+        bool accepted;
+        try
+        {
+            accepted = await Confirm.AskAsync(this, "开启 Windows 移动热点？",
+                "将使用 Windows 当前默认网络，沿用系统设置中的热点名称和密码。已开启的热点会保持现状。自动共享需要单独开启。", "开启热点");
+        }
+        catch (Exception) { ShowFeedback("无法确认开启，请使用 Windows 热点设置。", true); return; }
+        finally
+        {
+            _confirmingGateway = false;
+            UpdateSharingControls();
+        }
+        if (accepted && BtnStartMobile.IsEnabled && !_appCt.IsCancellationRequested) MobileStartRequested?.Invoke();
+    }
+
     private void OnHotspotSettings(object? sender, RoutedEventArgs e)
     {
         try
@@ -137,7 +185,9 @@ public partial class ProxyView : UserControl
 
     public void SetGatewayState(GatewayState state)
     {
+        if (state.Busy && !_diagnosticBusy) HotspotDiagnosisPanel.IsVisible = false;
         _gateway = state;
+        UpdateLoopHeading();
         GatewayStatus.Text = state.Status;
         GatewayStatus.Classes.Set("good", state.Enabled && !state.Busy);
         GatewayStatus.Classes.Set("warning", state.Busy || (!state.Enabled && state.Pending));
@@ -189,7 +239,7 @@ public partial class ProxyView : UserControl
         finally { _syncingGateway = false; }
 
         var manual = ToggleHotspot.IsChecked == true;
-        var busy = _gateway.Busy || _confirmingGateway;
+        var busy = _gateway.Busy || _confirmingGateway || _diagnosticBusy;
         var restore = !_gateway.Enabled && _gateway.Pending;
         // ICS recovery runs independently of the desktop core. When it fails,
         // expose only the existing automatic sharing panel and recovery action.
@@ -204,6 +254,11 @@ public partial class ProxyView : UserControl
         var missingNode = useProxy && ComboGatewayNode.SelectedIndex < 0;
         var canSubmit = _hostAvailable && !busy && !manual && !restore && !missingNode;
         ToggleGateway.IsEnabled = _gateway.Enabled ? _hostAvailable && !busy : canSubmit;
+        BtnDiagnoseHotspot.IsEnabled = !busy;
+        BtnStartMobile.IsVisible = !_gateway.Enabled && !restore && !(HotspotDiagnosisPanel.IsVisible && _hotspotDetected);
+        BtnStartMobile.IsEnabled = BtnStartMobile.IsVisible && _hostAvailable && !manual && !busy;
+        BtnRetryGateway.IsVisible = !_gateway.Enabled && !restore && !_gateway.Busy && _gateway.Detail.Length > 0;
+        BtnRetryGateway.IsEnabled = canSubmit;
         GatewayManualHint.IsVisible = manual;
         BtnRestoreGateway.IsVisible = restore;
         BtnRestoreGateway.IsEnabled = !busy;
@@ -402,6 +457,10 @@ public partial class ProxyView : UserControl
             ToggleCnDomain.IsChecked = status.CnDomain;
             ToggleCnIp.IsChecked = status.CnIp;
             ToggleCnAggregate.IsChecked = status.CnAggregate;
+            ToggleWindowsDirect.IsChecked = status.WindowsDirect;
+            ToggleWindowsUpdate.IsChecked = status.WindowsUpdateAggregate;
+            _desktopTun = status.TunNow && status.Running;
+            UpdateLoopHeading();
             PinProxyWarning.IsVisible = status.WaitingForPrimary;
             if (_waitingForPrimary != status.WaitingForPrimary)
             {
@@ -599,7 +658,7 @@ public partial class ProxyView : UserControl
 
     private void UpdateRuleControls()
     {
-        DomesticOptions.IsEnabled = BtnUpdateRuleData.IsEnabled = BtnRestoreRuleData.IsEnabled =
+        WindowsCard.IsEnabled = DomesticOptions.IsEnabled = BtnUpdateRuleData.IsEnabled = BtnRestoreRuleData.IsEnabled =
             !_isProxyMutating && !_ruleDataBusy;
     }
 
@@ -607,6 +666,15 @@ public partial class ProxyView : UserControl
     {
         if (_appCt.IsCancellationRequested || sender is not Button { IsEffectivelyEnabled: true }) return;
         RuleDataRequested?.Invoke(sender == BtnRestoreRuleData);
+    }
+
+    private void UpdateLoopHeading() => LoopHeading.Text = "TUN 内核防回环 · " +
+        (_desktopTun && _gateway.Enabled ? "电脑与热点" : _desktopTun ? "电脑" : _gateway.Enabled ? "热点" : "待命");
+
+    public void SetLoopStatus(long blocked, long lastUnix)
+    {
+        LoopStatus.Text = $"今日拦截 {blocked:N0} 次" + (lastUnix is > 0 and < 253402214400
+            ? $"　最近一次 {DateTimeOffset.FromUnixTimeSeconds(lastUnix).ToLocalTime():HH:mm:ss}" : "");
     }
 
     public void SetRouteTraffic(long direct, long proxied)
@@ -620,7 +688,7 @@ public partial class ProxyView : UserControl
         RouteRatioBar.Value = percent;
     }
 
-    private async void OnDomesticOptionChanged(object? sender, RoutedEventArgs e)
+    private async void OnRuleOptionChanged(object? sender, RoutedEventArgs e)
     {
         if (!_isInitialized || _isSyncingUi || _api is null || _appCt.IsCancellationRequested ||
             sender is not ToggleSwitch option || !option.IsEffectivelyEnabled) return;
@@ -634,10 +702,12 @@ public partial class ProxyView : UserControl
                 cnDomain: option == ToggleCnDomain ? enabled : null,
                 cnIp: option == ToggleCnIp ? enabled : null,
                 cnAggregate: option == ToggleCnAggregate ? enabled : null,
+                windowsDirect: option == ToggleWindowsDirect ? enabled : null,
+                windowsUpdateAggregate: option == ToggleWindowsUpdate ? enabled : null,
                 ct: _appCt);
             _markMutation?.Invoke();
             UpdateProxyStatus(updated);
-            ShowFeedback("已保存国内直连设置。", false);
+            ShowFeedback("已保存分流设置。", false);
         }
         catch (OperationCanceledException) when (_appCt.IsCancellationRequested)
         {
@@ -648,7 +718,7 @@ public partial class ProxyView : UserControl
             _isSyncingUi = true;
             try { option.IsChecked = !enabled; }
             finally { _isSyncingUi = false; }
-            ShowFeedback($"保存国内直连设置失败：{ex.Message}", true);
+            ShowFeedback($"保存分流设置失败：{ex.Message}", true);
         }
         finally
         {

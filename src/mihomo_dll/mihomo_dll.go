@@ -94,6 +94,7 @@ import (
 	mhttp "github.com/metacubex/http"
 	"github.com/metacubex/mihomo/adapter/outbound"
 	"github.com/metacubex/mihomo/common/structure"
+	"github.com/metacubex/mihomo/component/esnloop"
 	"github.com/metacubex/mihomo/component/resolver"
 	Cconst "github.com/metacubex/mihomo/constant"
 	P "github.com/metacubex/mihomo/constant/provider"
@@ -580,6 +581,15 @@ func mihomo_validate_provider(provider *C.char) (rc C.int) {
 		return 1
 	}
 	return 0
+}
+
+//export mihomo_loop_stats
+func mihomo_loop_stats(blocked, lastUnix *C.longlong) {
+	n, t := esnloop.Stats()
+	if blocked != nil && lastUnix != nil {
+		*blocked = C.longlong(n)
+		*lastUnix = C.longlong(t)
+	}
 }
 
 //export mihomo_route_totals

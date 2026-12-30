@@ -29,6 +29,56 @@ public partial class MainWindow
         return GatewayPlan.Create(links,proxy,options,stamp);
     }
 
+    private async void DiagnoseHotspot()
+    {
+        if (_isExiting || _cts.IsCancellationRequested || _changingGateway || GatewayStopping) return;
+        ProxyPage.SetHotspotDiagnostic("正在读取热点网卡与 Windows 共享源…", true);
+        string report;
+        bool detected = false;
+        try
+        {
+            int usable = _gatewayLinks?.Links.Count(l => l.IsActive && l.Online &&
+                !string.IsNullOrWhiteSpace(l.Name) &&
+                !l.Name.Equals(GatewayPlan.Device,StringComparison.OrdinalIgnoreCase) &&
+                !l.Name.Equals(WindowsHotspotPlatform.TunName,StringComparison.OrdinalIgnoreCase)) ?? 0;
+            // A delayed HNetShare query must not hold the stop/recovery gate.
+            var snapshot = await ReadHotspotAsync(_cts.Token);
+            var state = _gateway.State;
+            detected = snapshot.Network != null;
+            string detail = state.Enabled && _gateway.LastStats is { } stats
+                ? $"专用路由 {stats.TunnelAddress}/30" : "";
+            report = HotspotDiagnostics.Describe(snapshot, state.Enabled, state.Pending, usable, detail);
+        }
+        catch (OperationCanceledException) { return; }
+        catch (Exception) { report = "未能读取移动热点状态。请检查 Windows 共享信息及权限。"; }
+        if (!_isExiting) ProxyPage.SetHotspotDiagnostic(report, false, detected);
+    }
+
+    private static Task<HotspotSnapshot> ReadHotspotAsync(CancellationToken ct) =>
+        Task.Run(new WindowsHotspotPlatform().Inspect, ct).WaitAsync(TimeSpan.FromSeconds(6), ct);
+
+    private async void StartMobile()
+    {
+        if (_isExiting || _cts.IsCancellationRequested || _shutdownCancelPending || _changingGateway ||
+            GatewayStopping || _gateway.State.Enabled || _gateway.State.Pending || _hotspot.State.Enabled) return;
+        ProxyPage.SetHotspotDiagnostic("正在请求 Windows 开启移动热点…", true);
+        try
+        {
+            var snapshot = await ReadHotspotAsync(_cts.Token);
+            if (_isExiting || _cts.IsCancellationRequested) return;
+            bool detected = snapshot.Network != null;
+            // The default profile may differ from the original ICS upstream.
+            string result = detected ? "已识别移动热点，保留现有共享源。可直接开启自动共享。" :
+                await HotspotMobile.StartAsync(_cts.Token);
+            if (!_isExiting) ProxyPage.SetHotspotDiagnostic(result, false, detected);
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception)
+        {
+            if (!_isExiting) ProxyPage.SetHotspotDiagnostic("请在 Windows 移动热点设置中检查状态。", false);
+        }
+    }
+
     // UI requests and background refreshes share one serialized ICS owner.
     // Dropping a stale poll must never restart a disabled hotspot.
     private async void RequestGateway(GatewayOptions? options)

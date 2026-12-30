@@ -9,9 +9,10 @@ static void Check(bool ok, string reason)
 }
 
 NetworkCases.Run();
+MobileCases.Run();
 SharingCases.Run();
 RouteCases.Run();
-Console.WriteLine("PASS  ICS identity, rollback, route lifetime, external edits and metrics (memory tables)");
+Console.WriteLine("PASS  Simulated mobile hotspot, ICS, rollback, on-link selection, route lifetime, delayed registration, metrics and external edits (memory tables)");
 GatewayCases.Run();
 Console.WriteLine("PASS  Windows adapter selection, overlapping subnets and ICS pairing (synthetic)");
 

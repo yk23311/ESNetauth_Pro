@@ -2618,12 +2618,14 @@ static void proxy_bypass_processes(void)
           p_q < p_wc && p_wc < p_sub_conflict && p_sub_conflict < p_sub);
     free(yaml);
 
-    /* 4) build_config with np=false, la=true must NOT emit PROCESS-NAME / PROCESS-NAME-WILDCARD rules. */
+    /* Aggregation alone must not activate the user process bypass list.
+     * Service-specific AND rules may include a process predicate. */
     yaml = na_proxy_build_config_for_test(f.app->proxy, true, false, true, "Ethernet", "Wi-Fi",
                                           sample_sub, err, sizeof err);
     CHECK(yaml != NULL);
     CHECK(strstr(yaml, "\nfind-process-mode: strict\n") != NULL);
-    CHECK(strstr(yaml, "PROCESS-NAME") == NULL);
+    CHECK(!strstr(yaml, "  - 'PROCESS-NAME,") && !strstr(yaml, "  - 'PROCESS-NAME-WILDCARD,"));
+    CHECK(strstr(yaml, "(NETWORK,udp),(DST-PORT,3544),(PROCESS-NAME,svchost.exe))"));
     CHECK(strstr(yaml, "MATCH,dual-direct") != NULL);
     free(yaml);
 
@@ -3075,6 +3077,8 @@ static void proxy_rules(void)
     CHECK(na_json_bool(na_json_get(st, "cn_domain"), false));
     CHECK(na_json_bool(na_json_get(st, "cn_ip"), false));
     CHECK(na_json_bool(na_json_get(st, "cn_aggregate"), false));
+    CHECK(na_json_bool(na_json_get(st, "windows_direct"), false));
+    CHECK(na_json_bool(na_json_get(st, "windows_update_aggregate"), false));
     na_json_free(st);
 
     char* yaml = na_proxy_build_config_for_test(f.app->proxy, false, true, true, "Ethernet", NULL,
@@ -3169,16 +3173,17 @@ static void proxy_rules(void)
     const char* r_rej = strstr(rules_pos, "  - 'DOMAIN-KEYWORD,ads,REJECT'\n");
     const char* r_quote = strstr(rules_pos, "  - 'PROCESS-NAME,a''b.exe,DIRECT'\n");
     const char* r_and = strstr(rules_pos, "  - 'AND,((DOMAIN,x.test),(NETWORK,UDP)),PASS'\n");
+    const char* r_win = strstr(rules_pos, "  - DOMAIN-SUFFIX,windowsupdate.com,dual-direct\n");
     const char* r_cn = strstr(rules_pos, "  - DOMAIN-SUFFIX,cn,dual-direct\n");
     const char* r_sub_d = strstr(rules_pos, "  - 'DOMAIN-SUFFIX,sub-direct.test,dual-direct'\n");
     const char* r_sub_p = strstr(rules_pos, "  - 'DOMAIN-SUFFIX,sub-proxy.test,proxy-select'\n");
     const char* r_match = strstr(rules_pos, "  - 'MATCH,proxy-select'\n");
     CHECK(r_bp && r_portal && r_local && r_cgnat && r_src && r_eth && r_wifi && r_dual &&
-          r_auto && r_psel && r_rej && r_quote && r_and && r_cn && r_sub_d && r_sub_p && r_match);
+          r_auto && r_psel && r_rej && r_quote && r_and && r_win && r_cn && r_sub_d && r_sub_p && r_match);
     CHECK(r_portal < r_rej && r_rej < r_bp && r_bp < r_local && r_local < r_cgnat && r_cgnat < r_src &&
           r_src < r_eth && r_eth < r_wifi && r_wifi < r_dual && r_dual < r_auto &&
           r_auto < r_psel && r_psel < r_quote && r_quote < r_and &&
-          r_and < r_cn && r_cn < r_sub_d && r_sub_d < r_sub_p && r_sub_p < r_match);
+          r_and < r_win && r_win < r_cn && r_cn < r_sub_d && r_sub_d < r_sub_p && r_sub_p < r_match);
     CHECK(count_substr(rules_pos, "MATCH,") == 1);
     CHECK(strstr(rules_pos, ".bad") == NULL);
     CHECK(strstr(rules_pos, "missing-target") == NULL);

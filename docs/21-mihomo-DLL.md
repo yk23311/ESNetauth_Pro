@@ -12,6 +12,8 @@
 | --- | --- |
 | `src/mihomo_dll/mihomo_dll.go` | Go cgo 包装源码（导出 C ABI、日志重定向、完整停机与重启支持） |
 | `src/mihomo_dll/mihomo_dll.h` | C 侧 ABI 函数指针定义头文件 |
+| `src/mihomo_dll/stats/route.go` | 按出口累计直连与代理流量 |
+| `src/mihomo_dll/loop/guard.go` | 内核出口套接字登记、Windows 接口绑定判断、TUN 防回环和命中统计 |
 | `tools/build_mihomo_dll.ps1` | 可复现构建脚本，将产物输出至 `build/mihomo.dll` |
 | `src/apps/websrv/proxy.c` | 移除 `CreateProcessW`/`TerminateProcess`，改为按需加载并调用 `mihomo.dll` |
 | `tests/test_mihomo_dll.c` | 独立 CTest 验证程序（使用临时空闲端口，不触碰 7899/9099/8888） |
@@ -23,6 +25,7 @@
 | 符号 | 签名 | 说明 |
 | --- | --- | --- |
 | `mihomo_route_totals` | `void mihomo_route_totals(long long* direct, long long* proxied)` | 返回当前进程直连和代理的上下行累计字节，桌面和热点各自读数。统计不包含内部拨号和健康检查 |
+| `mihomo_loop_stats` | `void mihomo_loop_stats(long long* blocked, long long* lastUnix)` | 两个指针均有效时写入当前进程的防回环命中次数与最后命中的 Unix 时间戳（秒）。首次命中前均为 0 |
 | `mihomo_validate_provider` | `int mihomo_validate_provider(const char* provider)` | 使用上游 YAML 库、配置类型和结构解码器，检查非空节点、重复名称、类型和必填字段。成功返回 0，格式无效返回非 0。旧版 DLL 缺少此导出时拒绝覆盖订阅与节点 |
 | `mihomo_set_log_file` | `int mihomo_set_log_file(const char* log_path)` | 将 mihomo 的 `logrus` 输出重定向到指定文件（追加写入，超过 5 MB 自动轮转为 `.1`）；传 `NULL` 或 `""` 关闭并释放文件句柄 |
 | `mihomo_start` | `int mihomo_start(const char* home_dir, const char* config_path)` | 设置 HomeDir/ConfigPath，预检 `external-controller` 端口，先执行 `executor.ApplyConfig` 并校验 `mixed-port` 与 TUN（若启用）再启动 ExternalController，最后通过带 `Bearer <secret>` 的 `GET /version` 校验就绪后才置位运行标志；返回 `0` 成功，非 `0` 失败 |
@@ -36,7 +39,31 @@
 
 `tools/build_mihomo_dll.ps1` 通过 Go 构建覆盖文件在固定版本的 TCP 和 UDP 计数位置累加字节。每条连接只在创建时判断一次出口，代理节点的底层直连不会重复计数。构建时还限定 MMDB 使用 `geoip.metadb`，避免误读旧库。手动热点直连入口使用直连解析器，并按同一 IP 检查私网范围和拨号。所有覆盖只在本次构建生效，不改写上游源码。
 
-打包脚本核对包装源码、`stats/route.go`、构建脚本和 DLL 的 SHA-256。可以从项目根目录执行 `go test src/mihomo_dll/stats/route.go src/mihomo_dll/stats/route_test.go` 离线验证计数分类。另可在已缓存依赖的固定上游仓库使用 `go run -mod=readonly <本项目绝对路径>/tests/RuleData/offline.go <GeoSite.dat路径> <geoip.metadb路径>` 检查内置域名和地址样本，程序只查询文件。
+可以从项目根目录执行 `go test src/mihomo_dll/stats/route.go src/mihomo_dll/stats/route_test.go` 离线验证计数分类。另可在已缓存依赖的固定上游仓库使用 `go run -mod=readonly <本项目绝对路径>/tests/RuleData/offline.go <GeoSite.dat路径> <geoip.metadb路径>` 检查内置域名和地址样本，程序只查询文件。
+
+## RC3 的 TUN 防回环
+
+同一内核的多个聚合出口和代理组共享一张活动套接字表。构建脚本用 Go `-overlay` 将 `loop/guard.go` 映射到 `component/esnloop`，在 `component/dialer` 的原生拨号、TCP 快速打开和 UDP 监听路径登记出口。在 `tunnel/tunnel.go` 的 TUN 入口，内核先检查是否重新捕获了自己的出站流量，再进行地址解析、分流或 UDP NAT 查表。命中时关闭这次 TCP 入站或丢弃该 UDP 包。规则模式和全局模式都执行此检查。
+
+- **TCP 和已连接的 UDP** 按协议、本地地址和端口、对端地址和端口匹配。TCP 建连期间还会通过原始套接字核对本地端点。已关闭的套接字即使尚未被垃圾回收，也不能命中。
+- **无连接 UDP** 允许一个套接字发往多个目的地，只核对活动的本地端点。绑定 `0.0.0.0` 或 `::` 时还要求源 IP 属于本机，避免仅凭端口拦截热点设备。无法确认源 IP 时跳过这项拦截。多个发送方实际共用同一通配端口时，无法仅凭入站包进一步区分它们。
+- **出口绑定** 拒绝将 `ESNetauth-TUN` 和 `ESNetauth-Hotspot` 选作内核的拨号接口。Windows 使用双栈通配 UDP 套接字访问 IPv4 目标时，校验 IPv4 的接口绑定结果，保留物理网卡选择和原有拨号钩子。
+
+检查范围限于当前进程中上述拨号路径登记的套接字。其他进程、自行创建套接字的第三方拨号器、回环地址及非 TUN 入口不在这项检查内。客户端更新、订阅和手动热点入口仍按各自原有策略处理，程序不会按整个 EXE 名称放行流量。
+
+`blocked` 按被拦截的 TCP 入站次数和 UDP 包数累计，同一 UDP 会话可能多次命中。该值不参与流量字节统计。出口绑定失败、上游其他拦截和未进入 TUN 的流量均不计入。桌面与热点工作进程各自计数，同一进程内停启内核不会清零。旧 DLL 缺少此导出时，GUI 读取结果默认为两个 0，因此仅凭零值无法确认新版保护已加载。
+
+### 离线模拟
+
+在 Windows 项目根目录运行以下命令。测试使用模拟套接字和内存中的地址表，覆盖通配 UDP、本机与热点来源、端口复用、TCP 建连与失败清理、拨号钩子、双栈绑定和并发计数。测试不启动内核、不创建网卡，也不验证真实的系统路由。
+
+```powershell
+$env:GOPROXY = 'off'
+$env:GOSUMDB = 'off'
+$env:GOTOOLCHAIN = 'local'
+$env:GOTELEMETRY = 'off'
+go test -v src/mihomo_dll/loop/guard.go src/mihomo_dll/loop/guard_test.go
+```
 
 ## 可复现构建方法
 
@@ -66,11 +93,14 @@ powershell -NoProfile -ExecutionPolicy Bypass `
   -Proxy 'http://127.0.0.1:7899'
 ```
 
-构建脚本要点：
-- 临时将 `src/mihomo_dll/mihomo_dll.go` 放入 `$MihomoSrc\cmd\esnetauth_mihomo_dll\main.go`（结束后 `finally` 自动删除），直接复用上游 `v1.19.35` 的 `go.mod`/`go.sum` 与 `replace` 声明。
+使用已缓存的依赖离线构建时，可保留上一节的 Go 环境变量并省略 `-Proxy`。脚本要求上游 Git 工作区干净，标签为 `v1.19.35`，提交为 `af0c8cd6fe314e01cad8bb6bfbe3df717262a1a0`。构建过程如下。
+
+- 将 `src/mihomo_dll/mihomo_dll.go` 临时复制为 `$MihomoSrc\cmd\esnetauth_mihomo_dll_<进程号>_<随机串>\main.go`，复用上游的 `go.mod`、`go.sum` 和 `replace` 声明。脚本在该临时目录生成覆盖文件，核对插入点并在结束时清理。
 - 使用 `CGO_ENABLED=1 GOOS=windows GOARCH=amd64`、`-buildmode=c-shared -tags with_gvisor -trimpath`。
 - 通过 `-ldflags` 注入 `github.com/metacubex/mihomo/constant.Version=v1.19.35` 与 UTC 构建时间。
 - 设置 `CGO_LDFLAGS="-static-libgcc -Wl,-Bstatic -lpthread -Wl,-Bdynamic"`，使 `mihomo.dll` 仅依赖 Windows 系统库（`KERNEL32.dll` + UCRT `api-ms-win-crt-*`），不依赖任何 MinGW 运行时 DLL。
+
+构建成功后保留 DLL 同目录的 `mihomo.dll.build.json`。`installer/build_installer.ps1` 会核对版本、提交和五个 SHA-256 值。它们分别对应 DLL（`sha256`）、包装源码（`wrapperSha256`）、分流计数（`routeSha256`）、防回环源码（`loopSha256`）和构建脚本（`builderSha256`）。可用 `Get-FileHash -Algorithm SHA256` 对照本次构建记录。构建时间写入 DLL，因此分次构建的二进制哈希可能不同。
 
 ### 3. 构建宿主 DLL 与 GUI
 

@@ -238,11 +238,18 @@ internal static class GatewayCases
 
     private static void ExerciseWorker(GatewayPlan plan)
     {
-        Invalid(()=>HotspotWorker.EnsureAvailable("esnetauth-hotspot", []));
-        Invalid(()=>HotspotWorker.EnsureAvailable("disabled", [(IPAddress.Parse("198.19.254.3"),32)]));
-        Invalid(()=>HotspotWorker.EnsureAvailable("overlap", [(IPAddress.Parse("198.18.2.1"),15)]));
-        HotspotWorker.EnsureAvailable("ESNetauth-TUN", [(IPAddress.Parse("198.18.0.1"),16)]);
-        HotspotWorker.EnsureAvailable("adjacent", [(IPAddress.Parse("198.19.254.5"),30)]);
+        var occupied = new (IPAddress Address, int Prefix)[] {
+            (IPAddress.Parse("198.18.0.1"), 16), (IPAddress.Parse("198.19.254.3"), 32) };
+        string fallback=HotspotWorker.SelectAddress(["Desktop","VPN"],occupied);
+        Assert(fallback=="198.19.253.1", "conflicting /30 should use a free pool entry");
+        Assert(HotspotWorker.SelectAddress([],[])==GatewayPlan.Address,"default subnet changed");
+        Invalid(()=>HotspotWorker.SelectAddress(["ESNetauth-Hotspot"],[]));
+        Invalid(()=>HotspotWorker.SelectAddress([], [(IPAddress.Parse("198.18.1.1"),15)]));
+        using (var rendered=JsonDocument.Parse((plan with { TunnelAddress=fallback }).Render(12345,"fake")))
+            Assert(rendered.RootElement.GetProperty("dns").GetProperty("fake-ip-range").GetString()==fallback+"/30","selected range not passed to TUN");
+        Invalid(()=>HotspotWorker.SelectAddress(["esnetauth-hotspot"], []));
+        Assert(HotspotWorker.SelectAddress(["ESNetauth-TUN","adjacent"],
+            [(IPAddress.Parse("198.18.0.1"),16),(IPAddress.Parse("198.19.254.5"),30)])==GatewayPlan.Address,"adjacent");
         var session=Guid.NewGuid();
         var start=JsonSerializer.Serialize(new HotspotWorker.Command("start",plan,session));
         var sent=JsonSerializer.Deserialize<HotspotWorker.Command>(start)!;
@@ -309,6 +316,16 @@ internal static class GatewayCases
         int starts=f.Events.Count(x=>x=="start");
         gateway.Apply(plan);
         Assert(f.Events.Count(x=>x=="start")==starts && !gateway.State.Enabled,"no hotspot");
+        f.NoHotspot=false;
+        f.BeforeStart=_=>throw new InvalidOperationException("Windows 无法在专用网卡上选择热点路由。");
+        int attachCount=f.Events.Count(e=>e=="attach");
+        gateway.Apply(plan);
+        Assert(!gateway.State.Enabled && !gateway.State.Pending && !gateway.OwnsSession &&
+            gateway.State.Detail.Contains("专用网卡") && f.Events.Count(e=>e=="attach")==attachCount, "route failure must not change ICS");
+        f.BeforeStart=null;
+        gateway.Apply(plan);
+        Assert(gateway.State.Enabled && f.Events.Count(e=>e=="attach")==attachCount+1, "hotspot retry failed");
+        gateway.Stop();
         Console.WriteLine("PASS  Transparent sharing start, counters, rollback, retry, lost share and inactive hotspot (fakes)");
     }
 
@@ -324,7 +341,8 @@ internal static class GatewayCases
         public GatewayStats Read() => Stats;
         public void UpdateLinks(GatewayPlan plan) => Events.Add("links");
         public void Stop() { Running=false; Events.Add("stop"); }
-        public void Attach(HotspotNetwork network) {
+        public string TunnelAddress => GatewayPlan.Address;
+        public void Attach(HotspotNetwork network, string expectedAddress = GatewayPlan.Address) {
             Events.Add("attach");
             Pending=Attached=true;
             if(AttachFailure) throw new InvalidOperationException("simulated failure");

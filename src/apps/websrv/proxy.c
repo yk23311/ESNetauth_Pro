@@ -79,8 +79,9 @@ struct route_config {
     bool eth, wifi;
 };
 
-struct cn_settings {
-    bool domain, ip, aggregate;
+struct routing_settings {
+    bool cn_domain, cn_ip, cn_aggregate;
+    bool windows_direct, windows_update_aggregate;
 };
 
 struct na_proxy {
@@ -116,7 +117,7 @@ struct na_proxy {
     bool link_aggregation; /* 直连按可用线路加权分配 */
     bool network_proxy;    /* 网络代理：使用订阅节点 */
     bool pin_proxy;        /* 订阅节点、健康检查和测速只走主网卡 */
-    struct cn_settings cn;
+    struct routing_settings routing;
     struct bypass_list bypass;
     char updated_at[40];
     unsigned long long upload, download, total;
@@ -817,23 +818,31 @@ static void settings_defaults(struct na_proxy* p)
     p->link_aggregation = false;
     p->network_proxy = false;
     p->pin_proxy = false;
-    p->cn = (struct cn_settings){.domain = true, .ip = true, .aggregate = true};
+    p->routing = (struct routing_settings){
+        .cn_domain = true, .cn_ip = true, .cn_aggregate = true,
+        .windows_direct = true, .windows_update_aggregate = true
+    };
     memset(&p->bypass, 0, sizeof(p->bypass));
 }
 
-static struct cn_settings read_cn_settings(const na_json_t* j, struct cn_settings current)
+static struct routing_settings read_routing_settings(const na_json_t* j, struct routing_settings current)
 {
-    return (struct cn_settings){
-        .domain = na_json_bool(na_json_get(j, "cn_domain"), current.domain),
-        .ip = na_json_bool(na_json_get(j, "cn_ip"), current.ip),
-        .aggregate = na_json_bool(na_json_get(j, "cn_aggregate"), current.aggregate)
+    return (struct routing_settings){
+        .cn_domain = na_json_bool(na_json_get(j, "cn_domain"), current.cn_domain),
+        .cn_ip = na_json_bool(na_json_get(j, "cn_ip"), current.cn_ip),
+        .cn_aggregate = na_json_bool(na_json_get(j, "cn_aggregate"), current.cn_aggregate),
+        .windows_direct = na_json_bool(na_json_get(j, "windows_direct"), current.windows_direct),
+        .windows_update_aggregate = na_json_bool(na_json_get(j, "windows_update_aggregate"),
+                                                current.windows_update_aggregate)
     };
 }
 
-static void write_cn_settings(na_json_writer_t* w, struct cn_settings cn)
+static void write_routing_settings(na_json_writer_t* w, struct routing_settings r)
 {
-    na_json_write(w, ",\"cn_domain\":%s,\"cn_ip\":%s,\"cn_aggregate\":%s",
-                  jb(cn.domain), jb(cn.ip), jb(cn.aggregate));
+    na_json_write(w, ",\"cn_domain\":%s,\"cn_ip\":%s,\"cn_aggregate\":%s"
+                     ",\"windows_direct\":%s,\"windows_update_aggregate\":%s",
+                  jb(r.cn_domain), jb(r.cn_ip), jb(r.cn_aggregate),
+                  jb(r.windows_direct), jb(r.windows_update_aggregate));
 }
 
 static void settings_make_secret(struct na_proxy* p)
@@ -873,7 +882,7 @@ static bool settings_save(struct na_proxy* p)
                   jb(p->want_system_proxy), jb(p->want_tun), jb(p->link_aggregation), jb(p->network_proxy),
                   jb(proxy_core_needed(p)));
     na_json_write(&w, ",\n\"pin_proxy\":%s", jb(p->pin_proxy));
-    write_cn_settings(&w, p->cn);
+    write_routing_settings(&w, p->routing);
     na_json_write(&w, ",\n\"updated_at\":");
     na_json_write_string(&w, p->updated_at);
     na_json_write(&w, ",\n\"upload\":%llu,\n\"download\":%llu,\n\"total\":%llu,\n\"expire\":%lld",
@@ -941,7 +950,7 @@ static void settings_load(struct na_proxy* p)
     p->want_system_proxy = na_json_bool(na_json_get(j, "system_proxy"), false);
     p->want_tun = na_json_bool(na_json_get(j, "tun"), false);
     p->pin_proxy = na_json_bool(na_json_get(j, "pin_proxy"), false);
-    p->cn = read_cn_settings(j, p->cn);
+    p->routing = read_routing_settings(j, p->routing);
     const na_json_t* la_node = na_json_get(j, "link_aggregation");
     const na_json_t* np_node = na_json_get(j, "network_proxy");
     if (la_node != NULL || np_node != NULL) {
@@ -2192,6 +2201,28 @@ static void emit_hotspot_guard(abuf* b)
 /* .cn / .中国 / .公司 / .网络 are also useful without GeoSite.dat. */
 static const char* const cn_suffixes[] = {"cn", "xn--fiqs8s", "xn--55qx5d", "xn--io0a7i"};
 
+/* Keep DNS and routing in sync. Only suffix-match dedicated update and
+ * Store delivery zones, never Microsoft sign-in, telemetry or general CDNs.
+ * https://learn.microsoft.com/windows/privacy/manage-windows-11-endpoints */
+static const struct {
+    const char* host;
+    enum { WIN_SERVICE, WIN_TEREDO, WIN_UPDATE, WIN_UPDATE_ZONE } kind;
+} windows_endpoints[] = {
+    {"www.msftconnecttest.com", WIN_SERVICE},
+    {"ipv6.msftconnecttest.com", WIN_SERVICE},
+    {"www.msftncsi.com", WIN_SERVICE},
+    {"dns.msftncsi.com", WIN_SERVICE},
+    {"time.windows.com", WIN_SERVICE},
+    {"teredo.ipv6.microsoft.com", WIN_TEREDO},
+    {"win10.ipv6.microsoft.com", WIN_TEREDO},
+    {"win1910.ipv6.microsoft.com", WIN_TEREDO},
+    {"windowsupdate.com", WIN_UPDATE_ZONE},
+    {"windowsupdate.microsoft.com", WIN_UPDATE_ZONE},
+    {"update.microsoft.com", WIN_UPDATE_ZONE},
+    {"delivery.mp.microsoft.com", WIN_UPDATE_ZONE},
+    {"definitionupdates.microsoft.com", WIN_UPDATE}
+};
+
 static void emit_dns(abuf* b, const struct na_proxy* p, bool use_proxy, const struct geo_files* geo)
 {
     static const char local[] = "['https://dns.alidns.com/dns-query', 'https://doh.pub/dns-query']";
@@ -2205,8 +2236,14 @@ static void emit_dns(abuf* b, const struct na_proxy* p, bool use_proxy, const st
     abuf_printf(b, "  default-nameserver: [223.5.5.5, 119.29.29.29]\n"
                    "  proxy-server-nameserver: %s\n  direct-nameserver: %s\n  nameserver: %s\n",
                 local, local, use_proxy ? remote : local);
-    if (use_proxy && p->cn.domain) {
-        abuf_adds(b, "  nameserver-policy:\n");
+    if (!use_proxy || (!p->routing.cn_domain && !p->routing.windows_direct)) return;
+    abuf_adds(b, "  nameserver-policy:\n");
+    if (p->routing.windows_direct) {
+        for (size_t i = 0; i < sizeof windows_endpoints / sizeof *windows_endpoints; ++i)
+            abuf_printf(b, "    '%s%s': %s\n", windows_endpoints[i].kind == WIN_UPDATE_ZONE ? "+." : "",
+                        windows_endpoints[i].host, local);
+    }
+    if (p->routing.cn_domain) {
         for (size_t i = 0; i < sizeof cn_suffixes / sizeof *cn_suffixes; ++i)
             abuf_printf(b, "    '+.%s': %s\n", cn_suffixes[i], local);
         if (geo->available & GEO_SITE) abuf_printf(b, "    'geosite:cn': %s\n", local);
@@ -2229,16 +2266,43 @@ static void emit_local_rules(abuf* b)
                  "  - IP-CIDR6,fe80::/10,DIRECT,no-resolve\n");
 }
 
+static void emit_windows_rules(abuf* b, const char* single, const char* updates)
+{
+    /* Discovery, link-local multicast and limited broadcast must stay on the
+     * local network. Never send DHCP, mDNS or SSDP to a weighted uplink. */
+    abuf_adds(b, "  - IP-CIDR,224.0.0.0/24,DIRECT,no-resolve\n"
+                 "  - IP-CIDR,239.255.255.250/32,DIRECT,no-resolve\n"
+                 "  - IP-CIDR,255.255.255.255/32,DIRECT,no-resolve\n"
+                 "  - IP-CIDR6,ff02::/16,DIRECT,no-resolve\n");
+    /* Teredo and Windows Time may arrive as plain UDP to a numeric IP.
+     * Require a service process then. Known Teredo names still work when
+     * process lookup is unavailable. No process-wide or port-only bypass. */
+    abuf_printf(b, "  - 'AND,((NETWORK,udp),(DST-PORT,3544),(PROCESS-NAME,svchost.exe)),%s'\n"
+                   "  - 'AND,((NETWORK,udp),(DST-PORT,123),(PROCESS-NAME,svchost.exe)),%s'\n",
+                single, single);
+    for (size_t i = 0; i < sizeof windows_endpoints / sizeof *windows_endpoints; ++i) {
+        const char* host = windows_endpoints[i].host;
+        switch (windows_endpoints[i].kind) {
+            case WIN_SERVICE: abuf_printf(b, "  - DOMAIN,%s,%s\n", host, single); break;
+            case WIN_TEREDO:
+                abuf_printf(b, "  - 'AND,((NETWORK,udp),(DST-PORT,3544),(DOMAIN,%s)),%s'\n", host, single);
+                break;
+            case WIN_UPDATE: abuf_printf(b, "  - DOMAIN,%s,%s\n", host, updates); break;
+            case WIN_UPDATE_ZONE: abuf_printf(b, "  - DOMAIN-SUFFIX,%s,%s\n", host, updates); break;
+        }
+    }
+}
+
 static void emit_cn_rules(abuf* b, const struct na_proxy* p, struct geo_files* geo)
 {
-    const char* target = p->link_aggregation && p->cn.aggregate ? "dual-direct" : "DIRECT";
-    if (p->cn.domain) {
+    const char* target = p->link_aggregation && p->routing.cn_aggregate ? "dual-direct" : "DIRECT";
+    if (p->routing.cn_domain) {
         for (size_t i = 0; i < sizeof cn_suffixes / sizeof *cn_suffixes; ++i)
             abuf_printf(b, "  - DOMAIN-SUFFIX,%s,%s\n", cn_suffixes[i], target);
         if (have_rule_data(geo, "GEOSITE", "CN")) abuf_printf(b, "  - GEOSITE,CN,%s\n", target);
     }
     /* Allow resolution so the IP check also covers names absent from GeoSite. */
-    if (p->cn.ip && have_rule_data(geo, "GEOIP", "CN")) abuf_printf(b, "  - GEOIP,CN,%s\n", target);
+    if (p->routing.cn_ip && have_rule_data(geo, "GEOIP", "CN")) abuf_printf(b, "  - GEOIP,CN,%s\n", target);
 }
 
 static char* build_config_with_nics(struct na_proxy* p, const struct nics* n, const char* sub,
@@ -2252,7 +2316,7 @@ static char* build_config_with_nics(struct na_proxy* p, const struct nics* n, co
     const bool main_is_wifi = primary ? n->primary_type == NA_IF_TYPE_WIFI : p->app->main_nic == NA_NIC_WIFI;
     const bool need_eth = la || (primary ? n->primary_type == NA_IF_TYPE_ETHERNET : !main_is_wifi);
     const bool need_wifi = la || main_is_wifi;
-    const char* main_direct = need_wifi ? "wifi-direct" : need_eth ? "eth-direct" : "main-direct";
+    const char* main_direct = main_is_wifi ? "wifi-direct" : need_eth ? "eth-direct" : "main-direct";
     const char* pin_name = dynamic || n->primary[0] ? n->primary : (main_is_wifi ? n->wifi : n->eth);
     const bool wait_primary = pin && !pin_name[0];
     if (!dynamic && !primary && ((need_eth && n->eth[0] == '\0') || (need_wifi && n->wifi[0] == '\0'))) {
@@ -2351,6 +2415,11 @@ static char* build_config_with_nics(struct na_proxy* p, const struct nics* n, co
                       "    filter: '^na-e-[0-9]+-0$'\n    empty-fallback: REJECT\n    hidden: true\n"
                       "  - name: wifi-direct\n    type: select\n    use: [na-links]\n"
                       "    filter: '^na-w-[0-9]+-0$'\n    empty-fallback: REJECT\n    hidden: true\n");
+        /* Slot zero on the first eligible adapter exists at any weight.
+         * Provider refresh follows hotplug without pinning the proxy node. */
+        if (p->routing.windows_direct)
+            abuf_adds(&b, "  - name: na-windows-direct\n    type: select\n    use: [na-links]\n"
+                          "    filter: '^na-[ewo]-0-0$'\n    empty-fallback: REJECT\n    hidden: true\n");
     } else if (la) {
         abuf_adds(&b, "  - name: dual-direct\n    type: load-balance\n    strategy: round-robin\n    proxies: [eth-direct, wifi-direct]\n"
                       "    url: http://connect.rom.miui.com/generate_204\n    interval: 20\n    lazy: false\n");
@@ -2391,7 +2460,7 @@ static char* build_config_with_nics(struct na_proxy* p, const struct nics* n, co
     if (np || la) emit_local_rules(&b);
 
     /* Parse rules.txt once. Rejects precede the process bypass, while explicit
-     * routes precede domestic defaults and MATCH remains the user's fallback. */
+     * routes precede Windows and domestic defaults. MATCH remains the user's fallback. */
     abuf custom = {0}, match = {0};
     emit_custom_rules(&b, &custom, &match, p, &geo, need_eth, need_wifi);
     bypass_reload_for_config(p);
@@ -2412,6 +2481,10 @@ static char* build_config_with_nics(struct na_proxy* p, const struct nics* n, co
     if (custom.failed || match.failed) b.failed = true;
     abuf_add(&b, custom.data, custom.len);
     free(custom.data);
+    if ((np || la) && p->routing.windows_direct) {
+        const char* single = dynamic ? "na-windows-direct" : main_direct;
+        emit_windows_rules(&b, single, la && p->routing.windows_update_aggregate ? "dual-direct" : single);
+    }
     if (np || la) emit_cn_rules(&b, p, &geo);
     bool has_match = match.len != 0;
     abuf_add(&b, match.data, match.len);
@@ -3198,7 +3271,7 @@ static char* status_json(struct na_proxy* p)
                   jb(p->mihomo_path[0] != '\0'), jb(p->running), jb(p->api_ready), (unsigned long)p->pid);
     na_json_write(&w, "\"mode\":");
     na_json_write_string(&w, p->mode);
-    write_cn_settings(&w, p->cn);
+    write_routing_settings(&w, p->routing);
     na_json_write(&w, ",\"system_proxy\":%s,\"system_proxy_now\":%s,\"tun\":%s,\"elevated\":%s,",
                   jb(p->want_system_proxy), jb(p->system_proxy_now), jb(p->want_tun), jb(is_elevated()));
     na_json_write(&w, "\"link_aggregation\":%s,\"network_proxy\":%s,\"enabled\":%s,\"main_nic\":\"%s\",",
@@ -3593,6 +3666,8 @@ void na_proxy_api_settings(const na_http_request_in_t* req, na_http_reply_t* res
     const na_json_t* domain_node = na_json_get(body, "cn_domain");
     const na_json_t* ip_node = na_json_get(body, "cn_ip");
     const na_json_t* aggregate_node = na_json_get(body, "cn_aggregate");
+    const na_json_t* windows_node = na_json_get(body, "windows_direct");
+    const na_json_t* updates_node = na_json_get(body, "windows_update_aggregate");
     const na_json_t* bp_node = na_json_get(body, "bypass_processes");
     if ((la_node && !na_json_is_bool(la_node)) || (np_node && !na_json_is_bool(np_node)) ||
         (pin_node && !na_json_is_bool(pin_node))) {
@@ -3604,6 +3679,11 @@ void na_proxy_api_settings(const na_http_request_in_t* req, na_http_reply_t* res
         (aggregate_node && !na_json_is_bool(aggregate_node))) {
         na_json_free(body);
         na_web_error_detail(res, 400, "cn_domain / cn_ip / cn_aggregate 必须是布尔值");
+        return;
+    }
+    if ((windows_node && !na_json_is_bool(windows_node)) || (updates_node && !na_json_is_bool(updates_node))) {
+        na_json_free(body);
+        na_web_error_detail(res, 400, "windows_direct / windows_update_aggregate 必须是布尔值");
         return;
     }
     struct bypass_list new_bypass = p->bypass;
@@ -3623,7 +3703,7 @@ void na_proxy_api_settings(const na_http_request_in_t* req, na_http_reply_t* res
     const bool new_la = la_node != NULL ? na_json_bool(la_node, false) : p->link_aggregation;
     const bool new_np = np_node != NULL ? na_json_bool(np_node, false) : p->network_proxy;
     const bool new_pin = pin_node ? na_json_bool(pin_node, false) : p->pin_proxy;
-    const struct cn_settings old_cn = p->cn, new_cn = read_cn_settings(body, old_cn);
+    const struct routing_settings old_rules = p->routing, new_rules = read_routing_settings(body, old_rules);
     na_json_free(body);
 
     char old_mode[16];
@@ -3634,10 +3714,13 @@ void na_proxy_api_settings(const na_http_request_in_t* req, na_http_reply_t* res
 
     const bool retry_close = !new_la && !new_np && (p->stop_unconfirmed || p->prev_saved);
     const bool pin_changed = new_pin != old_pin;
-    const bool cn_changed = new_cn.domain != old_cn.domain || new_cn.ip != old_cn.ip ||
-                            new_cn.aggregate != old_cn.aggregate;
+    const bool rules_changed = new_rules.cn_domain != old_rules.cn_domain || new_rules.cn_ip != old_rules.cn_ip ||
+                               new_rules.cn_aggregate != old_rules.cn_aggregate ||
+                               new_rules.windows_direct != old_rules.windows_direct;
+    const bool updates_changed = new_rules.windows_update_aggregate != old_rules.windows_update_aggregate;
     const bool flags_changed = new_la != old_la || new_np != old_np || retry_close || (pin_changed && new_np) ||
-                               (cn_changed && (new_np || new_la));
+                               (rules_changed && (new_np || new_la)) ||
+                               (updates_changed && new_la && new_rules.windows_direct);
     const bool mode_changed = new_mode[0] != '\0' && strcmp(new_mode, p->mode) != 0;
     if (mode_changed && p->running && !p->api_ready) {
         na_web_error_detail(res, 409, "代理内核尚未就绪，请稍后切换模式");
@@ -3676,12 +3759,12 @@ void na_proxy_api_settings(const na_http_request_in_t* req, na_http_reply_t* res
     p->link_aggregation = new_la;
     p->network_proxy = new_np;
     p->pin_proxy = new_pin;
-    p->cn = new_cn;
+    p->routing = new_rules;
     if (flags_changed && !proxy_core_needed(p)) {
         p->want_system_proxy = false;
         p->want_tun = false;
     }
-    if (pin_changed || cn_changed) {
+    if (pin_changed || rules_changed || updates_changed) {
         if (!settings_save(p)) {
             p->want_system_proxy = old_system;
             p->want_tun = old_tun;
@@ -3699,7 +3782,7 @@ void na_proxy_api_settings(const na_http_request_in_t* req, na_http_reply_t* res
         if (!proxy_terminate(p) || !restored) {
             /* Never re-enable the core to roll back an incomplete shutdown. */
             p->pin_proxy = old_pin;
-            p->cn = old_cn;
+            p->routing = old_rules;
             free(prev_bp_raw);
             (void)settings_save(p);
             na_web_error_detail(res, 500, "关闭代理未完成，请查看日志并重试");
@@ -3734,7 +3817,7 @@ rollback_settings:
     p->link_aggregation = old_la;
     p->network_proxy = old_np;
     p->pin_proxy = old_pin;
-    p->cn = old_cn;
+    p->routing = old_rules;
     set_text(p->mode, sizeof p->mode, old_mode);
     p->bypass = old_bypass;
     if (wrote_bypass && prev_bp_raw) (void)na_pf_file_replace(p->bypass_path, prev_bp_raw, prev_bp_len);

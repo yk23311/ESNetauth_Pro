@@ -498,6 +498,8 @@ static void check_aggregation(struct na_proxy* p)
     CHECK(na_proxy_on_main_nic_changed(app, err, sizeof err) && !stops);
     char* cfg = read_generated(p->yaml_path);
     CHECK(strstr(cfg, "use: [na-links]") && strstr(cfg, "strategy: round-robin"));
+    CHECK(strstr(cfg, "DOMAIN,www.msftconnecttest.com,na-windows-direct\n"));
+    CHECK(strstr(cfg, "name: na-windows-direct\n") && !strstr(cfg, "name: na-primary-direct\n"));
     CHECK(strstr(cfg, "dialer-proxy: dual-direct") && strstr(cfg, "name: delay-eth") && strstr(cfg, "name: delay-wifi"));
     CHECK(strstr(cfg, "DOMAIN,second.example,DIRECT") && strstr(cfg, "IP-CIDR,192.0.2.99/32,DIRECT"));
     CHECK(strstr(cfg, "IP-CIDR6,fe80::1/128,DIRECT") && strstr(cfg, "MATCH,dual-direct"));
@@ -647,6 +649,8 @@ static void check_aggregation(struct na_proxy* p)
     CHECK(na_proxy_on_main_nic_changed(app, err, sizeof err));
     cfg = read_generated(p->yaml_path);
     CHECK(strstr(cfg, "interface-name: \"WWAN\"") && strstr(cfg, "dialer-proxy: main-direct"));
+    CHECK(strstr(cfg, "DOMAIN,www.msftconnecttest.com,main-direct\n"));
+    CHECK(strstr(cfg, "DOMAIN-SUFFIX,windowsupdate.com,main-direct\n"));
     free(cfg);
     CHECK(system_proxy_disable(p) && proxy_terminate(p));
     app->links = NULL;
@@ -695,6 +699,8 @@ static void check_pin_proxy(struct na_proxy* p)
     app->main_nic = NA_NIC_WIFI;
     char* cfg = na_proxy_build_config_for_test(p, true, true, true, "LAN", "WLAN", new_sub, err, sizeof err);
     CHECK(cfg && strstr(cfg, "dialer-proxy: na-primary-direct\n      interface-name: \"WLAN\""));
+    CHECK(strstr(cfg, "DOMAIN,www.msftconnecttest.com,wifi-direct\n"));
+    CHECK(strstr(cfg, "DOMAIN-SUFFIX,windowsupdate.com,dual-direct\n"));
     CHECK(strstr(cfg, "device: ESNetauth-TUN") && !strstr(cfg, "sub-delay-"));
     free(cfg);
     app->main_nic = NA_NIC_ETHERNET;
@@ -753,6 +759,8 @@ static void check_pin_proxy(struct na_proxy* p)
     CHECK(!strstr(cfg, PROXY_NODES_FILE) && !strstr(cfg, "dialer-proxy:"));
     CHECK(strstr(cfg, "name: proxy-select\n    type: select\n    proxies: [REJECT]"));
     CHECK(strstr(cfg, "name: proxy-auto\n    type: select\n    proxies: [REJECT]"));
+    CHECK(strstr(cfg, "DOMAIN,www.msftconnecttest.com,na-windows-direct\n"));
+    CHECK(!strstr(cfg, "na-primary-direct") && !strstr(cfg, "#proxy-select"));
     CHECK(strstr(cfg, "MATCH,dual-direct") && strstr(cfg, "use: [na-links]"));
     CHECK(strstr(cfg, "DOMAIN-SUFFIX,cn,dual-direct") && !strstr(cfg, "#proxy-select"));
     CHECK(strstr(cfg, "nameserver: ['https://dns.alidns.com/dns-query'"));
@@ -822,6 +830,17 @@ static void check_cn_status(struct na_proxy* p, bool domain, bool ip, bool aggre
     free(raw);
 }
 
+static void check_windows_status(struct na_proxy* p, bool direct, bool aggregate)
+{
+    char* raw = status_json(p);
+    na_json_t* status = na_json_parse(raw, NULL, 0);
+    CHECK(status);
+    CHECK(na_json_bool(na_json_get(status, "windows_direct"), !direct) == direct);
+    CHECK(na_json_bool(na_json_get(status, "windows_update_aggregate"), !aggregate) == aggregate);
+    na_json_free(status);
+    free(raw);
+}
+
 static void check_cn_settings(struct na_proxy* p)
 {
     const char* settings = "/api/proxy/settings";
@@ -831,6 +850,16 @@ static void check_cn_settings(struct na_proxy* p)
     CHECK(mock_private(p->settings_path, legacy, sizeof legacy - 1));
     settings_load(p);
     check_cn_status(p, true, true, true);
+    check_windows_status(p, true, true);
+    post_proxy(app, settings, "{\"windows_direct\":1}", 400);
+    post_proxy(app, settings, "{\"windows_direct\":null}", 400);
+    post_proxy(app, settings, "{\"windows_update_aggregate\":\"false\"}", 400);
+    post_proxy(app, settings, "{\"windows_direct\":false,\"windows_update_aggregate\":false}", 200);
+    settings_load(p);
+    check_windows_status(p, false, false);
+    post_proxy(app, settings, "{\"windows_direct\":true}", 200);
+    check_windows_status(p, true, false);
+    post_proxy(app, settings, "{\"windows_update_aggregate\":true}", 200);
     post_proxy(app, settings, "{\"cn_domain\":1}", 400);
     post_proxy(app, settings, "{\"cn_ip\":null}", 400);
     post_proxy(app, settings, "{\"cn_aggregate\":\"false\"}", 400);
@@ -866,7 +895,9 @@ static void check_cn_routing(struct na_proxy* p)
         "SUB-RULE,(SRC-IP-CIDR,127.0.0.2/31),na-hotspot", "NETWORK,udp,na-mode",
         "DOMAIN,login.test.cn,DIRECT", "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve",
         "DOMAIN,blocked.cn,REJECT", "DOMAIN,dropped.cn,REJECT-DROP", "PROCESS-NAME,example.exe,DIRECT",
-        "DOMAIN,forced.cn,proxy-select", "DOMAIN-SUFFIX,cn,dual-direct", "DOMAIN-SUFFIX,xn--fiqs8s,dual-direct",
+        "DOMAIN,forced.cn,proxy-select", "DOMAIN,www.msftconnecttest.com,eth-direct",
+        "DOMAIN-SUFFIX,windowsupdate.com,dual-direct", "DOMAIN-SUFFIX,cn,dual-direct",
+        "DOMAIN-SUFFIX,xn--fiqs8s,dual-direct",
         "DOMAIN-SUFFIX,xn--55qx5d,dual-direct", "DOMAIN-SUFFIX,xn--io0a7i,dual-direct",
         "GEOSITE,CN,dual-direct", "GEOIP,CN,dual-direct\n", "MATCH,proxy-auto"
     };
@@ -880,6 +911,20 @@ static void check_cn_routing(struct na_proxy* p)
     CHECK(strstr(cfg, "geodata-mode: false") && strstr(cfg, "geo-auto-update: false"));
     CHECK(strstr(cfg, "geox-url:") && strstr(cfg, "mmdb: ''") && strstr(cfg, "geosite: ''"));
     CHECK(strstr(cfg, "nameserver-policy:") && strstr(cfg, "geosite:cn") && strstr(cfg, "+.cn"));
+    CHECK(strstr(cfg, "'www.msftconnecttest.com': ['https://dns.alidns.com/dns-query'"));
+    CHECK(strstr(cfg, "'+.windowsupdate.com': ['https://dns.alidns.com/dns-query'"));
+    CHECK(strstr(cfg, "DOMAIN,dns.msftncsi.com,eth-direct\n"));
+    CHECK(strstr(cfg, "DOMAIN,time.windows.com,eth-direct\n"));
+    CHECK(strstr(cfg, "IP-CIDR,224.0.0.0/24,DIRECT,no-resolve"));
+    CHECK(strstr(cfg, "IP-CIDR,239.255.255.250/32,DIRECT,no-resolve"));
+    CHECK(strstr(cfg, "IP-CIDR,255.255.255.255/32,DIRECT,no-resolve"));
+    CHECK(strstr(cfg, "(NETWORK,udp),(DST-PORT,3544),(PROCESS-NAME,svchost.exe)),eth-direct"));
+    CHECK(strstr(cfg, "(NETWORK,udp),(DST-PORT,3544),(DOMAIN,win1910.ipv6.microsoft.com)),eth-direct"));
+    CHECK(strstr(cfg, "(NETWORK,udp),(DST-PORT,123),(PROCESS-NAME,svchost.exe)),eth-direct"));
+    CHECK(strstr(cfg, "DOMAIN-SUFFIX,delivery.mp.microsoft.com,dual-direct\n"));
+    CHECK(strstr(cfg, "DOMAIN,definitionupdates.microsoft.com,dual-direct\n"));
+    CHECK(!strstr(cfg, "DOMAIN-SUFFIX,microsoft.com,") && !strstr(cfg, "PROCESS-NAME,svchost.exe,"));
+    CHECK(!strstr(cfg, "PROCESS-NAME,ESNetauth") && !strstr(cfg, "DST-PORT,3544,"));
     CHECK(strstr(cfg, "proxy-server-nameserver: ['https://dns.alidns.com/dns-query'"));
     CHECK(strstr(cfg, "direct-nameserver: ['https://dns.alidns.com/dns-query'"));
     CHECK(strstr(cfg, "  nameserver: ['https://1.1.1.1/dns-query#proxy-select'"));
@@ -913,20 +958,36 @@ static void check_cn_routing(struct na_proxy* p)
     post_proxy(app, settings, "{\"mode\":\"rule\"}", 200);
     CHECK(starts == before && !strcmp(p->mode, "rule"));
     fail_path = p->settings_path;
+    post_proxy(app, settings, "{\"windows_direct\":false}", 500);
+    check_windows_status(p, true, true);
     post_proxy(app, settings, "{\"cn_domain\":false,\"cn_ip\":false,\"cn_aggregate\":false}", 500);
     fail_path = NULL;
     CHECK(starts == before);
     check_cn_status(p, true, true, true);
+    fail_starts = 1;
+    post_proxy(app, settings, "{\"windows_update_aggregate\":false}", 400);
+    CHECK(p->running);
+    check_windows_status(p, true, true);
     fail_starts = 1;
     post_proxy(app, settings, "{\"cn_domain\":false,\"cn_ip\":false,\"cn_aggregate\":false}", 400);
     CHECK(p->running);
     check_cn_status(p, true, true, true);
     cfg = read_generated(p->settings_path);
     CHECK(strstr(cfg, "\"cn_domain\":true") && strstr(cfg, "\"cn_ip\":true") && strstr(cfg, "\"cn_aggregate\":true"));
+    CHECK(strstr(cfg, "\"windows_direct\":true") && strstr(cfg, "\"windows_update_aggregate\":true"));
     free(cfg);
     cfg = read_generated(p->yaml_path);
     CHECK(strstr(cfg, "GEOSITE,CN,dual-direct") && strstr(cfg, "GEOIP,CN,dual-direct\n"));
+    CHECK(strstr(cfg, "name: na-windows-direct\n    type: select\n    use: [na-links]\n"
+                      "    filter: '^na-[ewo]-0-0$'\n    empty-fallback: REJECT"));
+    CHECK(strstr(cfg, "DOMAIN,www.msftconnecttest.com,na-windows-direct\n"));
+    CHECK(strstr(cfg, "DOMAIN-SUFFIX,windowsupdate.com,dual-direct\n"));
     CHECK(strstr(cfg, "dialer-proxy: na-primary-direct"));
+    free(cfg);
+    post_proxy(app, settings, "{\"windows_update_aggregate\":false}", 200);
+    cfg = read_generated(p->yaml_path);
+    CHECK(strstr(cfg, "DOMAIN-SUFFIX,windowsupdate.com,na-windows-direct\n"));
+    CHECK(strstr(cfg, "GEOSITE,CN,dual-direct") && strstr(cfg, "dialer-proxy: na-primary-direct"));
     free(cfg);
     post_proxy(app, settings, "{\"cn_aggregate\":false}", 200);
     cfg = read_generated(p->yaml_path);
@@ -969,9 +1030,18 @@ static void check_cn_routing(struct na_proxy* p)
     CHECK(mock_private(p->sub_path, new_sub, strlen(new_sub)));
     post_proxy(app, settings, "{\"cn_domain\":false,\"cn_ip\":false}", 200);
     cfg = read_generated(p->yaml_path);
-    CHECK(!strstr(cfg, "DOMAIN-SUFFIX,cn,") && !strstr(cfg, "nameserver-policy:"));
+    CHECK(!strstr(cfg, "DOMAIN-SUFFIX,cn,") && !strstr(cfg, "'+.cn'") && strstr(cfg, "'+.windowsupdate.com'"));
+    free(cfg);
+    post_proxy(app, settings, "{\"windows_direct\":false}", 200);
+    cfg = read_generated(p->yaml_path);
+    CHECK(!strstr(cfg, "na-windows-direct") && !strstr(cfg, "nameserver-policy:"));
+    CHECK(!strstr(cfg, "msftconnecttest.com") && !strstr(cfg, "windowsupdate.com") && !strstr(cfg, "3544"));
     CHECK(strstr(cfg, "MATCH,dual-direct") && !p->rules_warning[0]);
     free(cfg);
+    before = starts;
+    post_proxy(app, settings, "{\"windows_update_aggregate\":true}", 200);
+    check_windows_status(p, false, true);
+    CHECK(starts == before);
     post_proxy(app, settings, "{\"network_proxy\":false,\"link_aggregation\":false}", 200);
     CHECK(na_pf_file_delete(p->routes_path));
     app->links = NULL;

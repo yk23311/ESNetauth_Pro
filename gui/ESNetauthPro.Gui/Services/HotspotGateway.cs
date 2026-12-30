@@ -10,7 +10,8 @@ public sealed record GatewayState(bool Enabled, bool Busy, bool Pending, string 
                                   int Connections, long Upload, long Download);
 
 internal sealed record GatewayStats(int Connections, long Upload, long Download, string[] Nodes,
-                                    long DirectBytes = 0, long ProxyBytes = 0, int Session = 0);
+                                    long DirectBytes = 0, long ProxyBytes = 0, int Session = 0,
+                                    string TunnelAddress = GatewayPlan.Address, long Blocked = 0, long LastBlocked = 0);
 internal sealed record GatewayLink(string Name, int Weight);
 
 internal sealed record GatewayPlan(GatewayOptions Options, bool Pin, string Primary, GatewayLink[] Links, long Revision,
@@ -18,6 +19,7 @@ internal sealed record GatewayPlan(GatewayOptions Options, bool Pin, string Prim
 {
     internal const string Device = "ESNetauth-Hotspot";
     internal const string Address = "198.19.254.1";
+    public string TunnelAddress { get; init; } = Address;
     private static readonly string[] DomesticSuffixes = ["cn","xn--fiqs8s","xn--55qx5d","xn--io0a7i"];
 
     public static GatewayPlan Create(LinksSnapshot links, ProxyStatusDto pc, GatewayOptions options, long revision)
@@ -160,7 +162,7 @@ internal sealed record GatewayPlan(GatewayOptions Options, bool Pin, string Prim
         var dns = new Map
         {
             ["enable"]=true, ["ipv6"]=false, ["enhanced-mode"]="redir-host",
-            ["fake-ip-range"]=Address+"/30", ["default-nameserver"]=new[]{"223.5.5.5","119.29.29.29"},
+            ["fake-ip-range"]=TunnelAddress+"/30", ["default-nameserver"]=new[]{"223.5.5.5","119.29.29.29"},
             ["nameserver"]=Direct("uplink")
         };
         if (!Options.UseProxy) return dns;
@@ -184,6 +186,7 @@ internal sealed record GatewayPlan(GatewayOptions Options, bool Pin, string Prim
 internal interface IGatewayWorker
 {
     bool Running { get; }
+    string TunnelAddress { get; }
     void Start(GatewayPlan plan);
     void UpdateLinks(GatewayPlan plan);
     GatewayStats Read();
@@ -214,6 +217,7 @@ internal sealed class HotspotGateway(IHotspotPlatform platform, IHotspotSharing 
             Stop();
             if (State.Pending) return;
         }
+        string stage = "识别移动热点";
         try
         {
             LastStats = null;
@@ -221,13 +225,16 @@ internal sealed class HotspotGateway(IHotspotPlatform platform, IHotspotSharing 
             var snapshot = platform.Inspect();
             _network = snapshot.Network ?? throw new InvalidOperationException(snapshot.Detail);
             OwnsSession = true;
+            stage = "准备专用网卡和路由";
             worker.Start(plan);
-            sharing.Attach(_network);
+            stage = "切换 Windows 共享源";
+            sharing.Attach(_network, worker.TunnelAddress);
             if (!sharing.IsAttached(_network)) throw new InvalidOperationException("Windows 未确认热点共享源。");
+            stage = "确认转发状态";
             _plan = plan;
             Present(worker.Read());
         }
-        catch (Exception ex) { Fail(ex); }
+        catch (Exception ex) { Stop($"{stage} · {Explain(ex)}"); }
     }
 
     public void Refresh(GatewayPlan plan)

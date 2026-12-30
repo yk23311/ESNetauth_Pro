@@ -15,6 +15,8 @@ public partial class MainWindow
         var today = DateOnly.FromDateTime(DateTime.Now);
         var bytes = RouteMeter.ReadCore();
         _routes.Record(today, false, bytes.Direct, bytes.Proxy);
+        var loops = RouteMeter.ReadLoops();
+        _routes.RecordLoops(today, false, loops.Blocked, loops.LastUnix);
         if (_gateway.LastStats is { } stats)
         {
             if (_gatewaySession != stats.Session)
@@ -23,8 +25,10 @@ public partial class MainWindow
                 _routes.ResetGateway();
             }
             _routes.Record(today, true, stats.DirectBytes, stats.ProxyBytes);
+            _routes.RecordLoops(today, true, stats.Blocked, stats.LastBlocked);
         }
         ProxyPage.SetRouteTraffic(_routes.Direct, _routes.Proxied);
+        ProxyPage.SetLoopStatus(_routes.Blocked, _routes.LastBlocked);
         if (Environment.TickCount64 - _lastSave > 30000)
         {
             _lastSave = Environment.TickCount64;

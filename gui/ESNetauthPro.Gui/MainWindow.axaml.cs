@@ -66,6 +66,8 @@ public partial class MainWindow : Window
         OverviewPage.OpenAdapters = () => { SelectTab(3); SettingsPage.OpenAdapters(); };
         ProxyPage.Initialize(_api, ForceRefreshStatusAsync, ForceRefreshNodesAsync, MarkUserMutation, _cts.Token);
         ProxyPage.GatewayRequested += RequestGateway;
+        ProxyPage.HotspotDiagnosticRequested += DiagnoseHotspot;
+        ProxyPage.MobileStartRequested += StartMobile;
         ProxyPage.RuleDataRequested += RequestRuleData;
         ProxyPage.SetRuleDataStatus("检查中", "检查中", "—", true);
         _gateway.InspectRecovery();

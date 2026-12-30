@@ -1,4 +1,4 @@
-# ESNetauth_Pro GUI API 合同（Avalonia，3.1.0-rc2）
+# ESNetauth_Pro GUI API 合同（Avalonia，3.1.0-rc3）
 
 GUI 从当前进程的宿主 DLL 获取实际回环端口和实例凭据。每个 `/api/*` 请求带 `X-ESNetauth-Token`，不使用系统代理，不跟随重定向。宿主未就绪或已停止时禁用相关操作。JSON 使用 UTF-8，非 2xx 响应携带错误信息。
 
@@ -27,12 +27,15 @@ GUI 从当前进程的宿主 DLL 获取实际回环端口和实例凭据。每�
 
 「代理 → 热点共享」提供自动共享和手动代理，互斥且默认均不启动。会话选项不新增 HTTP 接口，不改变电脑的代理或聚合开关。两种模式均不向热点开放后台 API。
 
+「热点诊断」只读取当前热点接口、ICS 共享源和客户端线路状态，超时后提示检查权限，不进行外部连通测试。确认「开启 Windows 热点」后，若已识别到热点则保留现状，否则通过系统 Windows PowerShell 5.1 调用 WinRT。仅当系统允许且热点处于关闭状态时请求开启，沿用默认上网配置和已有热点设置。该操作独立于自动共享，退出程序不会关闭系统热点。「热点设置」仍打开 Windows 设置。
+
 ### 自动共享
 
 - `GatewayOptions` 控制热点侧 `Aggregate`（默认开）、`UseProxy`（默认关）、`StrictUdp`（默认关）、`Node`（空字符串表示自动选择）和 `Global`（默认关）。开启后修改需点「应用」。按网卡的 `effective_weight` 分配新连接，未启用聚合时使用主网卡。电脑和热点共用 `pin_proxy` 偏好，但各自选择是否启用节点。
 - `UseProxy=true` 时展示热点分流模式。`Global=false` 的规则模式读取 `cn_domain`、`cn_ip` 和 `cn_aggregate`。国内直连仅在 `Aggregate` 和 `cn_aggregate` 同时开启时走加权聚合组 `uplink`，否则绑定主网卡。其余流量交给 `selected`。`Global=true` 跳过国内分流，仍保留热点入口防护和 UDP 策略。热点不读取电脑的 `mode`、进程名单或 `rules.txt`。
 - 经用户确认后，由同一可执行文件启动独立热点工作进程，使用仅当前用户可访问的随机命名管道，校验父子进程。专用内核的控制器绑定随机回环端口并使用随机密钥。专用配置位于受保护的临时目录，正常停止时清理。热点只复制已导入的节点，不导入订阅内的规则。切换节点、更新订阅或策略变化可能重建热点会话。
-- `ESNetauth-Hotspot` 使用 IPv4 `198.19.254.1/30`，与桌面 `ESNetauth-TUN` 分离。不开启自动路由。仅在存在更优外部出口时创建跃点数 9999、有效期 25 秒的临时默认路由。独立检查出口，依赖父进程轮询续期。路由变动时存在短暂的检测窗口。
+- `ESNetauth-Hotspot` 默认使用 IPv4 `198.19.254.1/30`，和已配置地址冲突时从七个备用 /30 中选择可用网段，主进程在切换前核对工作进程返回的实际地址，与桌面 `ESNetauth-TUN` 分离。不开启自动路由。仅在存在更优外部出口时创建跃点数 9999、有效期 25 秒的临时默认路由。独立检查出口，依赖父进程轮询续期。路由变动时存在短暂的检测窗口。
+- 路由表中的临时记录负责确认归属。选路查询单独校验源地址、接口和直连下一跳，并检查上下半区的桌面出口。初次选路暂未就绪时最多再查询三次，遇到实际冲突立即中止。失败提示带有阶段，点「重试共享」需再次确认。存在未恢复记录时仅提供恢复。
 - 仅在热点评估结果、ICS 私网、原公共网卡、专用接口及端口映射检查通过后切换。原连接标识写入 `%LOCALAPPDATA%\ESNetauthPro\hotspot-sharing.v1`。停止时先复核和恢复 ICS，再释放专用网卡。遇到外部变更保留恢复记录。上一进程的记录需要点击「恢复原共享源」处理。
 - 支持进入专用网卡的 IPv4 TCP 和 UDP。节点不支持 UDP 时，兼容模式允许需代理的 UDP 流量直连，严格模式拒绝这部分流量。DNS、IPv6 和未经过专用网卡的流量不在此保证内。UDP 同源会话可能复用原策略。专用接口计数以切换前为基线，可包含系统流量，不能确认具体手机已使用该出口。
 
@@ -51,17 +54,19 @@ GUI 从当前进程的宿主 DLL 获取实际回环端口和实例凭据。每�
 
 ### POST /api/proxy/settings
 `{link_aggregation?: bool, network_proxy?: bool, pin_proxy?: bool, cn_domain?: bool, cn_ip?: bool, cn_aggregate?: bool, mode?: "rule"|"global"|"direct", bypass_processes?: string[]}` （可任意组合）
+- `windows_direct` 与 `windows_update_aggregate` 默认开启。仅作用于电脑规则模式，在特定自定义规则之后、国内直连之前执行。后者需电脑聚合和系统服务直连均已开启才生效。
 - `cn_domain`、`cn_ip`、`cn_aggregate` 均为可选布尔值，旧配置缺失时默认为 `true`。UI 分别对应「国内网站直连」「国内 IP 直连」「国内直连参与链路聚合」。每次点击只提交变更的字段，轮询回填不会触发保存。失败时恢复开关并请求最新状态。两项识别开关可分别调整，聚合开关需配合电脑或热点各自的链路聚合开关使用。
 - `pin_proxy` 为可选布尔值，默认关闭，持久化到 `proxy.json`。开启后，节点拨号、健康检查及节点测速只绑定主网卡，停用分网卡测速。`waiting_for_primary=true` 表示电脑节点等待主网卡，直连聚合可继续运行。订阅下载不受此选项控制。
 - 电脑的链路聚合与网络代理独立，无 `proxy.json` 时**默认均关闭（`link_aggregation=false`、`network_proxy=false`）**，需要手动开启：全关→内核停；仅链路聚合时直连分配到参与聚合的线路，仅网络代理时使用单路节点。两者均开启时，节点可用聚合或固定在主网卡。
 - `bypass_processes`（独立持久化于配置目录 `bypass_processes.txt`，UTF-8，一行一个进程名，允许空行与 `#` 注释行）：不走代理的进程名列表。代码中无硬编码默认名单，文件缺失时为空列表（仓库 `packaging/bypass_processes.txt` 提供网心云 PCDN 模板）；若 `bypass_processes.txt` 不存在而旧 `proxy.json` 含 `bypass_processes` 字段，启动时自动一次性迁移至 `bypass_processes.txt`，此后不再读写 `proxy.json` 中的该字段。校验：最多 64 项、每项最长 128 字符，自动去首尾空白/去空/大小写不敏感去重，禁止 `,`、`/`、`\`、控制字符、以 `#` 开头与纯通配项（如 `*`、`?*`），非法输入返回 `400`。
 - 「编辑 rules.txt」打开与 `proxy.json` 同目录的 UTF-8 文本，支持 `TYPE,PAYLOAD,TARGET[,no-resolve|src]` 和 `MATCH,TARGET`，每行一条，允许空行与 `#` 注释行。保存后重新开关代理或刷新订阅生效。缺少规则文件时会尝试从 `rules.default.txt` 恢复。无论模板是否存在，规则模式仍保护本机和私网直连。语法、可用目标和优先级详见[本机 HTTP API 契约](04-WebAPI契约.md)。
-- 电脑先执行热点目标过滤、手动代理出口和模式选择。在规则模式下，匹配顺序为门户和本地直连 → 自定义拒绝规则 → 进程直连名单 → 其他具体自定义规则 → 国内域名和 IP → 自定义 `MATCH` 或订阅规则 → 自动兜底。若自定义 `MATCH` 有效，就不再追加订阅规则。全局模式跳过电脑业务规则，仍保留热点入口防护。内核使用 `find-process-mode: strict`。权限不足或短连接识别失败时，继续匹配后续规则。
+- 电脑先执行热点目标过滤、手动代理出口和模式选择。在规则模式下，匹配顺序为门户和本地直连 → 自定义拒绝规则 → 进程直连名单 → 其他具体自定义规则 → Windows 系统服务与更新 → 国内域名和 IP → 自定义 `MATCH` 或订阅规则 → 自动兜底。若自定义 `MATCH` 有效，就不再追加订阅规则。全局模式跳过电脑业务规则，仍保留热点入口防护。内核使用 `find-process-mode: strict`。权限不足或短连接识别失败时，继续匹配后续规则。
 - 切换开关或在 `network_proxy=true` 运行态修改 `bypass_processes` 会重新生成配置并重启 mihomo，`api_ready` 短暂 false（约 1–2s），之后自动恢复。
 
 ### GUI 内的规则库与统计
 
 - `ProxyView.SetRuleDataStatus(domains, addresses, updated, busy)` 分别填充域名库、IP 库和更新日期。`RuleDataRequested(false)` 请求手动更新，`RuleDataRequested(true)` 请求恢复内置数据。操作期间禁用更新、恢复和国内分流开关。更换规则库后需重启软件，保留 `rules.txt` 与 `bypass_processes.txt`。
+- `ProxyView.SetLoopStatus(blocked, lastUnix)` 汇总当天电脑与热点内核拦截的 TCP 入站、UDP 数据包次数和最近时间。由已加载模块的 `mihomo_loop_stats` 采样，按进程分别计算增量。热点工作进程变更时重置其基线。数据保存在本地 `route-traffic.json`，不写入端点。
 - `ProxyView.SetRouteTraffic(direct, proxied)` 接收当天直连和代理字节总数，按两者之和计算直连占比。合计为 0 时占比显示为「—」。数据来自电脑和自动共享内核的 TCP、UDP 上下行累计值，独立于订阅的 `upload`、`download` 和热点接口计数。只在本地保存当天总量，统计不记录访问目标。退出或停止热点时最后一次采样可能略有偏差。
 - 规则库操作和流量统计不新增 Web API。
 

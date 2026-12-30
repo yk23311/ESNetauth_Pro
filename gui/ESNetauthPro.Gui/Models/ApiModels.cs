@@ -109,6 +109,12 @@ public sealed class ProxyStatusDto
     [JsonPropertyName("cn_aggregate")]
     public bool CnAggregate { get; set; } = true;
 
+    [JsonPropertyName("windows_direct")]
+    public bool WindowsDirect { get; set; } = true;
+
+    [JsonPropertyName("windows_update_aggregate")]
+    public bool WindowsUpdateAggregate { get; set; } = true;
+
     [JsonPropertyName("waiting_for_primary")]
     public bool WaitingForPrimary { get; set; }
 

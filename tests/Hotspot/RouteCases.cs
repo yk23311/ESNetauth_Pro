@@ -22,6 +22,14 @@ internal static class RouteCases
             Marshal.SizeOf<InterfaceRow>() == 168 && Marshal.OffsetOf<Row>(nameof(Row.Valid)) == 76 &&
             Marshal.OffsetOf<InterfaceRow>(nameof(InterfaceRow.Metric)) == 148, "Windows SDK 布局");
         Check(Identify([Tun]) == Target.Id, "只匹配热点专用网卡");
+        const string alternate = "198.19.253.1";
+        var moved = Tun with { Address = IPAddress.Parse(alternate) };
+        Check(Identify([moved], alternate) == Target.Id, "识别本次选定的备用网段");
+        Reject(() => Identify([Tun], alternate), "禁止误用旧地址");
+        Reject(() => Identify([moved]), "专用网卡地址须与本次计划一致");
+        foreach (var invalidAddress in new[] { "198.18.254.1", "198.19.0.2", "10.0.0.1", "::1" })
+            Reject(() => Identify([Tun with { Address = IPAddress.Parse(invalidAddress) }], invalidAddress),
+                "禁止越过预留范围或使用错误的主机偏移");
         foreach (var invalid in new[]
         {
             Tun with { Name = "ESNetauth-TUN" }, Tun with { PrefixLength = 24 },
@@ -52,12 +60,106 @@ internal static class RouteCases
         service.Dispose();
         Check(fake.Removes == 1 && fake.Live == null && fake.Writes == 3, "只清理自己的路由一次");
 
+        fake = new() { Misses = 2 };
+        service = fake.Start();
+        service.Acquire();
+        Check(fake.Delays == 2 && fake.Writes == 1, "等待 Windows 选路就绪只读重查，不重建路由");
+        fake.Misses = 1;
+        Reject(service.Renew, "已启用后选路失败不能延迟清理");
+        Check(fake.Delays == 2 && fake.Removes == 1, "续期失败立即清理");
+
+        fake = new() { Misses = 8 };
+        try { fake.Start().Acquire(); throw new Exception("选路超出重试上限"); }
+        catch (InvalidOperationException ex)
+        {
+            Check(ex.Message.Contains("1168") && ex.Message.Contains("接口 7"), "超时保留系统错误和接口号");
+        }
+        Check(fake.Delays == 3 && fake.Writes == 2 && fake.Removes == 1, "有界等待后撤销唯一一次创建");
+
+        fake = new() { Misses = 1 };
+        fake.OnDelay = () => fake.UpperChanged = true;
+        Reject(fake.Start().Acquire, "重试前核对桌面出口");
+        Check(fake.Delays == 1 && fake.Removes == 1 && fake.Probes.Count == 1, "出口变化时不再探测");
+
+        fake = new() { Misses = 1 };
+        fake.OnDelay = () => fake.Live = ours with { Protocol = 19 };
+        Reject(fake.Start().Acquire, "等待期间路由被其他软件接管");
+        Check(fake.Delays == 1 && fake.Writes == 1 && fake.Removes == 0, "不触碰重试时出现的其他租约");
+
+        // The routing table retains the lease. A constrained best-path query
+        // can describe the on-link destination rather than repeat that row.
+        foreach (var view in new Func<Row,uint,Row>[]
+        {
+            (route, destination) => route with { NextHop = Address.V4(destination) },
+            (route, _) => route with { NextHop = default },
+            (route, destination) => route with
+            {
+                Destination = Address.V4(destination), PrefixLength = 32,
+                NextHop = Address.V4(destination), Metric = 10014, Protocol = 2, Origin = 1,
+                Preferred = 0, Valid = 0, SitePrefixLength = 32
+            },
+            (route, _) => route with { Metric = 0, Protocol = 0, Publish = 1, Immortal = 1 }
+        })
+        {
+            fake = new() { View = view };
+            service = fake.Start();
+            service.Acquire();
+            service.Recheck();
+            fake.Seconds = 9;
+            fake.Live = ours with { Valid = 16, Preferred = 16, Age = 9 };
+            service.Renew();
+            Check(fake.Updates == 1 && fake.Live is { Metric: 9999, Protocol: 3, Valid: 25, Immortal: 0 },
+                "选路结果和实际租约分开验证");
+            service.Dispose();
+            Check(fake.Removes == 1 && fake.Live == null, "只删除实际持有的临时路由");
+        }
+
+        fake = new() { ExpectedSource = 0x01fd13c6 };
+        service = new(fake, fake, alternate);
+        service.Acquire();
+        Check(fake.Probes.SetEquals([0x01010101, 0x017100cb]), "备用地址必须核验两段 IPv4 的选路");
+        service.Dispose();
+
+        foreach (var invalidView in new Func<Row,uint,Row>[]
+        {
+            (row, _) => row with { Luid = 33 },
+            (row, _) => row with { Index = 8 },
+            (row, _) => row with { Loopback = 1 },
+            (row, _) => row with { NextHop = Address.V4(0x0100000a) },
+            (row, _) => row with { NextHop = new Address { Family = 23 } },
+            (row, _) => row with { Destination = Address.V4(0x0200000a), PrefixLength = 32 },
+            (row, _) => row with { Destination = Address.V4(0), PrefixLength = 1 },
+            (row, _) => row with { Destination = new Address { Family = 23 } }
+        })
+        {
+            fake = new() { View = (row, dst) => dst == 0x01010101 ? invalidView(row, dst) : row };
+            Reject(fake.Start().Acquire, "低半段专用网卡选路不正确");
+            Check(fake.Removes == 1 && fake.Live == null, "选路失败后清理自己的租约");
+        }
+
+        fake = new() { WrongSource = true };
+        Reject(fake.Start().Acquire, "专用网卡源地址不正确");
+        Check(fake.Removes == 1, "源地址不符后回滚");
+
+        var localSubnet = ours with { Destination = Address.V4(0x00fe13c6), PrefixLength = 30, Protocol = 2 };
+        fake = new() { Uplinks = [Internet, localSubnet] };
+        service = fake.Start();
+        service.Acquire();
+        fake.Uplinks = [Internet, localSubnet, ours with { Destination = Address.V4(0x017100cb), PrefixLength = 32 }];
+        Reject(service.Recheck, "专用网卡已出现更具体的探测目标路由");
+        Check(fake.Removes == 1 && fake.Uplinks.Length == 3, "不干预系统子网路由和第三方主机路由");
+
+        fake = new();
+        fake.View = (route, _) => { fake.Live = route with { Metric = 15 }; return route; };
+        Reject(fake.Start().Acquire, "选路过程中替换租约");
+        Check(fake.Removes == 0 && fake.Updates == 0, "选路结果不能替代对实际表项的所有权验证");
+
         foreach (var invalid in new[]
         {
             new Table { Uplinks = [] }, new Table { Uplinks = [Internet with { Metric = 9979 }] },
             new Table { Uplinks = [Internet with { Metric = uint.MaxValue }] },
             new Table { Uplinks = [Internet with { Valid = 10 }] }, new Table { HasLink = false },
-            new Table { TunMetric = uint.MaxValue }, new Table { Live = ours },
+            new Table { TunMetric = uint.MaxValue }, new Table { TunMetric = 0x80000000 }, new Table { Live = ours },
             new Table { Live = ours with { NextHop = Address.V4(12) } }, new Table { NoPermission = true }
         })
         {
@@ -142,6 +244,13 @@ internal static class RouteCases
         public uint TunMetric = 15;
         public bool HasLink = true;
         public bool NoPermission, CreateConflict, Hijacked, UpperChanged, WrongBestRoute, GatewayChanged;
+        public Func<Row,uint,Row> View = (route, _) => route;
+        public HashSet<uint> Probes { get; } = [];
+        public uint ExpectedSource = 0x01fe13c6;
+        public bool WrongSource;
+        public int Misses, Delays;
+        public Action? OnDelay;
+        public void WaitForSelection() { Delays++; OnDelay?.Invoke(); }
         public int Reads, Writes, Updates, Removes;
         public HotspotRoute Start() => new(this, this);
         public Tunnel Target() { Reads++; return Identity; }
@@ -151,7 +260,7 @@ internal static class RouteCases
             Connected = (byte)(luid == Identity.Luid || HasLink ? 1 : 0),
             Metric = luid == Identity.Luid ? TunMetric : 20
         };
-        public Row[] Defaults()
+        public Row[] Routes(Tunnel tun)
         {
             if (NoPermission) throw new UnauthorizedAccessException();
             if (Live is not { } route) return Uplinks;
@@ -160,8 +269,18 @@ internal static class RouteCases
         }
         public uint BestInterface(uint destination) => Live == null ? Internet.Index :
             Hijacked ? Identity.Index : UpperChanged && destination == 0x017100cb ? 88u : Internet.Index;
-        public Row BestRoute(uint index, uint source, uint destination) =>
-            !WrongBestRoute && index == Identity.Index && source == 0x01fe13c6 ? Live!.Value : Internet;
+        public (Row Route, Address Source) BestRoute(Tunnel tun, uint source, uint destination)
+        {
+            Probes.Add(destination);
+            if (Misses > 0)
+            {
+                Misses--;
+                throw new RouteQueryException(1168, tun.Index);
+            }
+            var route = !WrongBestRoute && tun == Identity && source == ExpectedSource
+                ? View(Live!.Value, destination) : Internet;
+            return (route, Address.V4(WrongSource ? 0x0100000a : ExpectedSource));
+        }
         public Row Initialize() => default;
         public Row? Find(Row key) => Live;
         public void Create(Row row)

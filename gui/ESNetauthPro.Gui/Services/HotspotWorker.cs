@@ -29,6 +29,7 @@ internal sealed class HotspotWorker : IGatewayWorker
     internal sealed record Command(string Op, GatewayPlan? Plan = null, Guid SessionId = default);
     internal sealed record Reply(GatewayStats? Stats, string Error = "");
 
+    public string TunnelAddress { get; private set; } = GatewayPlan.Address;
     public bool Running => _child is { HasExited:false } && _pipe is { IsConnected:true };
     public void Start(GatewayPlan plan)
     {
@@ -55,7 +56,10 @@ internal sealed class HotspotWorker : IGatewayWorker
             _writer = new(_pipe, new UTF8Encoding(false), 4096, true) { AutoFlush=true };
             var sessionId = Guid.NewGuid();
             _home = GatewaySession.HomePath(sessionId);
-            Exchange(new("start",plan,sessionId),25);
+            var address = Exchange(new("start",plan,sessionId),25).Stats?.TunnelAddress;
+            if (address == null || !Candidates.Contains(address))
+                throw new InvalidOperationException("未确认热点专用网卡地址。");
+            TunnelAddress = address;
         }
         catch
         {
@@ -158,11 +162,21 @@ internal sealed class HotspotWorker : IGatewayWorker
         return fault==null ? 0 : 1;
     }
 
-    internal static void EnsureAvailable(string name, IEnumerable<(IPAddress Address,int Prefix)> addresses)
+    internal static readonly string[] Candidates = [GatewayPlan.Address, "198.19.253.1", "198.19.192.1",
+        "198.19.128.1", "198.19.64.1", "198.19.32.1", "198.19.16.1", "198.19.1.1"];
+
+    internal static string SelectAddress(IEnumerable<string> names,
+        IEnumerable<(IPAddress Address,int Prefix)> addresses)
     {
-        if (name.Equals(GatewayPlan.Device,StringComparison.OrdinalIgnoreCase) ||
-            addresses.Any(a => WindowsHotspotPlatform.Overlaps(IPAddress.Parse(GatewayPlan.Address),30,a.Address,a.Prefix)))
-            throw new InvalidOperationException("热点专用接口或 198.19.254.0/30 地址段已被使用。");
+        if (names.Contains(GatewayPlan.Device,StringComparer.OrdinalIgnoreCase))
+            throw new InvalidOperationException("已有同名热点专用网卡，未接管现有接口。");
+        var existing = addresses.ToArray();
+        foreach (var candidate in Candidates)
+        {
+            var ip = IPAddress.Parse(candidate);
+            if (!existing.Any(a => WindowsHotspotPlatform.Overlaps(ip,30,a.Address,a.Prefix))) return candidate;
+        }
+        throw new InvalidOperationException("热点专用网段与现有网卡冲突，所有备用网段均不可用。");
     }
 
     internal static bool ValidDatabase(FileAttributes attributes, long length) =>
@@ -212,7 +226,7 @@ internal sealed class HotspotWorker : IGatewayWorker
 [SupportedOSPlatform("windows")]
 internal sealed class GatewaySession : IDisposable
 {
-    private readonly HotspotRoute _route = new();
+    private HotspotRoute? _route;
     private readonly HttpClient _api = new(new HttpClientHandler {UseProxy=false, AllowAutoRedirect=false, UseCookies=false})
         {Timeout=TimeSpan.FromSeconds(3),MaxResponseContentBufferSize=8*1024*1024};
     private readonly object _routeGate=new();
@@ -284,8 +298,11 @@ internal sealed class GatewaySession : IDisposable
         if (_home!=null) throw new InvalidOperationException("已有热点实例。");
         // sing-tun may reopen an existing Wintun by name even when it is
         // down or has no IPv4 address. Preflight every adapter, not just Up.
-        foreach(var nic in NetworkInterface.GetAllNetworkInterfaces())
-            HotspotWorker.EnsureAvailable(nic.Name,nic.GetIPProperties().UnicastAddresses.Select(a=>(a.Address,a.PrefixLength)));
+        var nics = NetworkInterface.GetAllNetworkInterfaces();
+        string address = HotspotWorker.SelectAddress(nics.Select(n => n.Name),
+            nics.SelectMany(n => n.GetIPProperties().UnicastAddresses.Select(a => (a.Address,a.PrefixLength))));
+        plan = plan with { TunnelAddress = address };
+        _route = new HotspotRoute(address);
         _home=PrivateHome(sessionId);
         HotspotWorker.CopyGeoData(plan,AppContext.BaseDirectory,_home);
         string conf=Path.Combine(_home,"gateway.yaml");
@@ -337,7 +354,7 @@ internal sealed class GatewaySession : IDisposable
         {
             if (WindowsHotspotPlatform.ReadActiveAddresses().Any(a =>
                 a.Name.Equals(GatewayPlan.Device,StringComparison.OrdinalIgnoreCase) &&
-                a.Address.ToString()==GatewayPlan.Address)) break;
+                a.Address.ToString()==plan.TunnelAddress)) break;
             Thread.Sleep(100);
         }
         _route.Acquire();
@@ -364,7 +381,7 @@ internal sealed class GatewaySession : IDisposable
         lock (_routeGate)
         {
             if (_watchdog==null || _routeError!=null) return;
-            try { _route.Recheck(); }
+            try { _route!.Recheck(); }
             catch (Exception ex) { _routeError=ex; }
         }
     }
@@ -378,7 +395,7 @@ internal sealed class GatewaySession : IDisposable
         File.Move(file+".next",file,true);
         using var refreshed=Request(HttpMethod.Put,"providers/proxies/routes");
         ValidateUplink(plan);
-        _plan=plan;
+        _plan=plan with { TunnelAddress=_plan.TunnelAddress };
     }
 
     private GatewayStats Read()
@@ -386,8 +403,8 @@ internal sealed class GatewaySession : IDisposable
         if (_plan==null) throw new InvalidOperationException("热点服务尚未就绪。");
         lock (_routeGate)
         {
-            if (_routeError!=null) throw new InvalidOperationException("热点路由检查失败，已停止续期。",_routeError);
-            _route.Renew();
+            if (_routeError!=null) throw new InvalidOperationException("热点路由检查失败，已停止续期。" + (_routeError is InvalidOperationException ? _routeError.Message : ""),_routeError);
+            _route!.Renew();
         }
         using var stats=GetJson("connections");
         int count=0;
@@ -398,8 +415,9 @@ internal sealed class GatewaySession : IDisposable
         // These deltas can include OS traffic and do not identify client devices.
         var counters=Counters();
         var routes = RouteMeter.ReadCore();
+        var loops = RouteMeter.ReadLoops();
         return new(count,Math.Max(0,counters.BytesSent-_initialSent),Math.Max(0,counters.BytesReceived-_initialReceived),
-            _nodes,routes.Direct,routes.Proxy,Environment.ProcessId);
+            _nodes,routes.Direct,routes.Proxy,Environment.ProcessId,_plan.TunnelAddress,loops.Blocked,loops.LastUnix);
     }
 
     public void Dispose()
@@ -411,7 +429,7 @@ internal sealed class GatewaySession : IDisposable
             {
                 _watchdog?.Dispose();
                 _watchdog=null;
-                _route.Dispose();
+                _route?.Dispose();
             }
         }
         finally

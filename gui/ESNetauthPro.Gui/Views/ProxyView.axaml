@@ -301,7 +301,7 @@
                     <TextBlock Text="匹配中国大陆域名时，直接连接网站。" Classes="muted" TextWrapping="Wrap"/>
                   </StackPanel>
                   <ToggleSwitch x:Name="ToggleCnDomain" Grid.Column="2" AutomationProperties.Name="国内网站直连"
-                                IsChecked="True" IsCheckedChanged="OnDomesticOptionChanged"/>
+                                IsChecked="True" IsCheckedChanged="OnRuleOptionChanged"/>
                 </Grid>
               </Border>
               <Border Classes="section-row">
@@ -312,7 +312,7 @@
                     <TextBlock Text="域名未匹配时，仍可按目标 IP 识别中国大陆地址。" Classes="muted" TextWrapping="Wrap"/>
                   </StackPanel>
                   <ToggleSwitch x:Name="ToggleCnIp" Grid.Column="2" AutomationProperties.Name="国内 IP 直连"
-                                IsChecked="True" IsCheckedChanged="OnDomesticOptionChanged"/>
+                                IsChecked="True" IsCheckedChanged="OnRuleOptionChanged"/>
                 </Grid>
               </Border>
               <Border Classes="section-row">
@@ -323,7 +323,7 @@
                     <TextBlock Text="开启链路聚合后，按网卡权重分配国内直连的新连接。" Classes="muted" TextWrapping="Wrap"/>
                   </StackPanel>
                   <ToggleSwitch x:Name="ToggleCnAggregate" Grid.Column="2" AutomationProperties.Name="国内直连参与链路聚合"
-                                IsChecked="True" IsCheckedChanged="OnDomesticOptionChanged"/>
+                                IsChecked="True" IsCheckedChanged="OnRuleOptionChanged"/>
                 </Grid>
               </Border>
             </StackPanel>
@@ -381,11 +381,40 @@
             </StackPanel>
           </Border>
 
+          <TextBlock Text="Windows 与 TUN" Classes="card-title" Margin="0,6,0,0"/>
+          <Border x:Name="WindowsCard" Classes="card" Padding="20,16">
+            <StackPanel Spacing="14">
+              <Grid ColumnDefinitions="*,Auto" ColumnSpacing="16">
+                <StackPanel Spacing="4">
+                  <TextBlock Classes="value" Text="Windows 系统服务直连"/>
+                  <TextBlock Classes="muted" Text="电脑规则模式下，联网检测、局域网发现和系统更新直连。其他应用仍按规则分流。" TextWrapping="Wrap"/>
+                </StackPanel>
+                <ToggleSwitch Grid.Column="1" x:Name="ToggleWindowsDirect" AutomationProperties.Name="Windows 系统服务直连"
+                              IsChecked="True" IsCheckedChanged="OnRuleOptionChanged"/>
+              </Grid>
+              <Grid ColumnDefinitions="*,Auto" ColumnSpacing="16">
+                <StackPanel Spacing="4">
+                  <TextBlock Classes="value" Text="Windows 更新参与链路聚合"/>
+                  <TextBlock Classes="muted" Text="系统服务直连和电脑聚合均开启时，更新下载可使用多条线路。关闭后使用单一出口。" TextWrapping="Wrap"/>
+                </StackPanel>
+                <ToggleSwitch Grid.Column="1" x:Name="ToggleWindowsUpdate" AutomationProperties.Name="Windows 更新参与链路聚合"
+                              IsChecked="True" IsCheckedChanged="OnRuleOptionChanged"/>
+              </Grid>
+              <Border Classes="subcard" Padding="14,10">
+                <StackPanel Spacing="4">
+                  <TextBlock x:Name="LoopHeading" Text="TUN 内核防回环 · 待命" Classes="value"/>
+                  <TextBlock x:Name="LoopStatus" Text="今日拦截 0 次" Classes="muted" TextWrapping="Wrap"
+                             ToolTip.Tip="合计电脑和热点内核拦截的 TCP 入站与 UDP 数据包次数。"/>
+                </StackPanel>
+              </Border>
+            </StackPanel>
+          </Border>
+
           <Grid ColumnDefinitions="*,Auto" Margin="0,6,0,0">
             <TextBlock Text="自定义分流规则" Classes="card-title" VerticalAlignment="Center"/>
             <Button Grid.Column="1" x:Name="BtnEditRulesFile" Content="编辑 rules.txt" Classes="outline" Click="OnEditRulesFileClick"/>
           </Grid>
-          <TextBlock Text="电脑先匹配具体的自定义规则，再匹配国内直连，最后处理 MATCH 或订阅规则。保存后请重新开关网络代理或链路聚合，也可刷新订阅。" Classes="muted" TextWrapping="Wrap"/>
+          <TextBlock Text="电脑先匹配具体的自定义规则，再匹配 Windows 和国内直连，最后处理 MATCH 或订阅规则。保存后请重新开关网络代理或链路聚合，也可刷新订阅。" Classes="muted" TextWrapping="Wrap"/>
           <!-- Card 2.5: 不走代理的进程（直连） -->
           <Border Classes="card" Padding="20">
             <StackPanel Spacing="10">
@@ -436,14 +465,21 @@
                 <Button x:Name="BtnManualSharing" Classes="plain" Content="手动代理" Padding="14,4" MinHeight="30" Click="OnSharingPanel"/>
               </StackPanel>
             </Border>
+            <Button x:Name="BtnDiagnoseHotspot" Grid.Column="1" HorizontalAlignment="Right" Content="热点诊断" Classes="outline" Click="OnDiagnoseHotspot"/>
             <Button x:Name="BtnHotspotSettings" Grid.Column="2" Classes="outline" Click="OnHotspotSettings"
                     ToolTip.Tip="在 Windows 中管理移动热点、名称、密码和频段">
               <StackPanel Orientation="Horizontal" Spacing="8">
-                <TextBlock Text="Windows 移动热点设置" VerticalAlignment="Center"/>
+                <TextBlock Text="热点设置" VerticalAlignment="Center"/>
                 <Path Classes="icon" Width="13" Height="13" Data="M14,3H21V10 M21,3L11,13 M10,5H4V20H19V14"/>
               </StackPanel>
             </Button>
           </Grid>
+          <Border x:Name="HotspotDiagnosisPanel" Classes="subcard" Padding="16,10" IsVisible="False">
+            <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
+              <TextBlock x:Name="HotspotDiagnostic" Classes="muted" VerticalAlignment="Center" TextWrapping="Wrap"/>
+              <Button x:Name="BtnCloseDiagnosis" Grid.Column="1" Classes="plain" Content="收起" Click="OnCloseDiagnosis"/>
+            </Grid>
+          </Border>
           <StackPanel x:Name="GatewayPanel" Spacing="12">
             <TextBlock x:Name="GatewayManualHint" Text="请先在「手动代理」中关闭共享，再开启自动共享。" Classes="warning" IsVisible="False" TextWrapping="Wrap"/>
             <Border Classes="card" Padding="20,14">
@@ -452,7 +488,7 @@
                   <Path Classes="icon" Data="M2,8Q12,-1 22,8 M5,12Q12,5 19,12 M8,16Q12,12 16,16 M11,20H13"/>
                   <StackPanel Grid.Column="1" Spacing="4">
                     <TextBlock Text="自动共享 · 仅本次运行" Classes="card-title"/>
-                    <TextBlock Text="先在 Windows 开启移动热点，可设置名称、密码和频段。" Classes="muted" TextWrapping="Wrap"/>
+                    <TextBlock Text="先开启 Windows 移动热点，已开启可直接使用。" Classes="muted" TextWrapping="Wrap"/>
                     <TextBlock Text="开启自动共享后，手机连上热点 Wi-Fi 即可，无需手动设置代理。" Classes="muted" TextWrapping="Wrap"/>
                   </StackPanel>
                   <ToggleSwitch x:Name="ToggleGateway" Grid.Column="2" AutomationProperties.Name="自动共享" IsCheckedChanged="OnGatewayChanged"/>
@@ -477,6 +513,10 @@
                   <StackPanel Spacing="3" VerticalAlignment="Center">
                     <TextBlock x:Name="GatewayStatus" Text="自动共享已关闭" Classes="value" TextWrapping="Wrap"/>
                     <TextBlock x:Name="GatewayDetail" Classes="muted" TextWrapping="Wrap" IsVisible="False"/>
+                  </StackPanel>
+                  <StackPanel Orientation="Horizontal" Grid.Column="1" Spacing="8">
+                    <Button x:Name="BtnStartMobile" Classes="outline" Content="开启 Windows 热点" Click="OnStartMobile"/>
+                    <Button x:Name="BtnRetryGateway" Classes="outline" Content="重试共享" Click="OnRetryGateway" IsVisible="False"/>
                   </StackPanel>
                   <Button x:Name="BtnRestoreGateway" Grid.Column="1" Classes="outline" Content="恢复原共享源" Click="OnRestoreGateway" IsVisible="False"/>
                 </Grid>

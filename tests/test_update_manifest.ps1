@@ -17,7 +17,7 @@ $default = & $getInfo $project
 if ($default.Version -cne ([xml][IO.File]::ReadAllText($project)).Project.PropertyGroup.Version) {
     throw 'Default version must come from the GUI project'
 }
-foreach ($version in @('3.1.0', '3.1.0-rc1', '3.1.0-rc2', '3.1.0-beta.2', '3.1.0-rc.2+local')) {
+foreach ($version in @('3.1.0', '3.1.0-rc1', '3.1.0-rc2', '3.1.0-rc3', '3.1.0-beta.2', '3.1.0-rc.2+local')) {
     $package = & $getInfo $project $version
     $zip = "ESNetauth_Pro-v$version-win-x64.zip"
     if ($package.Version -cne $version -or $package.AssemblyVersion -cne '3.1.0.0' -or

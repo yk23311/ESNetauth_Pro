@@ -17,6 +17,19 @@ internal static class SharingCases
 
     public static void Run()
     {
+        var dynamicTun=Tun with { Address=IPAddress.Parse("198.19.253.1") };
+        var alternative=Ready with { Adapters=[Ap,Wan,dynamicTun,Wan with {Id=Other,Address=Tun.Address}] };
+        Check(alternative.Tun == Tun.Id, "网段冲突后未识别备用地址");
+        var switched = new Fixture { State=alternative };
+        var dynamicShare = switched.Start();
+        Reject(() => dynamicShare.Attach(Network), "网卡和进程的专用网段不同");
+        Check(switched.Writes.Count==0 && !dynamicShare.Pending, "验证失败不应写入共享或备份");
+        dynamicShare.Attach(Network,dynamicTun.Address.ToString());
+        Check(dynamicShare.IsAttached(Network),"备用地址接管");
+        dynamicShare.Restore();
+        Check(!dynamicShare.Pending,"备用地址恢复");
+        Check((Ready with { Adapters=[Ap,Wan,Tun with { Address=IPAddress.Parse("198.19.254.2") }] }).Tun==null,
+            "不得接管同网段其他地址");
         var f = new Fixture();
         var service = f.Start();
         service.Restore();

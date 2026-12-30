@@ -85,6 +85,7 @@ if ($LASTEXITCODE -ne 0 -or $changes) { throw '请使用未修改的 mihomo 源�
 
 $MihomoSrc = (Resolve-Path -LiteralPath $MihomoSrc).ProviderPath
 $routeSrc = Join-Path $repoRoot 'src\mihomo_dll\stats\route.go'
+$loopSrc = Join-Path $repoRoot 'src\mihomo_dll\loop\guard.go'
 $wrapperSrc = Join-Path $repoRoot 'src\mihomo_dll\mihomo_dll.go'
 if (-not (Test-Path $wrapperSrc)) {
     throw "未找到包装源码：$wrapperSrc"
@@ -167,6 +168,71 @@ try {
 		metadata.DstIP, metadata.Host = ip, ""
 	}
 '@
+    # Guard only native kernel dials, before TUN rule selection and UDP NAT.
+    # Keep the original net.Conn types and all other inbound paths intact.
+    function Edit-EsnKernelSource([string]$body, [string]$needle, [string]$replacement) {
+        if ($body.IndexOf($needle, [StringComparison]::Ordinal) -lt 0 -or
+            $body.IndexOf($needle, [StringComparison]::Ordinal) -ne $body.LastIndexOf($needle, [StringComparison]::Ordinal)) {
+            throw "防回环补丁与内核源码不匹配，请核对 $needle"
+        }
+        return $body.Replace($needle, $replacement)
+    }
+    $loopImport = 'import (' + "`n" + '"github.com/metacubex/mihomo/component/esnloop"'
+    $replace[(Join-Path $MihomoSrc 'component\esnloop\guard.go')] = $loopSrc
+    $tunnel = Edit-EsnKernelSource $tunnel 'import (' ($loopImport + "`n" + '"github.com/metacubex/mihomo/component/iface"')
+    $tunnel = Edit-EsnKernelSource $tunnel 'metadata := packet.Metadata()' @'
+metadata := packet.Metadata()
+	if metadata.Type == C.TUN && esnloop.Intercept(true, metadata.SourceAddrPort(), metadata.AddrPort(), iface.IsLocalIp) {
+		packet.Drop()
+		return
+	}
+'@
+    $tunnel = Edit-EsnKernelSource $tunnel 'metadata := connCtx.Metadata()' @'
+metadata := connCtx.Metadata()
+	if metadata.Type == C.TUN && esnloop.Intercept(false, metadata.SourceAddrPort(), metadata.AddrPort(), iface.IsLocalIp) {
+		return
+	}
+'@
+    foreach ($file in @('dialer','tfo','bind_windows')) {
+        $path = Join-Path $MihomoSrc "component\dialer\$file.go"
+        $body = [IO.File]::ReadAllText($path).Replace("`r`n","`n")
+        $body = Edit-EsnKernelSource $body 'import (' $loopImport
+        switch ($file) {
+            'dialer' {
+                $body = Edit-EsnKernelSource $body 'return lc.ListenPacket(ctx, network, address)' 'return esnloop.Packet(lc.ListenPacket(ctx, network, address))'
+                $body = Edit-EsnKernelSource $body 'bind := bindIfaceToListenConfig' @'
+if esnloop.IsTunnel(opt.interfaceName) { return nil, "", esnloop.ErrTunnel }
+			bind := bindIfaceToListenConfig
+'@
+                $body = Edit-EsnKernelSource $body 'bind := bindIfaceToDialer' @'
+if esnloop.IsTunnel(opt.interfaceName) { return nil, esnloop.ErrTunnel }
+			bind := bindIfaceToDialer
+'@
+                $body = Edit-EsnKernelSource $body 'return dialer.DialContext(ctx, network, address)' @'
+return esnloop.Dial(dialer, network, address, func() (net.Conn, error) {
+		return dialer.DialContext(ctx, network, address)
+	})
+'@
+            }
+            'tfo' {
+                $body = Edit-EsnKernelSource $body 'return dialer.DialContext(ctx, network, address, earlyData)' @'
+return esnloop.Dial(&dialer.Dialer, network, address, func() (net.Conn, error) {
+				return dialer.DialContext(ctx, network, address, earlyData)
+			})
+'@
+            }
+            'bind_windows' {
+                # A wildcard UDP listener needs the actual peer's address family.
+                $body = Edit-EsnKernelSource $body ("addrPort, err := netip.ParseAddrPort(address)`n`t`t" +
+                    'if err == nil && !addrPort.Addr().IsGlobalUnicast() {') 'if !esnloop.BindNeeded(network, address, rAddrPort) {'
+                $networkSwitch = [regex]::Match($body, '(?s)switch network \{.*?\n\t\t\t\}(?=\n\t\t\}\))')
+                if (!$networkSwitch.Success) { throw '内核 Windows 接口绑定实现已变化。' }
+                $body = Edit-EsnKernelSource $body $networkSwitch.Value 'innerErr = esnloop.BindError(network, address, rAddrPort, bind4err, bind6err)'
+            }
+        }
+        $replace[$path] = Join-Path $stageDir "$file.txt"
+        [IO.File]::WriteAllText($replace[$path], $body, [Text.UTF8Encoding]::new($false))
+    }
     $replace[$tunnelFile] = Join-Path $stageDir 'tunnel.txt'
     [IO.File]::WriteAllText($replace[$tunnelFile], $tunnel.Replace($anchor, $anchor + "`n" + $directLookup), [Text.UTF8Encoding]::new($false))
     $replace[$source] = $overlayTracker
@@ -191,7 +257,7 @@ try {
 } finally {
     # Remove only the wrapper we created. Never recursively clear caller data.
     Remove-Item -LiteralPath (Join-Path $stageDir 'main.go') -Force -ErrorAction SilentlyContinue
-    foreach ($leaf in @('tracker.txt','paths.txt','tunnel.txt','overlay.json')) {
+    foreach ($leaf in @('tracker.txt','paths.txt','tunnel.txt','dialer.txt','tfo.txt','bind_windows.txt','overlay.json')) {
         Remove-Item -LiteralPath (Join-Path $stageDir $leaf) -Force -ErrorAction SilentlyContinue
     }
     [IO.Directory]::Delete($stageDir, $false)
@@ -201,6 +267,7 @@ $metadata = [ordered]@{
     version = $Version
     commit = $commit
     routeSha256 = (Get-FileHash -LiteralPath $routeSrc -Algorithm SHA256).Hash.ToLowerInvariant()
+    loopSha256 = (Get-FileHash -LiteralPath $loopSrc -Algorithm SHA256).Hash.ToLowerInvariant()
     builderSha256 = (Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash.ToLowerInvariant()
     wrapperSha256 = (Get-FileHash -LiteralPath $wrapperSrc -Algorithm SHA256).Hash.ToLowerInvariant()
     sha256 = (Get-FileHash -LiteralPath $OutDll -Algorithm SHA256).Hash.ToLowerInvariant()

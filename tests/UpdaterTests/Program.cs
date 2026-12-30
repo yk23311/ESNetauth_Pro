@@ -148,6 +148,12 @@ await RunTest("rc2_daily_traffic_sources_and_reset", () =>
     {
         var date = new DateOnly(2026,1,2);
         var meter = new RouteMeter(dir, date);
+        long stamp = new DateTimeOffset(date.ToDateTime(new TimeOnly(12,0), DateTimeKind.Local)).ToUnixTimeSeconds();
+        long tomorrow = new DateTimeOffset(date.AddDays(1).ToDateTime(new TimeOnly(12,0), DateTimeKind.Local)).ToUnixTimeSeconds();
+        meter.RecordLoops(date,false,5,stamp);
+        meter.RecordLoops(date,false,5,stamp);
+        meter.RecordLoops(date,true,2,stamp+1);
+        Assert(meter.Blocked==7 && meter.LastBlocked==stamp+1,"loop stats without duplication");
         meter.Record(date, false, 100, 40);
         meter.Record(date, true, 10, 20);
         meter.Record(date, false, 120, 40);
@@ -155,10 +161,20 @@ await RunTest("rc2_daily_traffic_sources_and_reset", () =>
         Assert(meter.Direct == 130 && meter.Proxied == 60,"monotonic + independent sources");
         meter.ResetGateway();
         meter.Record(date,true,30,5);
+        meter.RecordLoops(date,true,2,stamp+2);
         meter.Save();
         var other = new RouteMeter(dir,date);
+        Assert(other.Blocked==9 && other.LastBlocked==stamp+2,"restore loop stats");
         Assert(other.Direct == 160 && other.Proxied == 65,"resume today");
         meter.Record(date.AddDays(1),false,121,43);
+        Assert(meter.Blocked==0 && meter.LastBlocked==0,"reset loop stats");
+        meter.RecordLoops(date.AddDays(1),false,5,stamp);
+        meter.RecordLoops(date.AddDays(1),true,2,stamp+2);
+        meter.RecordLoops(date.AddDays(1),false,6,stamp+5); // Last poll missed an event before midnight.
+        Assert(meter.Blocked==0 && meter.LastBlocked==0,"no stale events at midnight");
+        meter.ResetGateway();
+        meter.RecordLoops(date.AddDays(1),true,2,tomorrow);
+        Assert(meter.Blocked==2 && meter.LastBlocked==tomorrow,"new worker with same count");
         Assert(meter.Direct == 1 && meter.Proxied == 3,"midnight delta");
         Assert(new RouteMeter(dir,date.AddDays(1)).Direct == 0,"ignore yesterday");
     }
@@ -169,6 +185,7 @@ await RunTest("rc2_daily_traffic_sources_and_reset", () =>
 // 1. SemVer parsing & comparison (including hyphenated pre-release and 4-part versions)
 await RunTest("semver_compare", () =>
 {
+    Assert(UpdateService.IsNewerVersion("3.1.0-rc3","3.1.0-rc2"), "upgrade rc2 to rc3");
     Assert(UpdateService.IsNewerVersion("3.1.0-rc2","3.1.0-rc1"), "upgrade rc1 to rc2");
     Assert(UpdateService.CompareSemVer("2.2.0", "2.1.0") > 0, "2.2.0 > 2.1.0");
     Assert(UpdateService.CompareSemVer("v2.2.0", "2.2.0") == 0, "v prefix ignored");

@@ -1,6 +1,6 @@
 # ESNetauth_Pro
 
-**湖南电信校园网 Windows 客户端** · v3.1.0-rc2 · Windows 10/11 x64 · MIT
+**湖南电信校园网 Windows 客户端** · v3.1.0-rc3 · Windows 10/11 x64 · MIT
 
 每张网卡独立探测、认证和保持会话。多张以太网卡、Wi-Fi 网卡和无需认证的普通网络可以同时使用。内置 mihomo 支持按新连接加权分流、订阅节点、进程直连和 TUN。
 
@@ -32,14 +32,14 @@
 
 ## 下载与校验
 
-[GitHub 最新正式版](https://github.com/yk23311/ESNetauth_Pro/releases/latest) · [v3.1.0-rc2 测试版](https://github.com/yk23311/ESNetauth_Pro/releases/tag/v3.1.0-rc2) · 使用本地构建时，安装包、ZIP 和更新清单请取自同一输出目录。
+[GitHub 最新正式版](https://github.com/yk23311/ESNetauth_Pro/releases/latest) · [v3.1.0-rc3 测试版](https://github.com/yk23311/ESNetauth_Pro/releases/tag/v3.1.0-rc3) · 使用本地构建时，安装包、ZIP 和更新清单请取自同一输出目录。
 
-当前分支源码为测试版 **3.1.0-rc2**。请使用同一构建中的 GUI、宿主 DLL 和 mihomo DLL。安装包和 ZIP 的实际 SHA-256 见各自随附的 `.sha256` 文件，ZIP 内的 `SHA256SUMS.txt` 列出各文件的校验值。旧版本的校验值不能用于新包。
+当前分支源码为测试版 **3.1.0-rc3**。请使用同一构建中的 GUI、宿主 DLL 和 mihomo DLL。安装包和 ZIP 的实际 SHA-256 见各自随附的 `.sha256` 文件，ZIP 内的 `SHA256SUMS.txt` 列出各文件的校验值。旧版本的校验值不能用于新包。
 
 ## 安装
 
 ### 安装版（推荐）
-1. 双击 `ESNetauth_Pro-Setup-3.1.0-rc2-win-x64.exe` → UAC 选「是」；
+1. 双击 `ESNetauth_Pro-Setup-3.1.0-rc3-win-x64.exe` → UAC 选「是」；
 2. 按向导装到 `Program Files\ESNetauth_Pro`（开始菜单 + 桌面快捷方式）；
 3. 安装完成 → 启动（还会弹一次 UAC）；
 4. 卸载：Windows 设置 → 应用，或安装目录的 `unins000.exe`。
@@ -49,7 +49,7 @@
 - 安装到 Program Files 属全局安装，需要管理员。
 
 ### 绿色版
-解压 `ESNetauth_Pro-v3.1.0-rc2-win-x64.zip` 到任意目录，运行 `ESNetauth_Pro.exe`（会弹 UAC）。
+解压 `ESNetauth_Pro-v3.1.0-rc3-win-x64.zip` 到任意目录，运行 `ESNetauth_Pro.exe`（会弹 UAC）。
 
 ### 升级与迁移
 
@@ -103,6 +103,12 @@
 
 **规则库**　桌面程序内置 `GeoSite.dat` 和 `geoip.metadb`，首次启动自动释放，无需先下载。在「国内规则库」查看状态和更新日期。点「手动更新」从 [MetaCubeX/meta-rules-dat](https://github.com/MetaCubeX/meta-rules-dat/releases/tag/latest) 获取两份数据并校验 SHA-256。点「恢复默认」可换回内置版本，保留自定义规则和进程名单。两种操作均需完全退出并重新启动软件才生效。
 
+### Windows 与 TUN
+
+在「代理 → 分流规则」中，**Windows 系统服务直连** 和 **Windows 更新参与链路聚合** 默认开启。电脑规则模式将识别到的联网探测、校时和 Teredo 通信交给单一出口，局域网发现走本地。系统更新下载可在开启电脑聚合时按权重分配新连接。关闭更新聚合可让下载使用单一出口。关闭系统服务直连后，两类流量都回到常规分流。全局模式和热点独立策略不受这两个开关影响。具体自定义规则仍优先。
+
+防回环随 TUN 工作。电脑和热点内核分别核对本进程拨出的套接字，拦截重新进入该 TUN 的匹配流量，同时保留正常节点拨号和其他应用的连接。页面合计今日拦截次数和最近时间，按 TCP 入站和 UDP 数据包计数。仅支持内核原生拨号器可识别的连接，未覆盖所有第三方网络库。
+
 ### 代理为什么可能占两个设备名额
 
 如果节点连接和健康检查轮流经 Wi-Fi、以太网拨出，服务商可能看到同一订阅使用两个公网 IP。按网卡测速也可能产生第二个来源。这与校园账号的 Windows 端和安卓端名额无关。部分服务商会保留近期 IP，或按客户端和会话计数。
@@ -111,7 +117,7 @@
 
 ### 让手机或平板使用电脑热点
 
-1. 在「代理 → 热点共享」打开 Windows 移动热点设置，开启热点并设置密码。手机原先配置过手动代理时，先将该 Wi-Fi 的代理设为「无」。
+1. 在「代理 → 热点共享」点「热点诊断」查看热点地址、当前 Windows 共享源和在线线路。**Windows 已开启热点时，直接进行第 2 步。** 未开启时可点「开启 Windows 热点」并确认，沿用默认网络与现有设置。也可点「热点设置」在系统里选择共享来源、名称、密码和频段。手机原先配置过手动代理时，先将该 Wi-Fi 的代理设为「无」。
 2. 选择 **自动共享**。默认开启「热点链路聚合」，按参与聚合的在线网卡权重分配新连接。关闭聚合后走主网卡。手机无需安装应用。
 3. 「热点网络代理」默认关闭。打开后可自动选点或指定已导入的节点。默认「规则模式」沿用「分流规则」中的三个国内直连开关，未命中时走热点节点。「全局模式」跳过国内直连。两种模式都保留热点入口防护，不套用电脑的进程名单、自定义规则或订阅规则。热点的模式、聚合和节点可独立于电脑选择。
 4. 打开「自动共享」并确认切换。手机连上 Wi-Fi 后即可尝试上网。运行中修改选项需点「应用」，可能造成热点重连。开关仅本次运行有效。
@@ -123,6 +129,8 @@
 | 开启代理，严格代理 | 节点声明不支持 UDP 时拒绝待代理的 UDP 流量，部分游戏或通话可能不可用 |
 
 节点声明支持 UDP 但实际不可用时，不会因超时而改走直连。策略针对进入专用 TUN 的业务流量，不能保证系统 DNS、IPv6 或未经过该接口的流量使用代理。UDP 可能复用同一源端口的会话，目标过滤不能替代网络隔离。仅允许可信设备接入。
+
+**Windows 热点已开但自动共享暂停**　先看提示中的失败阶段。专用网卡默认用 `198.19.254.1/30`，与现有网卡冲突时自动选择未占用的备用网段。路由校验允许 Windows 返回链路上的目标地址，仍独立检查路由归属、源地址和电脑出口。可点「重试共享」再次确认。若出现「恢复原共享源」，请先处理恢复。
 
 **共享与恢复**　专用网卡 `ESNetauth-Hotspot` 与电脑的 `ESNetauth-TUN` 分开运行。确认后程序会添加低优先级、短期有效的 IPv4 路由，尝试把 Windows Internet 连接共享（ICS）的来源切换到专用网卡。需要管理员权限、可识别的移动热点和可恢复的共享来源。网段冲突、已有端口映射或无法确认电脑仍有更优出口时会拒绝接管。停止时尝试恢复原共享源，异常退出后如有提示，请核对原网卡和热点并点击「恢复原共享源」。第三方已更改共享设置时不会强制覆盖。
 
@@ -171,9 +179,10 @@ PROCESS-NAME,somegame.exe,dual-direct
   2. `rules.txt` 中具体的 `REJECT` 和 `REJECT-DROP` 拒绝规则。
   3. `bypass_processes.txt` 的进程直连名单，仅在「网络代理」开启时生效。
   4. `rules.txt` 中其余具体规则，按文件顺序匹配。
-  5. 国内域名和后缀、国内 IP，按开关选择是否直连和参与聚合。
-  6. 自定义 `MATCH`。若没有自定义 `MATCH`，再匹配订阅规则。订阅中的 `DIRECT` 随聚合开关使用 `dual-direct` 或 `DIRECT`，保留拒绝和 `PASS`，其他目标改为 `proxy-select`。
-  7. 若尚无 `MATCH`，自动追加兜底规则。开启网络代理时使用所选节点，仅开聚合时使用 `dual-direct`。
+  5. Windows 系统服务直连和更新下载分流。
+  6. 国内域名和后缀、国内 IP，按开关选择是否直连和参与聚合。
+  7. 自定义 `MATCH`。若没有自定义 `MATCH`，再匹配订阅规则。订阅中的 `DIRECT` 随聚合开关使用 `dual-direct` 或 `DIRECT`，保留拒绝和 `PASS`，其他目标改为 `proxy-select`。
+  8. 若尚无 `MATCH`，自动追加兜底规则。开启网络代理时使用所选节点，仅开聚合时使用 `dual-direct`。
 - **可用目标（TARGET）**：`DIRECT`、`REJECT`、`REJECT-DROP`、`PASS`、`proxy-select`（当前节点）、`proxy-auto`、`dual-direct`（链路聚合）、`eth-direct`、`wifi-direct`
 - 写法：`TYPE,PAYLOAD,TARGET[,no-resolve]`；支持 `AND`/`OR`/`NOT` 括号复合规则；`MATCH,TARGET` 兜底规则。
 - 无效行或当前模式未定义的目标会跳过并记录警告。聚合开启时，`dual-direct` 仍是多卡聚合组名。`eth-direct` 和 `wifi-direct` 只在各自类型的可用线路中选择，指定类型全部掉线时会拒绝该连接。
@@ -202,9 +211,9 @@ PROCESS-NAME,somegame.exe,dual-direct
 | 通道 | GitHub 默认清单 | 接收的版本 |
 | --- | --- | --- |
 | 正式版 | [最新正式版](https://github.com/yk23311/ESNetauth_Pro/releases/latest/download/update.json) | 正式发布的版本 |
-| 测试版 | [最新预发布版](https://raw.githubusercontent.com/yk23311/ESNetauth_Pro/beta/updates/beta.json) | 仅预发布版本，例如 `3.1.0-rc2` |
+| 测试版 | [最新预发布版](https://raw.githubusercontent.com/yk23311/ESNetauth_Pro/beta/updates/beta.json) | 仅预发布版本，例如 `3.1.0-rc3` |
 
-从旧版本升级会保留原有地址作为正式版源。「恢复默认」仅重置当前通道，保存后生效。切换通道需重新检查更新，不会自动安装或降级。测试版暂未发布时不会转查正式版。版本顺序为 `3.1.0-rc1` → `3.1.0-rc2` → `3.1.0`。RC1 用户可在测试版通道检查 RC2，正式版发布后可切回正式版。
+从旧版本升级会保留原有地址作为正式版源。「恢复默认」仅重置当前通道，保存后生效。切换通道需重新检查更新，不会自动安装或降级。测试版暂未发布时不会转查正式版。版本顺序为 `3.1.0-rc1` → `3.1.0-rc2` → `3.1.0-rc3` → `3.1.0`。RC1 和 RC2 用户可在测试版通道检查 RC3，正式版发布后可切回正式版。
 
 旧版客户端如需接收测试版，可手动填写以下清单地址并保存。如果已使用本地 `3.1.0` 构建，更新器不会降级到 RC。
 
@@ -219,8 +228,8 @@ https://raw.githubusercontent.com/yk23311/ESNetauth_Pro/beta/updates/beta.json
 ### 更新清单 `update.json`
 ```json
 {
-  "version": "3.1.0-rc2",
-  "url": "ESNetauth_Pro-v3.1.0-rc2-win-x64.zip",
+  "version": "3.1.0-rc3",
+  "url": "ESNetauth_Pro-v3.1.0-rc3-win-x64.zip",
   "sha256": "<zip 的 sha256>",
   "notes": "更新说明",
   "date": "2026-12-30"
@@ -295,7 +304,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\installer\build_installer.
 
 发布到 GitHub Releases 时追加 `-GitHubRelease`，随 ZIP 上传带固定版本下载地址的 `update.json` 和保留相对路径的 `update-local.json`。常规构建只生成使用相对路径的 `update.json`。测试版在 GitHub 标为预发布，核对已上传的版本化 ZIP 后，将在线 `update.json` 同步至 `beta` 分支的 `updates/beta.json`。
 
-自动完成：单文件 self-contained 发布（`PublishSingleFile`）→ UAC 清单校验 → 组装 staging → 生成 `ESNetauth_Pro-v3.1.0-rc2-win-x64.zip` / `update.json` → 用 Inno Setup 编译安装包。
+自动完成：单文件 self-contained 发布（`PublishSingleFile`）→ UAC 清单校验 → 组装 staging → 生成 `ESNetauth_Pro-v3.1.0-rc3-win-x64.zip` / `update.json` → 用 Inno Setup 编译安装包。
 
 ### 目录结构
 

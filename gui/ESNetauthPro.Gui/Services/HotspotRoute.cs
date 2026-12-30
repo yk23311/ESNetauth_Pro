@@ -14,7 +14,7 @@ internal sealed class HotspotRoute : IDisposable
     // Route lookups only. No packets leave the host. Sample both halves of IPv4
     // since a desktop tunnel can install two more-specific /1 routes.
     private const uint Low = 0x01010101, High = 0x017100CB; // 1.1.1.1, 203.0.113.1 in network order.
-    private static readonly uint Local = BinaryPrimitives.ReadUInt32LittleEndian(IPAddress.Parse(GatewayPlan.Address).GetAddressBytes());
+    private readonly uint _local;
     private readonly ITable _table;
     private readonly TimeProvider _clock;
     private Lease? _lease;
@@ -24,8 +24,21 @@ internal sealed class HotspotRoute : IDisposable
     private readonly record struct Exit(ulong Luid, uint Index, uint Gateway, ulong Cost);
     private readonly record struct Selection(Exit Default, uint Lower, uint Upper);
 
-    public HotspotRoute() : this(new WindowsTable(), TimeProvider.System) { }
-    internal HotspotRoute(ITable table, TimeProvider clock) => (_table, _clock) = (table, clock);
+    public HotspotRoute(string address = GatewayPlan.Address)
+        : this(new WindowsTable(address), TimeProvider.System, address) { }
+    internal HotspotRoute(ITable table, TimeProvider clock, string address = GatewayPlan.Address)
+    {
+        (_table, _clock) = (table, clock);
+        _local = BinaryPrimitives.ReadUInt32LittleEndian(LocalAddress(address).GetAddressBytes());
+    }
+
+    private static IPAddress LocalAddress(string address)
+    {
+        if (!IPAddress.TryParse(address, out var ip) ||
+            ip.GetAddressBytes() is not [198, 19, _, var host] || host % 4 != 1)
+            throw new InvalidOperationException("热点专用地址必须是预留网段内 /30 子网的首个可用地址。");
+        return ip;
+    }
 
     public void Acquire()
     {
@@ -52,6 +65,7 @@ internal sealed class HotspotRoute : IDisposable
             if (tun.Id == Guid.Empty || tun.Luid == 0 || tun.Index == 0 || (_lease != null && _lease.Tun != tun))
                 throw new InvalidOperationException("热点专用网卡标识已变化。");
             var before = Inspect(tun, renew);
+            if (renew) Verify(tun);
             if (verifyOnly || (renew && _lease is { } active && _clock.GetElapsedTime(active.Written).TotalSeconds < 8))
                 return;
             var row = _table.Initialize();
@@ -73,8 +87,18 @@ internal sealed class HotspotRoute : IDisposable
             else _table.Create(row);
             _lease = new(tun, written);
 
-            if (_table.Target() != tun || Inspect(tun, true) != before)
-                throw new InvalidOperationException("电脑出口或专用网卡发生变化，已停止热点路由。");
+            // The new table row may be visible before route selection is ready.
+            // Only retry read-only lookups during initial setup, before ICS.
+            for (int attempt = 1; ; attempt++)
+            {
+                if (_table.Target() != tun || Inspect(tun, true) != before)
+                    throw new InvalidOperationException("电脑出口或专用网卡发生变化，已停止热点路由。");
+                try { Verify(tun); break; }
+                catch (RouteQueryException error) when (!renew && error.Transient && attempt < 4)
+                {
+                    _table.WaitForSelection();
+                }
+            }
         }
         catch (Exception ex)
         {
@@ -92,13 +116,23 @@ internal sealed class HotspotRoute : IDisposable
     private Selection Inspect(Tunnel tun, bool expectLease)
     {
         var target = _table.Interface(tun.Luid);
-        if (!target.Usable(tun.Luid, tun.Index) || target.Metric > uint.MaxValue - RouteMetric)
+        if (!target.Usable(tun.Luid, tun.Index))
             throw new InvalidOperationException("热点网卡不可用或无法确认跃点数。");
 
         bool found = false;
         Exit? best = null;
-        foreach (var row in _table.Defaults())
+        foreach (var row in _table.Routes(tun))
         {
+            if (row.PrefixLength != 0)
+            {
+                // An actual more-specific route can shadow the lease even
+                // when the constrained query resolves to the same interface.
+                if ((row.Luid == tun.Luid || row.Index == tun.Index) &&
+                    (row.PrefixLength > 32 || row.Destination.Family != Inet ||
+                     row.Covers(Low) || row.Covers(High)))
+                    throw new InvalidOperationException("专用网卡存在覆盖热点出口的其他路由，未更改该路由。");
+                continue;
+            }
             if (!row.IsDefault || row.Index == 0 || row.Luid == 0)
                 throw new InvalidOperationException("Windows 默认路由信息不完整。");
             if (row.Luid == tun.Luid || row.Index == tun.Index)
@@ -126,23 +160,60 @@ internal sealed class HotspotRoute : IDisposable
         uint lower = _table.BestInterface(Low), upper = _table.BestInterface(High);
         if (lower == 0 || upper == 0 || lower == tun.Index || upper == tun.Index)
             throw new InvalidOperationException("不能确认电脑仍使用原有网络出口。");
-        if (expectLease)
-        {
-            var route = _table.BestRoute(tun.Index, Local, High);
-            if (!Matches(route, tun))
-                throw new InvalidOperationException("Windows 无法在专用网卡上选择热点路由。");
-        }
         return new(best.Value, lower, upper);
     }
 
-    private static bool Matches(Row row, Tunnel tun) =>
+    private void Verify(Tunnel tun)
+    {
+        VerifyPath(tun, Low);
+        VerifyPath(tun, High);
+        if (_table.Target() != tun || !Owned(_table.Find(LeaseKey(tun))))
+            throw new InvalidOperationException("校验选路期间热点网卡或路由租约已变化。");
+    }
+
+    internal sealed class RouteQueryException(uint status, uint index) : InvalidOperationException(
+        $"热点专用网卡选路查询失败（Windows 错误 {status}，接口 {index}），请检查网卡状态后重试。")
+    {
+        // ERROR_NOT_READY, ERROR_NOT_FOUND, ERROR_NO_MATCH, ERROR_NETWORK_UNREACHABLE.
+        internal bool Transient { get; } = status is 21 or 1168 or 1169 or 1231;
+    }
+
+    // GetBestRoute2 answers a forwarding question. Its on-link next hop
+    // can be unspecified or resolved to the queried destination. Its cost
+    // and flags must never be used to establish ownership or mutate a row.
+    private void VerifyPath(Tunnel tun, uint destination)
+    {
+        var (route, selected) = _table.BestRoute(tun, _local, destination);
+        if (selected.Family != Inet || selected.IP != _local)
+            throw new InvalidOperationException("热点专用路由选中了其他源地址，请检查网段冲突。");
+        if (route.Luid != tun.Luid || route.Index != tun.Index || route.Loopback != 0)
+            throw new InvalidOperationException($"热点专用路由选错接口（预期 {tun.Index}，实际 {route.Index}）。");
+
+        var prefix = route.Destination;
+        bool matchesTarget = (prefix.IP == 0 && route.PrefixLength == 0) ||
+                             (prefix.IP == destination && route.PrefixLength is 0 or 32);
+        if (prefix.Family != Inet || prefix.Port != 0 || !matchesTarget)
+            throw new InvalidOperationException($"热点专用路由的目标前缀不匹配（/{route.PrefixLength}）。");
+        var hop = route.NextHop;
+        bool onLink = (hop.Family is 0 or Inet && hop.IP == 0) ||
+                      (hop.Family == Inet && hop.IP == destination);
+        if (!onLink || hop.Port != 0)
+            throw new InvalidOperationException("热点专用路由指向了其他网关，已取消启用。");
+    }
+
+    private static Row LeaseKey(Tunnel tun) => new()
+    {
+        Luid = tun.Luid, Index = tun.Index, Destination = Address.V4(0), NextHop = Address.V4(0)
+    };
+
+    private static bool MatchesLease(Row row, Tunnel tun) =>
         row.Luid == tun.Luid && row.Index == tun.Index && row.IsDefault && row.NextHop.IP == 0 &&
         row.Metric == RouteMetric && row.Protocol == NetMgmt && row.Origin == 0 && row.SitePrefixLength == 0 &&
         row.Loopback == 0 && row.Auto == 0 && row.Publish == 0 && row.Immortal == 0;
 
     private bool Owned(Row? candidate)
     {
-        if (_lease is not { } lease || candidate is not { } row || !Matches(row, lease.Tun) ||
+        if (_lease is not { } lease || candidate is not { } row || !MatchesLease(row, lease.Tun) ||
             row.Valid is 0 or > Lifetime || row.Preferred != row.Valid) return false;
         // A suspended worker must never pick up a replacement after its lease
         // expired. Allow for Windows rounding the remaining time to seconds.
@@ -155,8 +226,7 @@ internal sealed class HotspotRoute : IDisposable
         if (_lease is not { } lease) return;
         try
         {
-            var key = new Row { Luid = lease.Tun.Luid, Index = lease.Tun.Index,
-                Destination = Address.V4(0), NextHop = Address.V4(0) };
+            var key = LeaseKey(lease.Tun);
             if (_clock.GetElapsedTime(lease.Written).TotalSeconds < Lifetime &&
                 _table.Find(key) is { } current && Owned(current) && _table.Target() == lease.Tun &&
                 _table.Find(key) is { } verified && Owned(verified))
@@ -173,9 +243,10 @@ internal sealed class HotspotRoute : IDisposable
     {
         Tunnel Target();
         InterfaceRow Interface(ulong luid);
-        Row[] Defaults();
+        Row[] Routes(Tunnel tun);
         uint BestInterface(uint destination);
-        Row BestRoute(uint index, uint source, uint destination);
+        (Row Route, Address Source) BestRoute(Tunnel tun, uint source, uint destination);
+        void WaitForSelection();
         Row Initialize();
         Row? Find(Row key);
         void Create(Row row);
@@ -217,6 +288,11 @@ internal sealed class HotspotRoute : IDisposable
         [FieldOffset(100)] public uint Origin;
         public readonly bool IsDefault => PrefixLength == 0 && Destination.Family == Inet &&
             Destination.IP == 0 && Destination.Port == 0 && NextHop.Family == Inet && NextHop.Port == 0;
+        public readonly bool Covers(uint ip)
+        {
+            uint mask = uint.MaxValue << (32 - PrefixLength);
+            return (BinaryPrimitives.ReverseEndianness(Destination.IP ^ ip) & mask) == 0;
+        }
     }
 
     // MIB_IPINTERFACE_ROW, read-only projection including ZoneIndices[16] padding.
@@ -230,28 +306,29 @@ internal sealed class HotspotRoute : IDisposable
         [FieldOffset(156)] public byte Connected;
         [FieldOffset(166)] public byte DisableDefaultRoutes;
         public readonly bool Usable(ulong luid, uint index) => Family == Inet && Luid == luid && Index == index &&
-            Connected == 1 && DisableDefaultRoutes == 0 && Metric != uint.MaxValue;
+            Connected == 1 && DisableDefaultRoutes == 0 && Metric <= int.MaxValue; // NL_MAX_METRIC_COMPONENT
     }
 
-    internal static Guid Identify(IEnumerable<Adapter> adapters)
+    internal static Guid Identify(IEnumerable<Adapter> adapters, string address = GatewayPlan.Address)
     {
+        var local = LocalAddress(address);
         var matches = adapters.Where(a => a.Name.Equals(GatewayPlan.Device, StringComparison.OrdinalIgnoreCase) ||
-            a.Address.Equals(IPAddress.Parse(GatewayPlan.Address))).ToArray();
+            a.Address.Equals(local)).ToArray();
         if (matches is not [var tun] || tun.Id == Guid.Empty || tun.HasGateway || tun.PrefixLength != 30 ||
             !tun.Name.Equals(GatewayPlan.Device, StringComparison.OrdinalIgnoreCase) ||
-            !tun.Address.Equals(IPAddress.Parse(GatewayPlan.Address)) ||
+            !tun.Address.Equals(local) ||
             !new[] { "Wintun", "sing-tun", "mihomo", "Clash", "Meta Tunnel" }
                 .Any(s => tun.Description.Contains(s, StringComparison.OrdinalIgnoreCase)))
             throw new InvalidOperationException("无法唯一确认热点专用 TUN 网卡及其 IPv4 地址。");
         return tun.Id;
     }
 
-    private sealed class WindowsTable : ITable
+    private sealed class WindowsTable(string address) : ITable
     {
         public Tunnel Target()
         {
             if (!OperatingSystem.IsWindows()) throw new InvalidOperationException("热点路由仅支持 Windows。");
-            var id = Identify(WindowsHotspotPlatform.ReadActiveAddresses());
+            var id = Identify(WindowsHotspotPlatform.ReadActiveAddresses(), address);
             Check(ConvertInterfaceGuidToLuid(in id, out var luid));
             return new(id, luid, Interface(luid).Index);
         }
@@ -263,7 +340,7 @@ internal sealed class HotspotRoute : IDisposable
             return row;
         }
 
-        public Row[] Defaults()
+        public Row[] Routes(Tunnel tun)
         {
             Check(GetIpForwardTable2(Inet, out var table));
             if (table == 0) throw new InvalidOperationException("无法读取 Windows 路由表。");
@@ -278,7 +355,7 @@ internal sealed class HotspotRoute : IDisposable
                 for (int i = 0; i < count; i++)
                 {
                     var row = Marshal.PtrToStructure<Row>(table + 8 + i * size);
-                    if (row.PrefixLength == 0) rows.Add(row);
+                    if (row.PrefixLength == 0 || row.Luid == tun.Luid || row.Index == tun.Index) rows.Add(row);
                 }
                 return rows.ToArray();
             }
@@ -291,15 +368,17 @@ internal sealed class HotspotRoute : IDisposable
             return index;
         }
 
-        public Row BestRoute(uint index, uint source, uint destination)
+        public (Row Route, Address Source) BestRoute(Tunnel tun, uint source, uint destination)
         {
             var src = Address.V4(source);
             var dst = Address.V4(destination);
-            Check(GetBestRoute2(0, index, in src, in dst, 0, out var row, out var selected));
-            if (selected.Family != Inet || selected.IP != source)
-                throw new InvalidOperationException("无法确认热点路由的源地址。");
-            return row;
+            var luid = tun.Luid;
+            uint status = GetBestRoute2(in luid, tun.Index, in src, in dst, 0, out var row, out var selected);
+            if (status != 0) throw new RouteQueryException(status, tun.Index);
+            return (row, selected);
         }
+
+        public void WaitForSelection() => Thread.Sleep(100);
 
         public Row Initialize() { InitializeIpForwardEntry(out var row); return row; }
         public Row? Find(Row key)
@@ -324,7 +403,7 @@ internal sealed class HotspotRoute : IDisposable
         [DllImport(Api)] private static extern uint GetIpForwardTable2(ushort family, out nint table);
         [DllImport(Api)] private static extern void FreeMibTable(nint memory);
         [DllImport(Api)] private static extern uint GetBestInterface(uint destination, out uint index);
-        [DllImport(Api)] private static extern uint GetBestRoute2(nint luid, uint index, in Address source,
+        [DllImport(Api)] private static extern uint GetBestRoute2(in ulong luid, uint index, in Address source,
             in Address destination, uint options, out Row route, out Address bestSource);
         [DllImport(Api)] private static extern void InitializeIpForwardEntry(out Row row);
         [DllImport(Api)] private static extern uint GetIpForwardEntry2(ref Row row);

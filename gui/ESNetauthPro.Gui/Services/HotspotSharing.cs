@@ -15,7 +15,7 @@ namespace ESNetauthPro.Gui.Services;
 internal interface IHotspotSharing
 {
     bool Pending { get; }
-    void Attach(HotspotNetwork network);
+    void Attach(HotspotNetwork network, string expectedAddress = GatewayPlan.Address);
     bool IsAttached(HotspotNetwork network);
     void Restore();
 }
@@ -43,9 +43,11 @@ internal interface ISharingConnections
 internal sealed record SharingState(Adapter[] Adapters, Guid[] Connections, Guid[] Public,
     Guid[] Private, bool HasMappings = false)
 {
-    private static readonly IPAddress TunAddress = IPAddress.Parse(GatewayPlan.Address);
     private static bool TunCandidate(Adapter adapter) =>
-        adapter.Name.Equals(GatewayPlan.Device, StringComparison.OrdinalIgnoreCase) || adapter.Address.Equals(TunAddress);
+        adapter.Name.Equals(GatewayPlan.Device, StringComparison.OrdinalIgnoreCase);
+
+    public bool HasAddress(Guid id, string address) =>
+        Adapters.Any(a => a.Id == id && a.Address.ToString() == address);
 
     // A disabled or renamed interface, or one still waiting for IPv4, can
     // disappear from Adapters while retaining its identity in Windows.
@@ -53,9 +55,8 @@ internal sealed record SharingState(Adapter[] Adapters, Guid[] Connections, Guid
     public bool TunGone(Guid id) => AllInterfaceIds is { Count: > 0 } all && !all.Contains(id) &&
         Adapters.All(a => all.Contains(a.Id) && !TunCandidate(a));
 
-    // Select without the ICS filter. The private binding must corroborate an
-    // unambiguous Wi-Fi Direct / Hosted Network adapter, never pick one for us.
-    public HotspotNetwork? Hotspot => WindowsHotspotPlatform.Select(Adapters, null).Network;
+    // Require a driver-identified hotspot, the ICS private binding and a unique subnet.
+    public HotspotNetwork? Hotspot => WindowsHotspotPlatform.Select(Adapters, new(Public,Private)).Network;
 
     public Guid? Tun
     {
@@ -63,7 +64,8 @@ internal sealed record SharingState(Adapter[] Adapters, Guid[] Connections, Guid
         {
             var matches = Adapters.Where(TunCandidate).ToArray();
             if (matches is not [var tun] || tun.HasGateway || tun.PrefixLength != 30 ||
-                !tun.Address.Equals(TunAddress) || !tun.Name.Equals(GatewayPlan.Device, StringComparison.OrdinalIgnoreCase) ||
+                !HotspotWorker.Candidates.Contains(tun.Address.ToString()) ||
+                Adapters.Any(a => a.Id != tun.Id && Overlaps(tun.Address,30,a.Address,a.PrefixLength)) ||
                 !Connections.Contains(tun.Id)) return null;
             // Wintun's device description may include the caller's tunnel type.
             return new[] { "Wintun", "sing-tun", "mihomo", "Clash", "Meta Tunnel" }
@@ -100,28 +102,30 @@ internal sealed class HotspotSharing(ISharingConnections connections, ISharingJo
 {
     private const int VerificationAttempts = 10;
     private SharingBinding? _attached;
+    private string _expectedAddress = GatewayPlan.Address;
 
     internal HotspotSharing() : this(new WindowsSharingConnections(), new SharingJournal(),
         TimeProvider.System, () => Thread.Sleep(150)) { }
 
     public bool Pending => journal.Pending;
 
-    public void Attach(HotspotNetwork network)
+    public void Attach(HotspotNetwork network, string expectedAddress = GatewayPlan.Address)
     {
         if (Pending) throw new InvalidOperationException("有未恢复的热点共享记录，请先恢复原共享。");
         var started = clock.GetTimestamp();
-        var saved = Run(() => Prepare(network, started), "无法读取 Windows 共享配置。");
+        var saved = Run(() => Prepare(network, started, expectedAddress), "无法读取 Windows 共享配置。");
         Run(() => journal.Save(saved), "无法安全保存原共享配置，未切换热点。");
         bool attempted = false;
         try
         {
             connections.EnablePublic(saved.Tun, state =>
             {
-                if (state.Plan(network) != saved)
+                if (state.Plan(network) != saved || !state.HasAddress(saved.Tun, expectedAddress))
                     throw new InvalidOperationException("共享配置已变化，已取消切换。");
                 CheckTime(started);
                 attempted = true;
             });
+            _expectedAddress = expectedAddress;
             Verify(state => Attached(state, saved, network), started);
             _attached = saved;
         }
@@ -142,7 +146,7 @@ internal sealed class HotspotSharing(ISharingConnections connections, ISharingJo
         }
     }
 
-    private SharingBinding Prepare(HotspotNetwork network, long started)
+    private SharingBinding Prepare(HotspotNetwork network, long started, string expectedAddress)
     {
         // HNetShare registration may lag the worker's API and the IP address.
         // The original pair must stay unchanged throughout this read-only wait.
@@ -160,12 +164,15 @@ internal sealed class HotspotSharing(ISharingConnections connections, ISharingJo
             }
         }
         CheckTime(started);
-        return state.Plan(network);
+        var binding = state.Plan(network);
+        if (!state.HasAddress(binding.Tun, expectedAddress))
+            throw new InvalidOperationException("专用网卡地址与热点进程不一致，未切换共享源。");
+        return binding;
     }
 
-    private static bool Attached(SharingState state, SharingBinding saved, HotspotNetwork network) =>
+    private bool Attached(SharingState state, SharingBinding saved, HotspotNetwork network) =>
         state.IsPublic(saved.Tun) && state.Tun == saved.Tun && state.MatchesPrivate(saved.Private) &&
-        state.Hotspot == network;
+        state.Hotspot == network && state.HasAddress(saved.Tun, _expectedAddress);
 
     public bool IsAttached(HotspotNetwork network) => _attached is { } saved &&
         Run(() => Attached(connections.Inspect(), saved, network), "无法复核热点共享状态。");
