@@ -1,7 +1,7 @@
 {
-  "version": "3.1.0-rc4",
-  "url": "https://github.com/yk23311/ESNetauth_Pro/releases/download/v3.1.0-rc4/ESNetauth_Pro-v3.1.0-rc4-win-x64.zip",
-  "sha256": "75af5c0b46677c25faf19ea3f710ce4881136ee113c151460612154c852d2473",
-  "notes": "v3.1.0-rc4 测试版改进节点延迟测试和自动选优，支持预热、多次采样、抖动与成功率。优化国内 DNS 故障切换，网易云音乐直连可参与聚合。新增实时连接面板，保留热点、UDP、TUN 防回环和固定出口。默认更新源仍为 GitHub 正式版。安装软件更新会短暂中断联网。",
+  "version": "3.1.0-rc5",
+  "url": "https://github.com/yk23311/ESNetauth_Pro/releases/download/v3.1.0-rc5/ESNetauth_Pro-v3.1.0-rc5-win-x64.zip",
+  "sha256": "aa743b6dc460da311d016e1cc0e44e07d6b1f96da2e92d4e284c85c09204476a",
+  "notes": "v3.1.0-rc5 测试版修复双 TUN 环境下热点专用路由选错接口的问题。新增启动重试和冲突诊断，保护电脑原有网络出口。保留热点链路聚合、独立代理和 UDP 转发。默认更新源仍为 GitHub 正式版。安装更新会重启客户端，可能短暂断网。",
   "date": "2026-12-30"
 }
