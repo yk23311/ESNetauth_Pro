@@ -45,6 +45,10 @@ internal static class GatewayCases
             Assert(!tun.GetProperty("auto-route").GetBoolean() && tun.GetProperty("device").GetString()=="ESNetauth-Hotspot","desktop TUN independence");
             Assert(tun.GetProperty("disable-icmp-forwarding").GetBoolean(), "ICMP bypass");
             var dns=cfg.GetProperty("dns");
+            Assert(!dns.GetRawText().Contains("skip-cert-verify") && !dns.TryGetProperty("fallback",out _),"no TLS bypass / no global DNS fallback");
+            Assert(dns.GetProperty("default-nameserver").EnumerateArray().All(d=>d.GetString()!.StartsWith("https://")
+                && d.GetString()!.EndsWith(guestProxy && pin?"#esn=cn&pinned":"#esn=cn&uplink")),"encrypted bootstrap on selected route");
+            Assert(!profile.Contains("PROCESS-NAME"), "hotspot must not inherit desktop process rules");
             Assert(dns.GetProperty("enhanced-mode").GetString()=="redir-host","real IP required for hotspot isolation");
             Assert(tun.GetProperty("dns-hijack").EnumerateArray().Select(d=>d.GetString()).SequenceEqual(["any:53","tcp://any:53"]),"DNS capture");
             Assert(!cfg.GetProperty("allow-lan").GetBoolean() && !cfg.TryGetProperty("mixed-port",out _),"LAN listener");
@@ -68,9 +72,9 @@ internal static class GatewayCases
                 Assert(domestic>rules.IndexOf("IP-CIDR,127.0.0.0/8,REJECT,no-resolve") &&
                     domestic<rules.IndexOf($"GEOIP,CN,{direct}") && rules.IndexOf($"GEOIP,CN,{direct}")<rules.IndexOf("MATCH,selected"),
                     "default CN rules must follow private guards and precede selected");
-                Assert(dns.GetProperty("proxy-server-nameserver").EnumerateArray().All(d=>d.GetString()!.EndsWith(pin?"#pinned":"#uplink")),"DNS bootstrap");
+                Assert(DirectDns(dns.GetProperty("proxy-server-nameserver"),pin?"pinned":"uplink"),"DNS bootstrap");
                 Assert(dns.GetProperty("nameserver").EnumerateArray().All(d=>d.GetString()!.StartsWith("https://") && d.GetString()!.EndsWith("#selected")),"external DNS");
-                Assert(dns.GetProperty("nameserver-policy").GetProperty("geosite:cn").EnumerateArray().All(d=>d.GetString()!.EndsWith("#"+direct)),"direct CN DNS");
+                Assert(DirectDns(dns.GetProperty("nameserver-policy").GetProperty("geosite:cn"),direct),"direct CN DNS");
                 var over=providers.GetProperty("nodes").GetProperty("override");
                 Assert(over.GetProperty("dialer-proxy").GetString()==(pin?"pinned":"uplink"),"pin setting");
                 if(pin) Assert(over.GetProperty("interface-name").GetString()==lan.Name,"pinned name");
@@ -79,7 +83,7 @@ internal static class GatewayCases
             else
             {
                 Assert(rules[^1]=="MATCH,uplink" && !rules.Any(r=>r.StartsWith("GEO")),"guest direct only");
-                Assert(dns.GetProperty("nameserver").EnumerateArray().All(d=>d.GetString()!.EndsWith("#uplink")),"direct guest DNS");
+                Assert(DirectDns(dns.GetProperty("nameserver"),"uplink"),"direct guest DNS");
             }
             Assert(pc.NetworkProxy==pcProxy && pc.TunNow==pcTun,"mutated host");
         }
@@ -101,6 +105,11 @@ internal static class GatewayCases
         ExerciseWorker(plan);
     }
 
+    private static bool DirectDns(JsonElement servers,string route) =>
+        servers.EnumerateArray().Select(s=>s.GetString()).SequenceEqual(new[]{
+            $"https://223.5.5.5/dns-query#esn=cn&{route}", $"https://1.12.12.12/dns-query#esn=cn&{route}",
+            $"https://dns.alidns.com/dns-query#esn=cn&{route}"});
+
     private static void ExerciseDomestic(LinksSnapshot links,string primary)
     {
         foreach (bool domain in new[]{false,true})
@@ -117,7 +126,7 @@ internal static class GatewayCases
                 cfg.GetProperty("geox-url").EnumerateObject().All(p=>p.Value.GetString()==""),"local databases only");
             var rules=cfg.GetProperty("rules").EnumerateArray().Select(p=>p.GetString()!).ToArray();
             string direct=aggregate && cnAggregate?"uplink":"primary";
-            string[] suffixes=["cn","xn--fiqs8s","xn--55qx5d","xn--io0a7i"];
+            string[] suffixes=["music.163.com","music.126.net","cn","xn--fiqs8s","xn--55qx5d","xn--io0a7i"];
             var expected=new List<string>();
             if(domain)
             {
@@ -142,7 +151,7 @@ internal static class GatewayCases
             Assert(policy.TryGetProperty("geosite:cn",out _)==domain,"DNS domain toggle");
             foreach(string suffix in suffixes)
                 Assert(policy.TryGetProperty("+."+suffix,out var servers)==domain &&
-                    (!domain || servers.EnumerateArray().All(p=>p.GetString()!.EndsWith("#"+direct))),"DNS suffix "+suffix);
+                    (!domain || DirectDns(servers,direct)),"DNS suffix "+suffix);
             Assert(!dns.GetProperty("direct-nameserver").GetRawText().Contains("selected"),"proxy DNS loop");
             pc.Mode=pc.ModeNow="rule";
             Assert(plan.Equivalent(GatewayPlan.Create(links,pc,plan.Options,5)),"desktop mode changed hotspot");
@@ -169,7 +178,7 @@ internal static class GatewayCases
             Assert(cfg.GetProperty("mode").GetString()=="rule" && rules.Contains("IP-CIDR,192.168.0.0/16,REJECT,no-resolve") &&
                 rules.Take(rules.Length-3).All(r=>r.Contains(",REJECT")),"global must retain only safety guards before selected");
             Assert(rules[^3]=="MATCH,selected" && rules[^2]==(strict?"NETWORK,udp,REJECT":"NETWORK,udp,uplink") && rules[^1]=="MATCH,REJECT","global UDP policy");
-            Assert(!cfg.GetProperty("dns").GetRawText().Contains("geosite:"),"global DNS bypass");
+            Assert(!cfg.GetProperty("dns").GetRawText().Contains("geosite:") && !cfg.GetProperty("dns").GetRawText().Contains("music."),"global DNS bypass");
         }
         var f=new Fake();
         var gateway=new HotspotGateway(f,f,f);

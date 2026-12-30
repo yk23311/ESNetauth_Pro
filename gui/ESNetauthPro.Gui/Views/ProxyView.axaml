@@ -6,12 +6,13 @@
   <Grid RowDefinitions="Auto,Auto,*">
     <Border x:Name="ProxyToolbar" BorderBrush="{DynamicResource BorderBrushLight}" BorderThickness="0,0,0,1" Margin="38,0">
       <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
-        <WrapPanel Orientation="Horizontal" ItemSpacing="18">
+        <WrapPanel Orientation="Horizontal" ItemSpacing="14">
           <Button x:Name="Tab0" Classes="tab active" Tag="0" Content="代理控制" Click="OnTab"/>
           <Button x:Name="Tab1" Classes="tab" Tag="1" Content="节点选择" Click="OnTab"/>
           <Button x:Name="Tab2" Classes="tab" Tag="2" Content="订阅管理" Click="OnTab"/>
           <Button x:Name="Tab3" Classes="tab" Tag="3" Content="分流规则" Click="OnTab"/>
           <Button x:Name="Tab4" Classes="tab" Tag="4" Content="热点共享" Click="OnTab"/>
+          <Button x:Name="Tab5" Classes="tab" Tag="5" Content="实时连接" Click="OnTab"/>
         </WrapPanel>
         <Button Grid.Column="1" x:Name="BtnCancelJob" Content="取消代理任务" Classes="outline" IsVisible="False" Click="OnCancelJobClick" VerticalAlignment="Center"/>
       </Grid>
@@ -171,25 +172,34 @@
             <Button x:Name="BtnRefreshNodes" Grid.Column="2" Content="刷新列表" Classes="outline" Click="OnRefreshNodesClick"/>
             <Button x:Name="BtnTestDelay" Grid.Column="3" Content="全部测速" Classes="outline" Click="OnTestAllDelayClick"/>
           </Grid>
+          <TextBlock x:Name="QualityHint" Classes="muted" TextWrapping="Wrap"/>
+          <Grid ColumnDefinitions="*,88,76,72,62,76" Margin="13,0">
+            <TextBlock Classes="muted" Text="节点"/>
+            <TextBlock Grid.Column="1" Classes="muted" Text="请求延迟" HorizontalAlignment="Center"/>
+            <TextBlock Grid.Column="2" Classes="muted" Text="首次" HorizontalAlignment="Center"/>
+            <TextBlock Grid.Column="3" Classes="muted" Text="抖动" HorizontalAlignment="Center"/>
+            <TextBlock Grid.Column="4" Classes="muted" Text="成功率" HorizontalAlignment="Center"/>
+            <TextBlock Grid.Column="5" Classes="muted" Text="采样时间" HorizontalAlignment="Center"/>
+          </Grid>
           <TextBlock x:Name="EmptyNodesText" Classes="muted" Text="暂无节点数据" HorizontalAlignment="Center" Margin="0,24" TextWrapping="Wrap"/>
-          <ItemsControl x:Name="NodesItemsControl" Margin="-6,0">
-            <ItemsControl.ItemsPanel>
-              <ItemsPanelTemplate><UniformGrid Columns="3"/></ItemsPanelTemplate>
-            </ItemsControl.ItemsPanel>
+          <ItemsControl x:Name="NodesItemsControl">
             <ItemsControl.ItemTemplate>
               <DataTemplate x:DataType="models:ProxyNodeItem">
-                <Button Click="OnNodeRowClick" Tag="{Binding Name}" Classes="node-btn" ToolTip.Tip="{Binding DisplayName}" Margin="6">
-                  <Border Classes="node" Classes.active="{Binding IsActive}">
-                    <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="11" VerticalAlignment="Center">
-                      <Border Background="{DynamicResource TileBrush}" Width="38" Height="38" CornerRadius="9">
-                        <TextBlock Text="{Binding Monogram}" Classes="muted" FontWeight="SemiBold" VerticalAlignment="Center" HorizontalAlignment="Center"/>
-                      </Border>
-                      <StackPanel Grid.Column="1" Spacing="5">
-                        <TextBlock Classes="value" Text="{Binding DisplayName}" TextTrimming="CharacterEllipsis"/>
-                        <TextBlock Text="{Binding DelayText}" Classes="muted" Classes.good="{Binding IsFast}" Classes.problem="{Binding IsTimedOut}"/>
-                        <TextBlock Text="{Binding Subtitle}" Classes="muted" TextTrimming="CharacterEllipsis" IsVisible="{Binding HasSubtitle}"/>
-                      </StackPanel>
-                      <TextBlock Grid.Column="2" Text="✓" Foreground="{DynamicResource PrimaryBrush}" IsVisible="{Binding IsActive}"/>
+                <Button Click="OnNodeRowClick" Tag="{Binding Name}" Classes="node-btn" ToolTip.Tip="{Binding SampleDetail}" Margin="0,0,0,6">
+                  <Border Classes="node" Classes.active="{Binding IsActive}" MinHeight="46" Padding="12,8">
+                    <Grid ColumnDefinitions="*,88,76,72,62,76" VerticalAlignment="Center">
+                      <Grid ColumnDefinitions="*,Auto" ColumnSpacing="6">
+                        <StackPanel Spacing="2">
+                          <TextBlock Classes="value" Text="{Binding DisplayName}" TextTrimming="CharacterEllipsis"/>
+                          <TextBlock Text="{Binding Subtitle}" Classes="muted" TextTrimming="CharacterEllipsis" IsVisible="{Binding HasSubtitle}"/>
+                        </StackPanel>
+                        <TextBlock Grid.Column="1" Text="✓" Foreground="{DynamicResource PrimaryBrush}" VerticalAlignment="Center" IsVisible="{Binding IsActive}"/>
+                      </Grid>
+                      <TextBlock Grid.Column="1" Text="{Binding DelayText}" Classes="muted" Classes.good="{Binding IsFast}" Classes.problem="{Binding IsTimedOut}" VerticalAlignment="Center" HorizontalAlignment="Center"/>
+                      <TextBlock Grid.Column="2" Text="{Binding ColdText}" Classes="muted" VerticalAlignment="Center" HorizontalAlignment="Center"/>
+                      <TextBlock Grid.Column="3" Text="{Binding JitterText}" Classes="muted" VerticalAlignment="Center" HorizontalAlignment="Center"/>
+                      <TextBlock Grid.Column="4" Text="{Binding SuccessText}" Classes="muted" VerticalAlignment="Center" HorizontalAlignment="Center"/>
+                      <TextBlock Grid.Column="5" Text="{Binding SampleTime}" Classes="muted" VerticalAlignment="Center" HorizontalAlignment="Center"/>
                     </Grid>
                   </Border>
                 </Button>
@@ -657,6 +667,7 @@
             </Border>
           </StackPanel>
         </StackPanel>
+        <views:ConnectionsView x:Name="Page5" IsVisible="False"/>
       </StackPanel>
     </ScrollViewer>
   </Grid>

@@ -285,7 +285,8 @@ These data sets are separate from the application source license.
 
 6. Mihomo Meta v1.19.35 (mihomo.dll)
 https://github.com/MetaCubeX/mihomo/tree/af0c8cd6fe314e01cad8bb6bfbe3df717262a1a0
-The wrapper, route counters and TUN loop guard are in src/mihomo_dll.
+The wrapper, route counters, connection snapshots, TUN loop guard and
+proxy quality measurements are in src/mihomo_dll.
 The overlay in tools/build_mihomo_dll.ps1 adds counters to upstream TCP
 and UDP trackers, selects the packaged MMDB and binds manual hotspot
 direct DNS to the destination checked by private network rules. It adjusts
@@ -295,6 +296,16 @@ The loop guard counts blocked TCP accepts and UDP packets separately
 from traffic bytes. Each process tracks its own sockets and counts.
 See src/mihomo_dll/loop/guard.go for the guard and docs/21-mihomo-DLL.md
 for coverage, offline tests, build instructions and build record checks.
+tools/overlay_quality.ps1 applies the measurement and selection changes
+to the pinned adapter, provider, URL-test group and group controller.
+src/mihomo_dll/quality/quality.go supplies the shared probe limit, timing,
+response validation and scoring logic. The wrapper exposes read-only
+connection snapshots (mihomo_connections) and manual test cancellation
+(mihomo_cancel_delay). See src/mihomo_dll/stats/view.go for field filters.
+The DLL build record includes qualitySha256, qualityOverlaySha256 and
+viewSha256. See docs/21-mihomo-DLL.md for all inputs and offline checks.
+The Windows x64 build embeds Wintun through sing-tun v0.4.30.
+https://github.com/MetaCubeX/sing-tun/tree/v0.4.30/internal/wintun
 The upstream license follows.
 
                     GNU GENERAL PUBLIC LICENSE

@@ -366,6 +366,43 @@ static void check_recovery(struct na_proxy* p)
     fail_path = NULL;
 }
 
+static int snapshot_calls;
+static int mock_snapshot(char* out, int cap)
+{
+    const char* payload = "{\"connections\":[{\"metadata\":{\"process\":\"cloudmusic.exe\"}}]}";
+    ++snapshot_calls;
+    if (snapshot_calls == 1) return 1024*1024;
+    CHECK(cap > 1024*1024);
+    strcpy(out, payload);
+    return (int)strlen(payload);
+}
+
+static void check_connections(struct na_proxy* p)
+{
+    na_web_t* app = p->app;
+    const char* token = app->api_token;
+    const bool ready = p->api_ready;
+    na_http_request_in_t req = {.host="localhost", .path="/api/proxy/connections"};
+    na_http_reply_t res = {0};
+    app->api_token = "test-local-only";
+    g_mihomo.connections = mock_snapshot;
+    p->api_ready = true;
+    na_proxy_api_connections(&req, &res, app);
+    CHECK(res.status == 403 && !snapshot_calls);
+    req.api_token = app->api_token;
+    p->api_ready = false;
+    na_proxy_api_connections(&req, &res, app);
+    CHECK(res.status == 409 && !snapshot_calls);
+    p->api_ready = true;
+    na_proxy_api_connections(&req, &res, app);
+    CHECK(res.status == 200 && snapshot_calls == 2 && strstr(res.body, "cloudmusic.exe"));
+    g_mihomo.connections = NULL;
+    na_proxy_api_connections(&req, &res, app);
+    CHECK(res.status == 503); free(res.body);
+    p->api_ready = ready;
+    app->api_token = token;
+}
+
 static void check_jobs(struct na_proxy* p)
 {
     struct proxy_job j = {.deadline = GetTickCount64() + 30000};
@@ -763,7 +800,7 @@ static void check_pin_proxy(struct na_proxy* p)
     CHECK(!strstr(cfg, "na-primary-direct") && !strstr(cfg, "#proxy-select"));
     CHECK(strstr(cfg, "MATCH,dual-direct") && strstr(cfg, "use: [na-links]"));
     CHECK(strstr(cfg, "DOMAIN-SUFFIX,cn,dual-direct") && !strstr(cfg, "#proxy-select"));
-    CHECK(strstr(cfg, "nameserver: ['https://dns.alidns.com/dns-query'"));
+    CHECK(strstr(cfg, "  nameserver: ['https://223.5.5.5/dns-query#esn=cn'"));
     free(cfg);
     post_proxy(app, delay, "{}", 409);
     primary_name = "Mobile";
@@ -798,6 +835,19 @@ static void check_pin_proxy(struct na_proxy* p)
     cfg = read_generated(p->yaml_path);
     CHECK(strstr(cfg, "dialer-proxy: dual-direct") && strstr(cfg, "sub-delay-eth") && !strstr(cfg, "exclude-type:"));
     free(cfg);
+
+    tick_after(app, 1100);
+    post_proxy(app, delay, "{}", 202);
+    CHECK(p->job && wcsstr(p->job->path, L"/group/proxy-auto/delay?") &&
+          wcsstr(p->job->path, L"https%3A%2F%2Fwww.gstatic.com") &&
+          wcsstr(p->job->path, L"&expected=204&timeout=180000") &&
+          p->job->deadline > GetTickCount64() + 180000);
+    CHECK(WaitForSingleObject(p->job->thread, 4000) == WAIT_OBJECT_0);
+    job_poll(p);
+    post_proxy(app, delay, "{\"group\":\"delay-eth\"}", 202);
+    CHECK(p->job && wcsstr(p->job->path, L"/group/delay-eth/delay?") && p->job->strip_prefix);
+    CHECK(WaitForSingleObject(p->job->thread, 4000) == WAIT_OBJECT_0);
+    job_poll(p);
 
     /* Network-proxy-only must not start on the legacy Ethernet fallback. */
     primary_name = NULL;
@@ -884,7 +934,7 @@ static void check_cn_routing(struct na_proxy* p)
     strcpy(app->active.portal, "login.test.cn");
     post_proxy(app, settings, "{\"pin_proxy\":true}", 200);
     CHECK(na_pf_file_create(p->bypass_path, "example.exe", strlen("example.exe")));
-    const char* custom = "DOMAIN,forced.cn,proxy-select\nDOMAIN,blocked.cn,REJECT\n"
+    const char* custom = "DOMAIN,forced.cn,proxy-select\nDOMAIN,override.music.163.com,proxy-select\nDOMAIN,blocked.cn,REJECT\n"
                          "DOMAIN,dropped.cn,REJECT-DROP\nMATCH,proxy-auto\nDOMAIN,late.cn,REJECT\n";
     CHECK(mock_private(p->rules_path, custom, strlen(custom)));
     const char* sub = "rules:\n- DOMAIN,sub.cn,PROXY\n- MATCH,DIRECT\n";
@@ -895,8 +945,10 @@ static void check_cn_routing(struct na_proxy* p)
         "SUB-RULE,(SRC-IP-CIDR,127.0.0.2/31),na-hotspot", "NETWORK,udp,na-mode",
         "DOMAIN,login.test.cn,DIRECT", "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve",
         "DOMAIN,blocked.cn,REJECT", "DOMAIN,dropped.cn,REJECT-DROP", "PROCESS-NAME,example.exe,DIRECT",
-        "DOMAIN,forced.cn,proxy-select", "DOMAIN,www.msftconnecttest.com,eth-direct",
-        "DOMAIN-SUFFIX,windowsupdate.com,dual-direct", "DOMAIN-SUFFIX,cn,dual-direct",
+        "DOMAIN,forced.cn,proxy-select", "DOMAIN,override.music.163.com,proxy-select",
+        "DOMAIN,www.msftconnecttest.com,eth-direct", "DOMAIN-SUFFIX,windowsupdate.com,dual-direct",
+        "PROCESS-NAME,cloudmusic.exe,dual-direct", "DOMAIN-SUFFIX,music.163.com,dual-direct",
+        "DOMAIN-SUFFIX,music.126.net,dual-direct", "DOMAIN-SUFFIX,cn,dual-direct",
         "DOMAIN-SUFFIX,xn--fiqs8s,dual-direct",
         "DOMAIN-SUFFIX,xn--55qx5d,dual-direct", "DOMAIN-SUFFIX,xn--io0a7i,dual-direct",
         "GEOSITE,CN,dual-direct", "GEOIP,CN,dual-direct\n", "MATCH,proxy-auto"
@@ -911,8 +963,11 @@ static void check_cn_routing(struct na_proxy* p)
     CHECK(strstr(cfg, "geodata-mode: false") && strstr(cfg, "geo-auto-update: false"));
     CHECK(strstr(cfg, "geox-url:") && strstr(cfg, "mmdb: ''") && strstr(cfg, "geosite: ''"));
     CHECK(strstr(cfg, "nameserver-policy:") && strstr(cfg, "geosite:cn") && strstr(cfg, "+.cn"));
-    CHECK(strstr(cfg, "'www.msftconnecttest.com': ['https://dns.alidns.com/dns-query'"));
-    CHECK(strstr(cfg, "'+.windowsupdate.com': ['https://dns.alidns.com/dns-query'"));
+    CHECK(strstr(cfg, "'www.msftconnecttest.com': ['https://223.5.5.5/dns-query#esn=cn'"));
+    CHECK(strstr(cfg, "'+.windowsupdate.com': ['https://223.5.5.5/dns-query#esn=cn'"));
+    CHECK(strstr(cfg, "'+.music.126.net': ['https://223.5.5.5/dns-query#esn=cn'"));
+    CHECK(!strstr(cfg, "DOMAIN-SUFFIX,163.com,") && !strstr(cfg, "DOMAIN-SUFFIX,126.net,"));
+    CHECK(!strstr(cfg, "PROCESS-NAME-WILDCARD,cloud"));
     CHECK(strstr(cfg, "DOMAIN,dns.msftncsi.com,eth-direct\n"));
     CHECK(strstr(cfg, "DOMAIN,time.windows.com,eth-direct\n"));
     CHECK(strstr(cfg, "IP-CIDR,224.0.0.0/24,DIRECT,no-resolve"));
@@ -925,8 +980,10 @@ static void check_cn_routing(struct na_proxy* p)
     CHECK(strstr(cfg, "DOMAIN,definitionupdates.microsoft.com,dual-direct\n"));
     CHECK(!strstr(cfg, "DOMAIN-SUFFIX,microsoft.com,") && !strstr(cfg, "PROCESS-NAME,svchost.exe,"));
     CHECK(!strstr(cfg, "PROCESS-NAME,ESNetauth") && !strstr(cfg, "DST-PORT,3544,"));
-    CHECK(strstr(cfg, "proxy-server-nameserver: ['https://dns.alidns.com/dns-query'"));
-    CHECK(strstr(cfg, "direct-nameserver: ['https://dns.alidns.com/dns-query'"));
+    CHECK(strstr(cfg, "default-nameserver: ['https://223.6.6.6/dns-query#esn=cn', 'https://120.53.53.53/dns-query#esn=cn']"));
+    CHECK(strstr(cfg, "proxy-server-nameserver: ['https://223.5.5.5/dns-query#esn=cn'"));
+    CHECK(strstr(cfg, "direct-nameserver: ['https://223.5.5.5/dns-query#esn=cn', 'https://1.12.12.12/dns-query#esn=cn', 'https://dns.alidns.com/dns-query#esn=cn']"));
+    CHECK(!strstr(cfg,"skip-cert-verify") && !strstr(cfg,"  fallback:") && !strstr(cfg,"default-nameserver: [223."));
     CHECK(strstr(cfg, "  nameserver: ['https://1.1.1.1/dns-query#proxy-select'"));
     CHECK(count_substrings(cfg, "#proxy-select") == 2);
     free(cfg);
@@ -935,11 +992,13 @@ static void check_cn_routing(struct na_proxy* p)
 
     cfg = na_proxy_build_config_for_test(p, false, true, false, "LAN", NULL, sub, err, sizeof err);
     CHECK(cfg && strstr(cfg, "dns:\n  enable: true") && !strstr(cfg, "fake-ip"));
+    CHECK(strstr(cfg, "PROCESS-NAME,cloudmusic.exe,DIRECT\n") && strstr(cfg, "DOMAIN-SUFFIX,music.163.com,DIRECT\n"));
     CHECK(strstr(cfg, "GEOSITE,CN,DIRECT") && strstr(cfg, "GEOIP,CN,DIRECT\n"));
     CHECK(strstr(strstr(cfg, "GEOIP,CN,DIRECT\n"), "DOMAIN,sub.cn,proxy-select"));
     free(cfg);
     cfg = na_proxy_build_config_for_test(p, true, false, false, "LAN", "WLAN", sub, err, sizeof err);
     CHECK(cfg && !strstr(cfg, "proxy-select") && strstr(cfg, "GEOIP,CN,dual-direct\n"));
+    CHECK(strstr(cfg, "  nameserver: ['https://223.5.5.5/dns-query#esn=cn'") && !strstr(cfg, "#proxy-select"));
     free(cfg);
 
     /* Only the proxy provider is pinned. Rule changes restart the fake core,
@@ -992,11 +1051,13 @@ static void check_cn_routing(struct na_proxy* p)
     post_proxy(app, settings, "{\"cn_aggregate\":false}", 200);
     cfg = read_generated(p->yaml_path);
     CHECK(strstr(cfg, "GEOSITE,CN,DIRECT") && strstr(cfg, "GEOIP,CN,DIRECT\n"));
+    CHECK(strstr(cfg, "PROCESS-NAME,cloudmusic.exe,DIRECT\n") && strstr(cfg,"DOMAIN-SUFFIX,music.126.net,DIRECT\n"));
     CHECK(strstr(cfg, "use: [na-links]") && strstr(cfg, "MATCH,dual-direct"));
     free(cfg);
     post_proxy(app, settings, "{\"cn_domain\":false}", 200);
     cfg = read_generated(p->yaml_path);
     CHECK(!strstr(cfg, "GEOSITE,CN") && !strstr(cfg, "geosite:cn") && !strstr(cfg, "DOMAIN-SUFFIX,cn,"));
+    CHECK(!strstr(cfg,"music.163.com") && !strstr(cfg,"music.126.net") && !strstr(cfg,"cloudmusic.exe"));
     CHECK(strstr(cfg, "GEOIP,CN,DIRECT\n"));
     free(cfg);
     post_proxy(app, settings, "{\"cn_domain\":true,\"cn_ip\":false}", 200);
@@ -1012,6 +1073,7 @@ static void check_cn_routing(struct na_proxy* p)
     post_proxy(app, settings, "{\"cn_ip\":true}", 200);
     cfg = read_generated(p->yaml_path);
     CHECK(!strstr(cfg, "GEOSITE,") && !strstr(cfg, "geosite:cn") && strstr(cfg, "DOMAIN-SUFFIX,cn,DIRECT"));
+    CHECK(strstr(cfg, "DOMAIN-SUFFIX,music.163.com,DIRECT\n") && strstr(cfg,"'+.music.126.net'"));
     CHECK(strstr(cfg, "GEOIP,CN,DIRECT\n") && strstr(p->rules_warning, "GeoSite.dat"));
     free(cfg);
     CHECK(mock_private(ip, "", 0));
@@ -1072,6 +1134,7 @@ int main(void)
     check_rules(p);
     check_registry(p);
     check_recovery(p);
+    check_connections(p);
     check_jobs(p);
     check_aggregation(p);
     check_pin_proxy(p);

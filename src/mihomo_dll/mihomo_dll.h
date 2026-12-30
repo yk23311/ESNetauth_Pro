@@ -30,6 +30,11 @@ typedef void (__cdecl *mihomo_route_totals_fn)(long long* direct, long long* pro
  */
 typedef void (__cdecl *mihomo_loop_stats_fn)(long long* blocked, long long* last_unix);
 
+/* Read-only, minimized desktop connections JSON. Returns UTF-8 bytes excluding
+ * NUL, or -1 when unavailable. Only writes when the whole reply fits. */
+typedef int (__cdecl *mihomo_connections_fn)(char* buf, int cap);
+typedef void (__cdecl *mihomo_cancel_delay_fn)(void);
+
 /* Required to commit subscription updates. Only parses the in-memory provider. */
 typedef int (__cdecl *mihomo_validate_provider_fn)(const char* provider);
 

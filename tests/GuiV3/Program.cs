@@ -93,4 +93,29 @@ Check(UpdateService.IsProtectedUserDataFile("links.jsonl") && UpdateService.IsPr
 var log = LogEntry.ParseAll("1700000000 [INFO] test\n1700000001 [WARN] retry\nraw text");
 Check(log.Length == 3 && log[0].Message == "raw text" && log[1].Matches("RETRY", 2) && !log[2].Matches("", 2), "log filters");
 Check(new ProxyNodeItem("HK 01") { DelayMs = 40 }.IsFast, "node latency");
+var quality = ProxyNodesParser.Parse("""
+{"main_nic":"wifi","providers":{"providers":{
+ "sub-delay-wifi":{"proxies":[{"name":"[W] HK","history":[{"delay":999}]}]},
+ "sub":{"proxies":[
+   {"name":"HK","history":[{"delay":962}],"esnQuality":{"at":1800000000,"cold":345,"median":79,"success":3,"total":3,"jitter":6,"score":121,"error":""}},
+   {"name":"JP","history":[{"delay":52}],"esnQuality":{"at":1800000001,"cold":210,"median":0,"success":1,"total":3,"jitter":0,"score":0,"error":"tls"}},
+   {"name":"Old","history":[{"delay":111},{"delay":0}]},
+   {"name":"Bad","esnQuality":{"at":1800000001,"median":77,"success":9,"total":3}}
+ ]}}}}
+""");
+Check(quality.Quality.Count == 2 && quality.Quality["HK"].Median == 79, "primary provider and valid samples");
+var testNode = new ProxyNodeItem("HK");
+testNode.ApplyQuality(quality.Quality["HK"], 1800000005);
+Check(testNode.IsFast && testNode.DelayText == "79 ms" && testNode.ColdText == "345 ms" &&
+      testNode.JitterText == "6 ms" && testNode.SuccessText == "100%", "multi-sample summary");
+Check(quality.Quality["HK"].IsCurrent(1800000900) && !quality.Quality["HK"].IsCurrent(1799999999), "core age boundaries");
+testNode.ExpireQuality(1800000901);
+Check(testNode.DelayMs == null && testNode.DelayText == "已过期", "sample expiry");
+testNode.ApplyQuality(quality.Quality["JP"], 1800000006);
+Check(testNode.DelayMs == null && testNode.DelayText.Contains("TLS") && testNode.SuccessText == "33%", "failure clears history");
+testNode.ApplyQuality(null, 1800000007);
+Check(!testNode.IsTimedOut && testNode.DelayText == "—", "reset metrics");
+testNode.ApplyQuality(null, 0, "排队中");
+testNode.ClearPending();
+Check(testNode.DelayText == "—", "canceled batch clears unstarted indicators");
 Console.WriteLine($"GuiV3: {checks} offline checks passed.");

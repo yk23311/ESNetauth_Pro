@@ -185,6 +185,7 @@ await RunTest("rc2_daily_traffic_sources_and_reset", () =>
 // 1. SemVer parsing & comparison (including hyphenated pre-release and 4-part versions)
 await RunTest("semver_compare", () =>
 {
+    Assert(UpdateService.IsNewerVersion("3.1.0-rc4","3.1.0-rc3"), "upgrade rc3 to rc4");
     Assert(UpdateService.IsNewerVersion("3.1.0-rc3","3.1.0-rc2"), "upgrade rc2 to rc3");
     Assert(UpdateService.IsNewerVersion("3.1.0-rc2","3.1.0-rc1"), "upgrade rc1 to rc2");
     Assert(UpdateService.CompareSemVer("2.2.0", "2.1.0") > 0, "2.2.0 > 2.1.0");

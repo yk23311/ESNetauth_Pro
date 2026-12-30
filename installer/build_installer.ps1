@@ -49,7 +49,7 @@ $package = Get-EsnPackageInfo $csproj $Version
 $Version = $package.Version
 $assemblyVersion = $package.AssemblyVersion
 if (!$PSBoundParameters.ContainsKey('Notes')) {
-    $Notes = "v$Version 测试版修复 Windows 移动热点已开启但自动共享选路失败的问题，支持备用网段、热点诊断和重试。新增 TUN 内核防回环、Windows 系统服务直连和更新下载聚合选项。保留热点独立代理、UDP 和国内直连聚合。默认更新源仍为 GitHub 正式版。安装软件更新会短暂中断联网。"
+    $Notes = "v$Version 测试版改进节点延迟测试和自动选优，支持预热、多次采样、抖动与成功率。优化国内 DNS 故障切换，网易云音乐直连可参与聚合。新增实时连接面板，保留热点、UDP、TUN 防回环和固定出口。默认更新源仍为 GitHub 正式版。安装软件更新会短暂中断联网。"
 }
 
 if ([string]::IsNullOrWhiteSpace($OutputDir)) {
@@ -216,7 +216,12 @@ try {
 $mihomoHash = (Get-FileHash -LiteralPath $mihomoDll -Algorithm SHA256).Hash
 $wrapperPath = Join-Path $repoRoot 'src\mihomo_dll\mihomo_dll.go'
 $wrapperHash = (Get-FileHash -LiteralPath $wrapperPath -Algorithm SHA256).Hash
-if ($provenance.loopSha256 -ne (Get-FileHash -LiteralPath (Join-Path $repoRoot 'src\mihomo_dll\loop\guard.go')).Hash -or
+if ($provenance.qualitySha256 -ne (Get-FileHash -LiteralPath (Join-Path $repoRoot 'src\mihomo_dll\quality\quality.go')).Hash -or
+    $provenance.qualityOverlaySha256 -ne (Get-FileHash -LiteralPath (Join-Path $repoRoot 'tools\overlay_quality.ps1')).Hash -or
+    $provenance.dnsSha256 -ne (Get-FileHash -LiteralPath (Join-Path $repoRoot 'src\mihomo_dll\domestic\resolver.go')).Hash -or
+    $provenance.dnsOverlaySha256 -ne (Get-FileHash -LiteralPath (Join-Path $repoRoot 'tools\overlay_dns.ps1')).Hash -or
+    $provenance.viewSha256 -ne (Get-FileHash -LiteralPath (Join-Path $repoRoot 'src\mihomo_dll\stats\view.go')).Hash -or
+    $provenance.loopSha256 -ne (Get-FileHash -LiteralPath (Join-Path $repoRoot 'src\mihomo_dll\loop\guard.go')).Hash -or
     $provenance.routeSha256 -ne (Get-FileHash -LiteralPath (Join-Path $repoRoot 'src\mihomo_dll\stats\route.go')).Hash -or
     $provenance.builderSha256 -ne (Get-FileHash -LiteralPath (Join-Path $repoRoot 'tools\build_mihomo_dll.ps1')).Hash) {
     throw "内核统计源码或编译脚本与构建记录不一致。$rebuildMessage"

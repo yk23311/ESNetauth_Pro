@@ -32,6 +32,7 @@ void na_proxy_api_refresh(const na_http_request_in_t* req, na_http_reply_t* res,
 void na_proxy_api_settings(const na_http_request_in_t* req, na_http_reply_t* res, void* ctx);
 void na_proxy_api_system_proxy(const na_http_request_in_t* req, na_http_reply_t* res, void* ctx);
 void na_proxy_api_tun(const na_http_request_in_t* req, na_http_reply_t* res, void* ctx);
+void na_proxy_api_connections(const na_http_request_in_t* req, na_http_reply_t* res, void* ctx);
 void na_proxy_api_nodes(const na_http_request_in_t* req, na_http_reply_t* res, void* ctx);
 void na_proxy_api_select(const na_http_request_in_t* req, na_http_reply_t* res, void* ctx);
 void na_proxy_api_delay(const na_http_request_in_t* req, na_http_reply_t* res, void* ctx);

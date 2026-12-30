@@ -1,0 +1,78 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:models="clr-namespace:ESNetauthPro.Gui.Models"
+             x:Class="ESNetauthPro.Gui.Views.ConnectionsView">
+  <StackPanel Spacing="14">
+    <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="8">
+      <StackPanel Spacing="4" VerticalAlignment="Center">
+        <TextBlock x:Name="LiveSummary" Classes="card-title" Text="电脑内核连接" TextWrapping="Wrap"/>
+        <TextBlock x:Name="LiveStatus" Classes="muted" Text="等待刷新" TextWrapping="Wrap"/>
+      </StackPanel>
+      <Button x:Name="BtnLivePause" Grid.Column="1" Classes="outline" Content="暂停更新"
+              Click="OnPause" VerticalAlignment="Center" ToolTip.Tip="仅暂停列表更新，连接保持不变"/>
+      <Button x:Name="BtnLiveRefresh" Grid.Column="2" Classes="primary" Content="刷新"
+              Click="OnRefresh" VerticalAlignment="Center" MinHeight="34"/>
+    </Grid>
+    <Grid ColumnDefinitions="*,116" ColumnSpacing="10">
+      <TextBox x:Name="LiveSearch" PlaceholderText="搜索应用、域名、IP、协议或规则"
+               AutomationProperties.Name="搜索实时连接" MaxLength="160" />
+      <ComboBox x:Name="LiveFilter" Grid.Column="1" HorizontalAlignment="Stretch"
+                SelectedIndex="0" AutomationProperties.Name="按出口筛选">
+        <ComboBoxItem Content="全部出口"/>
+        <ComboBoxItem Content="直连"/>
+        <ComboBoxItem Content="代理"/>
+        <ComboBoxItem Content="未识别"/>
+      </ComboBox>
+    </Grid>
+    <Border Classes="card" Padding="16,0">
+      <StackPanel>
+        <Grid MinHeight="42" ColumnDefinitions="1.35*,2.25*,1*,100" ColumnSpacing="12" VerticalAlignment="Center">
+          <TextBlock Classes="muted" Text="应用 / 协议" VerticalAlignment="Center"/>
+          <TextBlock Grid.Column="1" Classes="muted" Text="目标 / 命中规则" VerticalAlignment="Center"/>
+          <TextBlock Grid.Column="2" Classes="muted" Text="出口" VerticalAlignment="Center"/>
+          <TextBlock Grid.Column="3" Classes="muted" Text="上传 / 下载" HorizontalAlignment="Right" VerticalAlignment="Center"/>
+        </Grid>
+        <ItemsControl x:Name="LiveRows">
+          <ItemsControl.ItemTemplate>
+            <DataTemplate x:DataType="models:ConnectionRow">
+              <Border Classes="section-row" Padding="0,9" MinHeight="56">
+                <Grid ColumnDefinitions="1.35*,2.25*,1*,100" ColumnSpacing="12">
+                  <StackPanel Spacing="3" VerticalAlignment="Center">
+                    <TextBlock Text="{Binding Application}" Classes="value" FontSize="13.5" TextTrimming="CharacterEllipsis"
+                               ToolTip.Tip="{Binding Process}"/>
+                    <TextBlock Text="{Binding Network}" Classes="muted"/>
+                  </StackPanel>
+                  <StackPanel Grid.Column="1" Spacing="3" VerticalAlignment="Center">
+                    <TextBlock Text="{Binding Target}" TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding Target}"/>
+                    <TextBlock Text="{Binding Rule}" Classes="muted" TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding Rule}"/>
+                  </StackPanel>
+                  <StackPanel Grid.Column="2" Spacing="3" VerticalAlignment="Center">
+                    <TextBlock Text="{Binding Route}" Classes="value" Classes.good="{Binding Direct}" Classes.info="{Binding Proxy}"/>
+                    <TextBlock Text="{Binding Exit}" Classes="muted" TextTrimming="CharacterEllipsis"/>
+                  </StackPanel>
+                  <StackPanel Grid.Column="3" Spacing="3" VerticalAlignment="Center" HorizontalAlignment="Right">
+                    <TextBlock Text="{Binding Sent}" FontSize="13" TextAlignment="Right"/>
+                    <TextBlock Text="{Binding Received}" Classes="muted" TextAlignment="Right"/>
+                  </StackPanel>
+                </Grid>
+              </Border>
+            </DataTemplate>
+          </ItemsControl.ItemTemplate>
+        </ItemsControl>
+        <Border x:Name="LiveEmptyPanel" Classes="section-row" MinHeight="105">
+          <TextBlock x:Name="LiveEmpty" Text="正在读取电脑内核的活跃连接…" Classes="muted"
+                     TextAlignment="Center" TextWrapping="Wrap" VerticalAlignment="Center"/>
+        </Border>
+        <Border x:Name="LivePager" Classes="section-row" IsVisible="False" MinHeight="48">
+          <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="8">
+            <TextBlock x:Name="LivePageNumber" Classes="muted" VerticalAlignment="Center"/>
+            <Button x:Name="BtnLivePrevious" Grid.Column="1" Classes="outline" Content="上一页" Click="OnPrevious" MinHeight="30"/>
+            <Button x:Name="BtnLiveNext" Grid.Column="2" Classes="outline" Content="下一页" Click="OnNext" MinHeight="30"/>
+          </Grid>
+        </Border>
+      </StackPanel>
+    </Border>
+    <TextBlock Classes="muted" TextWrapping="Wrap"
+               Text="仅显示电脑内核当前处理的连接。聚合直连会分配网卡，不经过代理节点。"/>
+  </StackPanel>
+</UserControl>

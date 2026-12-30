@@ -1,4 +1,4 @@
-# 本机 HTTP API 契约 · Windows 3.1.0-rc3
+# 本机 HTTP API 契约 · Windows 3.1.0-rc4
 
 桌面 GUI 客户端调用以下 `/api/*` 接口（旧版 `portal/` WebUI 已移除）。
 
@@ -157,7 +157,7 @@ Windows 保存账号密码时使用当前用户的 DPAPI，首次加载旧配置
 
 ```json
 {
-  "version": "3.1.0-rc3",
+  "version": "3.1.0-rc4",
   "active_revision": 4,
   "preferred_web_port": 8888,
   "listening_web_port": 53177,
@@ -228,7 +228,7 @@ Windows 保存账号密码时使用当前用户的 DPAPI，首次加载旧配置
 
 | 字段 | 作用 |
 | --- | --- |
-| `cn_domain` | 启用 `.cn`、`.中国`、`.公司`、`.网络` 后缀和 `GEOSITE,CN` 匹配。 |
+| `cn_domain` | 启用 `.cn`、`.中国`、`.公司`、`.网络`、网易云音乐专属后缀和 `GEOSITE,CN` 匹配。电脑开启网络代理时还会匹配 `cloudmusic.exe`。 |
 | `cn_ip` | 启用 `GEOIP,CN` 匹配。规则允许解析未命中域名库的目标，直接访问 IP 时也会检查。 |
 | `cn_aggregate` | 在电脑的 `link_aggregation=true` 时将上述命中的新连接交给 `dual-direct` 按网卡权重分配，否则走 `DIRECT`。此字段单独开启不会启用链路聚合。 |
 | `windows_direct` | 在电脑规则模式下，将识别到的 Windows 连通性探测、时间同步、Teredo 和更新下载流量直连。关闭后这些请求继续匹配国内、订阅及兜底规则。 |
@@ -259,13 +259,60 @@ Windows 保存账号密码时使用当前用户的 DPAPI，首次加载旧配置
     3. **进程直连**。仅 `network_proxy=true` 时读取 `bypass_processes.txt`，生成 `PROCESS-NAME,<name>,DIRECT`。名称含 `*` 或 `?` 时使用 `PROCESS-NAME-WILDCARD`。
     4. **其他自定义例外**。按文件顺序处理 `rules.txt` 中其余具体规则。
     5. **Windows 直连**　开启 `windows_direct` 时匹配系统探测、局域网发现与更新下载。
-    6. **国内直连**　先按后缀和域名库匹配，再按 IP 匹配。缺少本地规则库时跳过依赖该库的规则，通过 `rules_warning` 提示。域名开关开启时仍保留后缀匹配。
+    6. **国内直连**　开启 `cn_domain` 时，依次检查网易云音乐进程、专属域名、国内后缀与域名库。开启 `cn_ip` 时再按 IP 匹配。缺少本地规则库时跳过依赖该库的规则，通过 `rules_warning` 提示。进程和后缀匹配无需读取域名库。
     7. **自定义兜底或订阅规则**　若存在有效的自定义 `MATCH`，写入后跳过订阅规则。否则仅在 `network_proxy=true` 时读取订阅文件中的 `rules:`。订阅目标 `DIRECT` 随聚合开关改为 `dual-direct` 或 `DIRECT`，保留 `REJECT`、`REJECT-DROP`、`PASS`，其余目标改为 `proxy-select`。
     8. **自动兜底**　之前未输出 `MATCH` 时，网络代理开启则用 `MATCH,proxy-select`，仅聚合开启则用 `MATCH,dual-direct`，其余用 `MATCH,DIRECT`。
   - 客户端仍报告 `rule`、`global`、`direct`。内核保持规则模式，内部 `na-mode` 选择器通过一次 PUT 切换策略。`rule` 选择 `PASS` 继续匹配业务规则。`global` 跳过进程、自定义、Windows 和国内直连规则，有节点时通过 `na-global-only` 使用 `proxy-select`，节点不支持的 UDP 会被拒绝。仅启用聚合时全局走 `dual-direct`。`direct` 直接走 `DIRECT`。
   - 进程识别依赖操作系统查询进程路径的权限。权限不足或连接已关闭时，依赖进程名的规则会跳过，继续检查域名等条件。
   - 仅开启聚合时不生成用户进程直连名单和订阅规则，仍应用门户、本地、自定义、Windows 和国内直连规则，跳过依赖 `proxy-select` 或 `proxy-auto` 的行。
-  - 电脑系统代理与 TUN 都使用内核的 DNS 解析，只有 TUN 开启 `fake-ip`。节点和直连解析使用国内 DoH。`windows_direct` 和 `cn_domain` 分别控制 Windows 专用域名、国内后缀和 `geosite:cn` 的国内解析策略。代理节点可用时，其余域名通过 `proxy-select` 查询境外 DoH。未启用代理或固定出口正等待主网卡时使用国内解析。
+
+### 网易云音乐的直连条件
+
+RC4 沿用上述开关，不新增请求字段。电脑处于规则模式且 `cn_domain=true` 时，`music.163.com`、`music.126.net` 及其子域名按国内规则处理。`network_proxy=true` 时还会精确匹配进程名 `cloudmusic.exe`，包括该进程直接访问 IP 的连接。其他进程可继续通过域名或 IP 规则匹配。关闭 `cn_domain` 会同时关闭这两项音乐专属匹配，`cn_ip` 仍独立生效。
+
+启用 `link_aggregation` 和 `cn_aggregate` 时，音乐专属规则将新连接交给 `dual-direct`，否则走 `DIRECT`。若用户已经把该进程加入 `bypass_processes`，名单会优先命中 `DIRECT`。具体自定义规则也优先于音乐专属规则。自动共享的热点使用独立的规则模式和出口，只匹配专属域名与通用国内规则，无法按手机进程名分流。
+
+### 内核 DNS 策略
+
+电脑的系统代理和 TUN 共用内核解析器，只有 TUN 使用 `fake-ip`。节点地址和直连目标使用国内 DoH。`windows_direct` 控制 Windows 专用域名策略，`cn_domain` 控制音乐专属域名、国内后缀与 `geosite:cn` 的解析策略。DNS 按查询域名选择解析器，进程规则只决定业务连接出口。电脑通过 `na-mode` 切换业务模式时保留现有 DNS 策略。
+
+代理节点可用时，其余域名通过 `proxy-select` 查询境外 DoH。未启用代理或固定出口正等待主网卡时沿用国内解析。RC4 只在国内解析器内部按顺序切换加密服务，不配置全局备用 DNS。全部国内尝试失败时返回解析错误。详见 [内核解析与故障处理](21-mihomo-DLL.md#rc4-的国内-dns-容错)。
+
+## GET /api/proxy/connections
+
+读取电脑内核当前正在处理的连接。此接口只读，要求有效的宿主令牌。仅开启链路聚合也可读取。快照不包含绕过内核的连接、已经结束的连接或自动共享热点的独立内核连接。
+
+成功返回 200。以下为单条连接示例，空列表返回 `{"connections":[]}`。
+
+```json
+{
+  "connections": [
+    {
+      "id": "48dff23b-9665-439d-a5c7-03d77764ee07",
+      "start": "2026-12-30T12:00:00+08:00",
+      "metadata": {
+        "process": "cloudmusic.exe",
+        "network": "tcp",
+        "host": "music.163.com",
+        "destinationIP": "",
+        "destinationPort": 443
+      },
+      "chains": ["na-w-0-0", "dual-direct"],
+      "providerChains": ["na-links"],
+      "rule": "GeoSite",
+      "rulePayload": "CN",
+      "upload": 2048,
+      "download": 1048576
+    }
+  ]
+}
+```
+
+- `id` 标识当前连接，`start` 是 RFC 3339 时间。`upload` 与 `download` 为该连接累计字节数。UDP 可能复用会话，单行不能代表每个数据包的去向。
+- `metadata` 只保留进程文件名、协议、主机、目标 IP 和端口。未识别的进程或目标字段可为空。响应不提供本机源地址、进程完整路径、认证信息、URL 查询参数或自定义节点名。
+- `chains` 和 `providerChains` 仅含允许公开的内置路由标识，可为 `null`。先检查代理提供者（如 `sub`）或代理组（如 `proxy-select`、`proxy-auto`）。即便同一链上还有 `dual-direct`，也按代理连接识别。只有聚合直连标识的连接归为直连，信息不足时归为未识别。
+- `rule` 为命中的规则类型。仅 `GeoSite`、`GeoIP`、`Domain` 和 `DomainSuffix` 可附带经过筛选的 `rulePayload`。
+- 内核未就绪返回 409。内核缺少快照能力、超过 20,000 条或 8 MiB、无法取得完整快照时返回 503，不返回截断的数据。
 
 ## 订阅与测速任务
 
@@ -278,6 +325,39 @@ Windows 在 `proxy.json` 中用当前用户的 DPAPI 保护 `subscription_url_dp
 订阅的 `rules` 支持顶层块列表。列表项可与键同列或统一缩进，支持整行注释、行尾注释、单引号和 JSON 兼容的双引号字符串。非空行内数组、多行标量、无法解析的引号和重复的 `rules` 键会导致更新被拒绝。遇到依赖外部规则库的 `RULE-SET`、`SUB-RULE` 或未知规则时拒绝更新，保留旧文件。首条 `MATCH` 或 `FINAL` 终止后续订阅规则。
 
 新增或导入节点需要提供 `mihomo_validate_provider` 的配套 DLL。写入前以仅限当前用户读取的恢复文件 `proxy.na-tmp-provider` 保存旧订阅和节点。最后写入 `proxy.json` 的 `provider_generation` 标记提交成功。若中途退出，启动时按代号核对，未提交则恢复原文件，已提交则只清理恢复文件。恢复完成前暂停网络代理启动。
+
+### 节点测速与自动选优
+
+`POST /api/proxy/delay` 支持 `{}`、`{"group":"main"}` 和 `{"group":"proxy-auto"}`。三者都测 `proxy-auto` 组，使用与电脑自动选优相同的 `sub` 节点和拨号策略。开启 `pin_proxy` 时走主网卡，未固定且开启聚合时按聚合策略选择出口。未固定时仍可显式指定已生成的 `delay-eth` 或 `delay-wifi` 进行单独诊断，结果去除 `[E] ` 或 `[W] ` 前缀。这些副本不参与 `proxy-auto` 的评分。
+
+- 电脑节点的手测与后台检查共用 4 个并发名额。单节点获取名额后有 5 秒完成整轮测量。手测组的总时限为 180 秒，包含排队。宿主为任务预留 190 秒，便于收尾。
+- 测试站为 `https://www.gstatic.com/generate_204`。经节点拨号后发出 HTTPS HEAD 请求，要求状态码 204。首次耗时含拨号、握手和首个响应。随后在同一连接上再请求 3 次，不把重新建连的耗时充作复用延迟。
+- `GET /api/proxy/job` 的测速结果保持节点名到毫秒数的映射，例如 `{"节点 A":79,"节点 B":0}`。至少两次复用请求成功才返回正数。0 表示没有有效中位数，具体失败原因见节点测量记录。
+
+`GET /api/proxy/nodes` 返回的 `providers.providers.sub.proxies[]` 中，已测节点可包含以下字段。示例中的三个有效样本为 76、79、82 毫秒。
+
+```json
+{
+  "name": "节点 A",
+  "esnQuality": {
+    "cold": 159, "median": 79, "jitter": 6,
+    "success": 3, "total": 3, "at": 1798603200,
+    "error": "", "score": 102
+  }
+}
+```
+
+| 字段 | 含义 |
+| --- | --- |
+| `cold` | 首次访问成功所需的毫秒数，未成功为 0 |
+| `median` | 成功复用请求的中位数，单位为毫秒。仅两个样本时取平均并向上取整 |
+| `jitter` | 成功样本最大值减最小值，单位为毫秒。少于两个样本时无有效抖动值 |
+| `success`、`total` | 成功的复用请求数和计划次数，后者固定为 3，均不含预热 |
+| `at` | 测量完成的 Unix 时间戳，单位为秒 |
+| `error` | 成功时为空。失败码包括 `timeout`、`canceled`、`dns`、`dial`、`tls`、`http`、`status`、`closed`、`invalid`。部分请求失败时可同时有有效中位数 |
+| `score` | 自动选优评分。0 表示没有有效评分，正值越小越好 |
+
+评分为 `median + floor(jitter / 2) + floor(max(cold - median, 0) / 4) + 250 × (total - success)`。自动选优使用最近 15 分钟的有效评分。若当前节点的评分与最佳值相差不超过 50，则保持当前节点，减少频繁切换。没有有效评分时优先尝试未测或过期节点，均已失败时保留仍存在的当前实际节点或回退到首个实际节点。只有策略动作时自动选优拒绝转发。测速保留用户的手动选择。
 
 ## 非 API 路径
 
@@ -298,3 +378,4 @@ Windows 在 `proxy.json` 中用当前用户的 DPAPI 保护 `subscription_url_dp
 | 422 | `{"error":"invalid_configuration"}`，配置读入或验证失败。 |
 | 431 | HTTP 标头超过上限，正文为空。 |
 | 500 | `{"error":"internal_error"}`，保存或生成响应失败。解析阶段的内部错误正文为空。 |
+| 503 | 所需内核能力不可用或暂时无法返回完整的实时连接快照。 |

@@ -1,4 +1,4 @@
-# ESNetauth_Pro GUI API 合同（Avalonia，3.1.0-rc3）
+# ESNetauth_Pro GUI API 合同（Avalonia，3.1.0-rc4）
 
 GUI 从当前进程的宿主 DLL 获取实际回环端口和实例凭据。每个 `/api/*` 请求带 `X-ESNetauth-Token`，不使用系统代理，不跟随重定向。宿主未就绪或已停止时禁用相关操作。JSON 使用 UTF-8，非 2xx 响应携带错误信息。
 
@@ -33,6 +33,7 @@ GUI 从当前进程的宿主 DLL 获取实际回环端口和实例凭据。每�
 
 - `GatewayOptions` 控制热点侧 `Aggregate`（默认开）、`UseProxy`（默认关）、`StrictUdp`（默认关）、`Node`（空字符串表示自动选择）和 `Global`（默认关）。开启后修改需点「应用」。按网卡的 `effective_weight` 分配新连接，未启用聚合时使用主网卡。电脑和热点共用 `pin_proxy` 偏好，但各自选择是否启用节点。
 - `UseProxy=true` 时展示热点分流模式。`Global=false` 的规则模式读取 `cn_domain`、`cn_ip` 和 `cn_aggregate`。国内直连仅在 `Aggregate` 和 `cn_aggregate` 同时开启时走加权聚合组 `uplink`，否则绑定主网卡。其余流量交给 `selected`。`Global=true` 跳过国内分流，仍保留热点入口防护和 UDP 策略。热点不读取电脑的 `mode`、进程名单或 `rules.txt`。
+- 热点规则模式沿用网易云音乐专属域名与通用国内域名的开关，不查询手机端进程。开启热点代理时，节点地址经 `pinned` 或 `uplink` 做加密解析，国内域名经其直连出口解析，其他普通域名经 `selected` 查询境外 DoH。热点全局模式跳过国内域名策略。关闭热点代理后使用 `uplink` 做国内加密解析。
 - 经用户确认后，由同一可执行文件启动独立热点工作进程，使用仅当前用户可访问的随机命名管道，校验父子进程。专用内核的控制器绑定随机回环端口并使用随机密钥。专用配置位于受保护的临时目录，正常停止时清理。热点只复制已导入的节点，不导入订阅内的规则。切换节点、更新订阅或策略变化可能重建热点会话。
 - `ESNetauth-Hotspot` 默认使用 IPv4 `198.19.254.1/30`，和已配置地址冲突时从七个备用 /30 中选择可用网段，主进程在切换前核对工作进程返回的实际地址，与桌面 `ESNetauth-TUN` 分离。不开启自动路由。仅在存在更优外部出口时创建跃点数 9999、有效期 25 秒的临时默认路由。独立检查出口，依赖父进程轮询续期。路由变动时存在短暂的检测窗口。
 - 路由表中的临时记录负责确认归属。选路查询单独校验源地址、接口和直连下一跳，并检查上下半区的桌面出口。初次选路暂未就绪时最多再查询三次，遇到实际冲突立即中止。失败提示带有阶段，点「重试共享」需再次确认。存在未恢复记录时仅提供恢复。
@@ -60,8 +61,16 @@ GUI 从当前进程的宿主 DLL 获取实际回环端口和实例凭据。每�
 - 电脑的链路聚合与网络代理独立，无 `proxy.json` 时**默认均关闭（`link_aggregation=false`、`network_proxy=false`）**，需要手动开启：全关→内核停；仅链路聚合时直连分配到参与聚合的线路，仅网络代理时使用单路节点。两者均开启时，节点可用聚合或固定在主网卡。
 - `bypass_processes`（独立持久化于配置目录 `bypass_processes.txt`，UTF-8，一行一个进程名，允许空行与 `#` 注释行）：不走代理的进程名列表。代码中无硬编码默认名单，文件缺失时为空列表（仓库 `packaging/bypass_processes.txt` 提供网心云 PCDN 模板）；若 `bypass_processes.txt` 不存在而旧 `proxy.json` 含 `bypass_processes` 字段，启动时自动一次性迁移至 `bypass_processes.txt`，此后不再读写 `proxy.json` 中的该字段。校验：最多 64 项、每项最长 128 字符，自动去首尾空白/去空/大小写不敏感去重，禁止 `,`、`/`、`\`、控制字符、以 `#` 开头与纯通配项（如 `*`、`?*`），非法输入返回 `400`。
 - 「编辑 rules.txt」打开与 `proxy.json` 同目录的 UTF-8 文本，支持 `TYPE,PAYLOAD,TARGET[,no-resolve|src]` 和 `MATCH,TARGET`，每行一条，允许空行与 `#` 注释行。保存后重新开关代理或刷新订阅生效。缺少规则文件时会尝试从 `rules.default.txt` 恢复。无论模板是否存在，规则模式仍保护本机和私网直连。语法、可用目标和优先级详见[本机 HTTP API 契约](04-WebAPI契约.md)。
-- 电脑先执行热点目标过滤、手动代理出口和模式选择。在规则模式下，匹配顺序为门户和本地直连 → 自定义拒绝规则 → 进程直连名单 → 其他具体自定义规则 → Windows 系统服务与更新 → 国内域名和 IP → 自定义 `MATCH` 或订阅规则 → 自动兜底。若自定义 `MATCH` 有效，就不再追加订阅规则。全局模式跳过电脑业务规则，仍保留热点入口防护。内核使用 `find-process-mode: strict`。权限不足或短连接识别失败时，继续匹配后续规则。
+- 电脑先执行热点目标过滤、手动代理出口和模式选择。在规则模式下，匹配顺序为门户和本地直连 → 自定义拒绝规则 → 进程直连名单 → 其他具体自定义规则 → Windows 系统服务与更新 → 网易云音乐专属规则 → 国内域名和 IP → 自定义 `MATCH` 或订阅规则 → 自动兜底。若自定义 `MATCH` 有效，就不再追加订阅规则。全局模式跳过电脑业务规则，仍保留热点入口防护。内核使用 `find-process-mode: strict`。权限不足或短连接识别失败时，继续匹配后续规则。
 - 切换开关或在 `network_proxy=true` 运行态修改 `bypass_processes` 会重新生成配置并重启 mihomo，`api_ready` 短暂 false（约 1–2s），之后自动恢复。
+
+### 网易云音乐与国内解析
+
+「分流规则 → 国内网站直连」同时控制 `music.163.com`、`music.126.net` 及其子域名。电脑开启「网络代理」并使用规则模式时也会按 `cloudmusic.exe` 匹配，覆盖无域名的连接。关闭「国内网站直连」后，网易云音乐专属匹配随之关闭，仍可按「国内 IP 直连」等后续规则分流。
+
+要让这些连接参与聚合，应同时启用电脑「链路聚合」和「国内直连参与链路聚合」。专属规则命中时可在连接列表看到聚合直连。手动添加到「不走代理的进程」的应用优先走普通 `DIRECT`，会跳过后续聚合分配。已有连接可能继续复用原出口，核对策略时应看新连接及其命中规则。
+
+国内 DoH 自动切换备用服务，复用同一出口的有效结果，无需填写 DNS 地址。代理节点可用时，未命中域名策略的普通查询继续通过代理节点解析。电脑的应用进程匹配不会改写独立 DNS 查询。细节见 [本机 HTTP API 契约](04-WebAPI契约.md#内核-dns-策略)。
 
 ### GUI 内的规则库与统计
 
@@ -78,24 +87,32 @@ GUI 从当前进程的宿主 DLL 获取实际回环端口和实例凭据。每�
 - `/api/proxy/refresh` `{}` → 根据已保存的地址提交下载任务
 - `/api/proxy/import` `{name: "file.yaml", text: "<整个 Clash YAML 文本>"}` → 只取 `proxies:` 节点（改 proxy-nodes.yaml 并设 import_name）；无 proxies 返回 400
 - `/api/proxy/select` `{group: "proxy-select", name: "<节点名>"}` → 切换当前节点
-- `/api/proxy/delay` `{}`（或 `{group: "proxy-auto"}`）→ 默认只测**主会话腿**专用组（`delay-eth` / `delay-wifi`，分别绑定 `eth-direct` / `wifi-direct`），并将带前缀节点名映射回统一节点名，任务结果为 `{ "节点名": 毫秒, ... }`（约 5 秒；超时值 0）
+- `/api/proxy/delay` 接收 `{}`、`{"group":"main"}` 或 `{"group":"proxy-auto"}`。默认手测使用 `proxy-auto` 和实际的 `sub` 节点。任务完成后读取节点列表获取各项质量指标。
 
 ### 订阅与测速的异步结果
 
-- `subscribe`、`refresh`、`delay` 受理时返回 202 和 `{"job_id":1}`。服务一次处理一个任务，忙时返回 409。下载等待上限为 30 秒，测速为 10 秒。校验、落盘和内核重启另需时间。
+- `subscribe`、`refresh`、`delay` 受理时返回 202 和 `{"job_id":1}`。服务一次处理一个任务，忙时返回 409。下载等待上限为 30 秒。手测组时限 180 秒，宿主任务时限 190 秒，GUI 最多等待 200 秒。校验、落盘和内核重启另需时间。
 - 轮询 `GET /api/proxy/job` 返回 `{"job_id":1,"pending":false,"error":"","result":{}}`。先核对编号，再检查 `pending`。服务只保留最近一次任务的结果，编号不同表示任务已过期。
-- 完成后，`error` 为空表示成功。测速的 `result` 为节点名与毫秒值的映射，订阅任务的 `result` 为空对象。订阅成功后重新读取 `GET /api/proxy/status`。
+- 完成后，`error` 为空表示成功。测速的 `result` 为节点名与请求延迟中位数（毫秒）的映射，0 表示未取得有效值，订阅任务的 `result` 为空对象。订阅成功后重新读取 `GET /api/proxy/status`。
 - 发送 `POST /api/proxy/job` 和 `{"job_id":1}` 可以取消尚未提交结果的任务。成功返回 200 和 `{}`，任务不存在、已结束或编号不符时返回 409。退出时自动取消后台任务。取消后尚未结束的网络请求仍占用唯一的后台线程名额，此时提交后续任务返回 409。
 
-### GET /api/proxy/nodes（统一节点的数据，最多每 15s 拉一次即可）
-返回 `{main_nic, mihomo:{proxies:{…}}, providers:{providers:{…}}}`：
-- **统一节点组**：`mihomo.proxies["proxy-select"]` → `{ type:"Selector", now:<当前节点名>, all:[<节点名>…] }`
-  - `all[0]` 固定是 `"proxy-auto"`（整组自动选择）；后面是 provider 里的节点（含 4 个信息节点：官网/更新时间/剩余时长/…，可照常显示）。
-- `mihomo.proxies["proxy-auto"]` → url-test 组（`all` 22 个真实节点，`now` 为最快节点）
-- `mihomo.proxies["dual-direct"]` → load-balance（根据 na-links 提供的加权出口集合分配新连接）
-- 主会话腿延迟历史：优先读取 `providers.providers["sub-delay-eth"]`（`main_nic=ethernet`，去 `[E] ` 前缀）或 `providers.providers["sub-delay-wifi"]`（`main_nic=wifi`，去 `[W] ` 前缀）；兼容旧后端时回退 `providers.providers["sub"]`。
+### GET /api/proxy/nodes
 
-⚠️ 旧的 leg-eth / leg-wifi / dual-proxy 分组已删除（不再分有线/Wi‑Fi 节点）。
+「代理 → 节点选择」读取 `{main_nic, mihomo:{proxies:{…}}, providers:{providers:{…}}}`。
+
+- `mihomo.proxies["proxy-select"]` 中，`all` 是可选项，`now` 为当前选择。选中 `proxy-auto` 时，实际节点见 `mihomo.proxies["proxy-auto"].now`。手动选择具体节点后，测速不会自动覆盖该选择。
+- `mihomo.proxies["dual-direct"]` 按聚合权重为新连接选择出口。默认测速跟随节点拨号策略，开启「代理固定主网卡」时也遵守该设置。
+- 列表使用 `providers.providers.sub.proxies[].esnQuality`。按节点名关联同一提供者的采样，忽略旧的分网卡历史值。`main_nic` 仅标识主网卡类型，不能用来推断本次测速经过哪一张物理网卡。
+- 「请求延迟」展示预热后复用同一 HTTPS 连接的请求耗时中位数。另列首次访问耗时、抖动、成功率和本地采样时间。成功率按 3 次计划复用请求计算，不含预热。少于两次成功时显示失败原因或样本不足。约 15 分钟后样本过期，不继续显示旧数值。
+- 手测和后台检测共用同一套指标。自动选优兼顾首次访问、延迟中位数、抖动和失败次数，并对当前节点保留 50 分容差。具体计分与返回值见[节点测速与自动选优](04-WebAPI契约.md#节点测速与自动选优)。
+
+### GET /api/proxy/connections
+
+「代理 → 实时连接」通过 `ApiClient.GetConnectionsAsync` 读取电脑内核的活跃连接。窗口处于前台且该页可见时，每 3 秒刷新一次，单次请求超时为 10 秒。已有请求未完成时跳过下一次轮询。切走页签、最小化或退出时停止轮询并取消在途请求。「暂停更新」仅暂停列表刷新，暂停期间可以手动刷新。
+
+- 列表按连接开始时间倒序排列，每页 10 条。显示应用、协议、目标及端口、命中规则、出口和本连接累计上传、下载量。可按应用、域名、IP、协议、规则或出口搜索，并筛选直连、代理和未识别的连接。
+- 「网易云音乐」和 `cloudmusic.exe` 均可搜索到对应进程。聚合直连计入直连。若代理节点自身通过聚合组拨号，该连接仍计入代理。未能确认的出口单独统计。
+- 快照仅用于当前页面，不保存访问历史。电脑内核不可用时清空旧列表并提示检查代理或聚合。无活跃连接、搜索无结果和读取失败分别显示。字段及范围见[实时连接接口](04-WebAPI契约.md#get-apiproxyconnections)。
 
 ## 日志
 - `GET /api/logs` → `{dir, current, files:[{name, size, mtime, current}]}`

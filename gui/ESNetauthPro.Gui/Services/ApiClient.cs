@@ -68,6 +68,9 @@ public sealed class ApiClient : IDisposable
     public async Task<ProxyStatusDto> GetProxyStatusAsync(CancellationToken ct = default)
         => await GetJsonAsync<ProxyStatusDto>("/api/proxy/status", TimeSpan.FromSeconds(5), ct).ConfigureAwait(false);
 
+    public Task<string> GetConnectionsAsync(CancellationToken ct)
+        => GetTextAsync("/api/proxy/connections", TimeSpan.FromSeconds(10), ct);
+
     public async Task<ProxyNodesSnapshot> GetProxyNodesAsync(CancellationToken ct = default)
     {
         var raw = await GetTextAsync("/api/proxy/nodes", TimeSpan.FromSeconds(8), ct).ConfigureAwait(false);
@@ -117,7 +120,7 @@ public sealed class ApiClient : IDisposable
     private async Task<string> RunProxyJobAsync(string path, object args, CancellationToken ct)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        deadline.CancelAfter(TimeSpan.FromSeconds(60));
+        deadline.CancelAfter(TimeSpan.FromSeconds(path == "/api/proxy/delay" ? 200 : 60));
         long id = 0;
         try
         {

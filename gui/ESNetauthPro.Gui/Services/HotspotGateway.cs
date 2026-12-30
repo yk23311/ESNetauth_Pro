@@ -20,7 +20,8 @@ internal sealed record GatewayPlan(GatewayOptions Options, bool Pin, string Prim
     internal const string Device = "ESNetauth-Hotspot";
     internal const string Address = "198.19.254.1";
     public string TunnelAddress { get; init; } = Address;
-    private static readonly string[] DomesticSuffixes = ["cn","xn--fiqs8s","xn--55qx5d","xn--io0a7i"];
+    private static readonly string[] DomesticSuffixes = ["music.163.com","music.126.net",
+        "cn","xn--fiqs8s","xn--55qx5d","xn--io0a7i"];
 
     public static GatewayPlan Create(LinksSnapshot links, ProxyStatusDto pc, GatewayOptions options, long revision)
     {
@@ -157,19 +158,23 @@ internal sealed record GatewayPlan(GatewayOptions Options, bool Pin, string Prim
 
     private Map Dns()
     {
-        static string[] Direct(string route) => [$"223.5.5.5#{route}", $"119.29.29.29#{route}"];
+        static string[] Direct(string route) => [$"https://223.5.5.5/dns-query#esn=cn&{route}",
+            $"https://1.12.12.12/dns-query#esn=cn&{route}", $"https://dns.alidns.com/dns-query#esn=cn&{route}"];
+        string bootstrap = Pin ? "pinned" : "uplink";
         // The pinned core derives the Wintun /30 from this range even in redir-host mode.
         var dns = new Map
         {
             ["enable"]=true, ["ipv6"]=false, ["enhanced-mode"]="redir-host",
-            ["fake-ip-range"]=TunnelAddress+"/30", ["default-nameserver"]=new[]{"223.5.5.5","119.29.29.29"},
+            ["fake-ip-range"]=TunnelAddress+"/30",
+            ["default-nameserver"]=new[]{$"https://223.6.6.6/dns-query#esn=cn&{bootstrap}",
+                $"https://120.53.53.53/dns-query#esn=cn&{bootstrap}"},
             ["nameserver"]=Direct("uplink")
         };
         if (!Options.UseProxy) return dns;
 
         // A node's dialer-proxy can itself use the direct resolver. Neither resolver may depend on selected.
         var direct = Direct(DomesticExit);
-        dns["proxy-server-nameserver"]=Direct(Pin ? "pinned" : "uplink");
+        dns["proxy-server-nameserver"]=Direct(bootstrap);
         dns["direct-nameserver"]=direct;
         dns["nameserver"]=new[]{"https://1.1.1.1/dns-query#selected","https://8.8.8.8/dns-query#selected"};
         var policy = new Map { ["+.localhost,+.local,+.lan,+.home.arpa"]="rcode://name_error" };

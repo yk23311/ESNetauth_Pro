@@ -95,6 +95,7 @@ import (
 	"github.com/metacubex/mihomo/adapter/outbound"
 	"github.com/metacubex/mihomo/common/structure"
 	"github.com/metacubex/mihomo/component/esnloop"
+	esnquality "github.com/metacubex/mihomo/component/esnquality"
 	"github.com/metacubex/mihomo/component/resolver"
 	Cconst "github.com/metacubex/mihomo/constant"
 	P "github.com/metacubex/mihomo/constant/provider"
@@ -583,6 +584,69 @@ func mihomo_validate_provider(provider *C.char) (rc C.int) {
 	return 0
 }
 
+//export mihomo_cancel_delay
+func mihomo_cancel_delay() {
+	esnquality.CancelManual()
+}
+
+//export mihomo_connections
+func mihomo_connections(dst *C.char, capacity C.int) (size C.int) {
+	defer func() {
+		if recover() != nil {
+			size = -1
+		}
+	}()
+	if !runningFlag.Load() {
+		return -1
+	}
+	rows := make([]map[string]any, 0)
+	statistic.DefaultManager.Range(func(tr statistic.Tracker) bool {
+		item := tr.Info()
+		m := item.Metadata
+		if m == nil {
+			return true
+		}
+		host := statistic.HostOnly(m.Host)
+		if host == "" {
+			host = statistic.HostOnly(m.SniffHost)
+		}
+		ip := ""
+		if m.DstIP.IsValid() {
+			ip = m.DstIP.WithZone("").String()
+		}
+		meta := map[string]any{
+			"process": statistic.ExeName(m.Process, m.ProcessPath), "network": m.NetWork.String(),
+			"host": host, "destinationIP": ip, "destinationPort": m.DstPort,
+		}
+		rule := statistic.HostOnly(item.Rule)
+		payload := ""
+		switch rule {
+		case "GeoSite", "GeoIP", "Domain", "DomainSuffix":
+			payload = statistic.HostOnly(item.RulePayload)
+		}
+		rows = append(rows, map[string]any{
+			"id": tr.ID(), "metadata": meta, "start": item.Start,
+			"chains": statistic.PanelChain(item.Chain), "providerChains": statistic.PanelChain(item.ProviderChain),
+			"upload": item.UploadTotal.Load(), "download": item.DownloadTotal.Load(),
+			"rule": rule, "rulePayload": payload,
+		})
+		return len(rows) <= 20000
+	})
+	if len(rows) > 20000 {
+		return -1
+	}
+	b, err := json.Marshal(map[string]any{"connections": rows})
+	if err != nil || len(b) > 8<<20 {
+		return -1
+	}
+	if dst != nil && int(capacity) > len(b) {
+		buf := unsafe.Slice((*byte)(unsafe.Pointer(dst)), len(b)+1)
+		copy(buf, b)
+		buf[len(b)] = 0
+	}
+	return C.int(len(b))
+}
+
 //export mihomo_loop_stats
 func mihomo_loop_stats(blocked, lastUnix *C.longlong) {
 	n, t := esnloop.Stats()
@@ -702,7 +766,7 @@ func mihomo_start(homeDir *C.char, configPath *C.char) (rc C.int) {
 
 	// Verify TUN actually started if requested (upstream ReCreateTun only logs errors).
 	if cfg.General != nil && cfg.General.Tun.Enable && !listener.GetTunConf().Enable {
-		setLastError("failed to start TUN adapter (check administrator privileges and wintun.dll)")
+		setLastError("failed to start TUN adapter (check administrator privileges and Wintun driver policy)")
 		stopLocked()
 		return 1
 	}

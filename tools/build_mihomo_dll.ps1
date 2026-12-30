@@ -237,6 +237,11 @@ return esnloop.Dial(&dialer.Dialer, network, address, func() (net.Conn, error) {
     [IO.File]::WriteAllText($replace[$tunnelFile], $tunnel.Replace($anchor, $anchor + "`n" + $directLookup), [Text.UTF8Encoding]::new($false))
     $replace[$source] = $overlayTracker
     $replace[(Join-Path $statDir 'esn_route.go')] = $routeSrc
+    $replace[(Join-Path $statDir 'esn_view.go')] = Join-Path $repoRoot 'src\mihomo_dll\stats\view.go'
+    . (Join-Path $PSScriptRoot 'overlay_quality.ps1')
+    . (Join-Path $PSScriptRoot 'overlay_dns.ps1')
+    Add-EsnQualityOverlay -MihomoSrc $MihomoSrc -RepoRoot $repoRoot -StageDir $stageDir -Replace $replace
+    Add-EsnDnsOverlay -MihomoSrc $MihomoSrc -RepoRoot $repoRoot -StageDir $stageDir -Replace $replace
     [IO.File]::WriteAllText($overlayPath, (@{Replace=$replace} | ConvertTo-Json), [Text.UTF8Encoding]::new($false))
     Push-Location $MihomoSrc
     try {
@@ -257,7 +262,8 @@ return esnloop.Dial(&dialer.Dialer, network, address, func() (net.Conn, error) {
 } finally {
     # Remove only the wrapper we created. Never recursively clear caller data.
     Remove-Item -LiteralPath (Join-Path $stageDir 'main.go') -Force -ErrorAction SilentlyContinue
-    foreach ($leaf in @('tracker.txt','paths.txt','tunnel.txt','dialer.txt','tfo.txt','bind_windows.txt','overlay.json')) {
+    foreach ($leaf in @('tracker.txt','paths.txt','tunnel.txt','dialer.txt','tfo.txt','bind_windows.txt','quality-adapter.txt',
+        'quality-groups.txt','quality-healthcheck.txt','quality-urltest.txt','dns-resolver.txt','dns-doh.txt','overlay.json')) {
         Remove-Item -LiteralPath (Join-Path $stageDir $leaf) -Force -ErrorAction SilentlyContinue
     }
     [IO.Directory]::Delete($stageDir, $false)
@@ -266,6 +272,11 @@ return esnloop.Dial(&dialer.Dialer, network, address, func() (net.Conn, error) {
 $metadata = [ordered]@{
     version = $Version
     commit = $commit
+    qualitySha256 = (Get-FileHash -LiteralPath (Join-Path $repoRoot 'src\mihomo_dll\quality\quality.go') -Algorithm SHA256).Hash.ToLowerInvariant()
+    qualityOverlaySha256 = (Get-FileHash -LiteralPath (Join-Path $repoRoot 'tools\overlay_quality.ps1') -Algorithm SHA256).Hash.ToLowerInvariant()
+    dnsSha256 = (Get-FileHash -LiteralPath (Join-Path $repoRoot 'src\mihomo_dll\domestic\resolver.go') -Algorithm SHA256).Hash.ToLowerInvariant()
+    dnsOverlaySha256 = (Get-FileHash -LiteralPath (Join-Path $repoRoot 'tools\overlay_dns.ps1') -Algorithm SHA256).Hash.ToLowerInvariant()
+    viewSha256 = (Get-FileHash -LiteralPath (Join-Path $repoRoot 'src\mihomo_dll\stats\view.go') -Algorithm SHA256).Hash.ToLowerInvariant()
     routeSha256 = (Get-FileHash -LiteralPath $routeSrc -Algorithm SHA256).Hash.ToLowerInvariant()
     loopSha256 = (Get-FileHash -LiteralPath $loopSrc -Algorithm SHA256).Hash.ToLowerInvariant()
     builderSha256 = (Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash.ToLowerInvariant()

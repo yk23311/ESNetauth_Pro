@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 project(ESNetauth_Pro VERSION 3.1.0 LANGUAGES C)
 # Keep the numeric CMake version, expose the same SemVer as the desktop client.
-set(ESN_APP_VERSION "${PROJECT_VERSION}-rc3")
+set(ESN_APP_VERSION "${PROJECT_VERSION}-rc4")
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -171,6 +171,12 @@ if(BUILD_TESTING)
             add_test(NAME gui.links_and_theme COMMAND "${DOTNET_EXECUTABLE}" run --no-build
                 --project "${CMAKE_CURRENT_SOURCE_DIR}/tests/GuiV3/GuiV3.csproj" -c Release)
             set_tests_properties(gui.links_and_theme PROPERTIES TIMEOUT 30)
+            add_custom_target(build_live_connections_tests ALL
+                COMMAND "${DOTNET_EXECUTABLE}" build "${CMAKE_CURRENT_SOURCE_DIR}/tests/LiveConnections/LiveConnections.csproj" -c Release --nologo -v q
+                COMMENT "Building offline connection panel tests (Release)")
+            add_test(NAME gui.live_connections COMMAND "${DOTNET_EXECUTABLE}" run --no-build
+                --project "${CMAKE_CURRENT_SOURCE_DIR}/tests/LiveConnections/LiveConnections.csproj" -c Release)
+            set_tests_properties(gui.live_connections PROPERTIES TIMEOUT 30)
             add_custom_target(build_hotspot_tests ALL
                 COMMAND "${DOTNET_EXECUTABLE}" build "${CMAKE_CURRENT_SOURCE_DIR}/tests/Hotspot/Hotspot.csproj" -c Release --nologo -v q
                 COMMENT "Building offline hotspot and loopback tests (Release)")

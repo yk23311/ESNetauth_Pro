@@ -16,8 +16,7 @@ public partial class ProxyView : UserControl
     private const string DefaultEmptyNodesHint = "暂无节点数据（请确认代理内核已就绪并完成订阅或导入）";
 
     private readonly ObservableCollection<ProxyNodeItem> _nodes = new();
-    private readonly Dictionary<string, int> _measuredDelays = new(StringComparer.Ordinal);
-    private readonly HashSet<string> _timedOutNodes = new(StringComparer.Ordinal);
+    private long _measurementFloor;
 
     private ApiClient? _api;
     private Func<Task>? _refreshStatusRequested;
@@ -83,6 +82,7 @@ public partial class ProxyView : UserControl
         _refreshNodesRequested = refreshNodesRequested;
         _markMutation = markMutation;
         _appCt = appCt;
+        Page5.Configure(api, appCt);
     }
 
     private void OnKernelDetails(object? sender, RoutedEventArgs e) => KernelDetails.IsVisible = !KernelDetails.IsVisible;
@@ -94,13 +94,14 @@ public partial class ProxyView : UserControl
 
     private void SelectPage(int index)
     {
-        Button[] tabs = [Tab0, Tab1, Tab2, Tab3, Tab4];
-        Control[] pages = [Page0, Page1, Page2, Page3, Page4];
+        Button[] tabs = [Tab0, Tab1, Tab2, Tab3, Tab4, Tab5];
+        Control[] pages = [Page0, Page1, Page2, Page3, Page4, Page5];
         for (var i = 0; i < tabs.Length; i++)
         {
             tabs[i].Classes.Set("active", i == index);
             pages[i].IsVisible = i == index;
         }
+        Page5.SetPageActive(index == 5);
         PageScroll.Offset = default;
         FeedbackBanner.IsVisible = false;
     }
@@ -434,13 +435,7 @@ public partial class ProxyView : UserControl
             return;
 
         _mainNic = newMain;
-        _measuredDelays.Clear();
-        _timedOutNodes.Clear();
-        foreach (var item in _nodes)
-        {
-            item.DelayMs = null;
-            item.IsTimedOut = false;
-        }
+        if (_nodes.Count > 0) ResetMeasurements();
         UpdateNodesHintText();
         if (_canUseProxyNodes && _refreshNodesRequested is not null)
             _ = _refreshNodesRequested();
@@ -454,6 +449,8 @@ public partial class ProxyView : UserControl
             ToggleLinkAggregation.IsChecked = status.LinkAggregation;
             ToggleNetworkProxy.IsChecked = status.NetworkProxy;
             TogglePinProxy.IsChecked = status.PinProxy;
+            var path = status.PinProxy ? "固定主网卡" : status.LinkAggregation ? "聚合出口" : "主网卡";
+            QualityHint.Text = $"测速与自动选优均使用{path}。首次 HTTPS 请求包含建连耗时，随后 3 次请求取中位数。";
             ToggleCnDomain.IsChecked = status.CnDomain;
             ToggleCnIp.IsChecked = status.CnIp;
             ToggleCnAggregate.IsChecked = status.CnAggregate;
@@ -519,6 +516,9 @@ public partial class ProxyView : UserControl
         var statusMainNic = string.Equals(status.MainNic, "wifi", StringComparison.OrdinalIgnoreCase) ? "wifi" : "ethernet";
         _canUseProxyNodes = _canApplyProxy && status.NetworkProxy && !_waitingForPrimary;
         HandleMainNicChanged(statusMainNic);
+        // Expire visible rows even when the provider snapshot is temporarily unavailable.
+        var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        foreach (var item in _nodes) item.ExpireQuality(now);
         if (!_canUseProxyNodes)
         {
             ClearProxyNodes(_waitingForPrimary ? "主网卡不可用，代理节点已暂停。"
@@ -610,8 +610,7 @@ public partial class ProxyView : UserControl
     private void ClearProxyNodes(string emptyMessage)
     {
         _nodes.Clear();
-        _measuredDelays.Clear();
-        _timedOutNodes.Clear();
+        _measurementFloor = 0;
         _lastAutoNodeCount = 0;
         CurrentNodeBadgeText.Text = "当前：—";
         NodesHintText.Text = _waitingForPrimary
@@ -619,6 +618,12 @@ public partial class ProxyView : UserControl
             : "点击任意节点即可切换 proxy-select 当前出口";
         EmptyNodesText.Text = emptyMessage;
         EmptyNodesText.IsVisible = true;
+    }
+
+    private void ResetMeasurements()
+    {
+        _measurementFloor = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        foreach (var item in _nodes) item.ApplyQuality(null, 0, _isTestingDelay ? "排队中" : null);
     }
 
     private void UpdateTestDelayButtonState()
@@ -761,11 +766,12 @@ public partial class ProxyView : UserControl
 
         CurrentNodeBadgeText.Text = string.IsNullOrWhiteSpace(snapshot.CurrentNode)
             ? "当前：—"
-            : $"当前：{snapshot.CurrentNode}";
+            : snapshot.CurrentNode == "proxy-auto" ? "当前使用自动选优" : $"当前使用 {snapshot.CurrentNode}";
 
-        NodeTitle.Text = string.IsNullOrWhiteSpace(snapshot.CurrentNode) ? "未选择节点" : snapshot.CurrentNode;
+        NodeTitle.Text = string.IsNullOrWhiteSpace(snapshot.CurrentNode) ? "未选择节点" :
+            snapshot.CurrentNode == "proxy-auto" ? "自动选优" : snapshot.CurrentNode;
         NodeDetail.Text = snapshot.CurrentNode == "proxy-auto" && snapshot.AutoCurrentNode.Length > 0
-            ? $"自动选择 · {snapshot.AutoCurrentNode}" : $"共 {snapshot.SelectNodes.Count} 个可选出口";
+            ? $"当前使用 {snapshot.AutoCurrentNode}" : $"共 {snapshot.SelectNodes.Count} 个可选出口";
         _lastAutoNodeCount = snapshot.AutoNodes.Count;
         var existingByName = _nodes.ToDictionary(n => n.Name, StringComparer.Ordinal);
         var orderChanged = _nodes.Count != snapshot.SelectNodes.Count;
@@ -793,6 +799,7 @@ public partial class ProxyView : UserControl
 
         UpdateNodesHintText();
 
+        var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         foreach (var item in _nodes)
         {
             item.IsActive = string.Equals(item.Name, snapshot.CurrentNode, StringComparison.Ordinal);
@@ -800,37 +807,18 @@ public partial class ProxyView : UserControl
             if (item.IsAutoGroup)
             {
                 item.Subtitle = string.IsNullOrWhiteSpace(snapshot.AutoCurrentNode)
-                    ? "自动选择最快的可用节点"
-                    : $"自动选优当前指向：{snapshot.AutoCurrentNode}";
+                    ? "综合延迟与稳定性选优"
+                    : $"当前使用 {snapshot.AutoCurrentNode}";
             }
             else
             {
                 item.Subtitle = string.Empty;
             }
 
-            // Fresh positive history delay from mihomo clears any sticky timeout state
-            if (snapshot.HistoryDelays.TryGetValue(item.Name, out var histDelay) && histDelay > 0)
-            {
-                _timedOutNodes.Remove(item.Name);
-                _measuredDelays[item.Name] = histDelay;
-                item.IsTimedOut = false;
-                item.DelayMs = histDelay;
-            }
-            else if (_timedOutNodes.Contains(item.Name))
-            {
-                item.DelayMs = null;
-                item.IsTimedOut = true;
-            }
-            else if (_measuredDelays.TryGetValue(item.Name, out var measured) && measured > 0)
-            {
-                item.IsTimedOut = false;
-                item.DelayMs = measured;
-            }
-            else
-            {
-                item.IsTimedOut = false;
-                item.DelayMs = null;
-            }
+            var key = item.IsAutoGroup ? snapshot.AutoCurrentNode : item.Name;
+            snapshot.Quality.TryGetValue(key, out var quality);
+            if (quality?.At < _measurementFloor) quality = null;
+            item.ApplyQuality(quality, now, _isTestingDelay ? "测量中" : null);
         }
 
         EmptyNodesText.Text = DefaultEmptyNodesHint;
@@ -1328,8 +1316,7 @@ public partial class ProxyView : UserControl
             ShowFeedback(string.Empty, false);
             await RunJobAsync(async ct => { await _api.SubscribeProxyAsync(url, ct); return true; });
             TxtSubscriptionUrl.Text = string.Empty;
-            _measuredDelays.Clear();
-            _timedOutNodes.Clear();
+            ResetMeasurements();
             _markMutation?.Invoke();
             ShowFeedback("订阅已保存并更新", false);
             if (_refreshStatusRequested is not null) await _refreshStatusRequested();
@@ -1364,8 +1351,7 @@ public partial class ProxyView : UserControl
             _markMutation?.Invoke();
             ShowFeedback(string.Empty, false);
             await RunJobAsync(async ct => { await _api.RefreshSubscriptionAsync(ct); return true; });
-            _measuredDelays.Clear();
-            _timedOutNodes.Clear();
+            ResetMeasurements();
             _markMutation?.Invoke();
             ShowFeedback("订阅已刷新", false);
             if (_refreshStatusRequested is not null) await _refreshStatusRequested();
@@ -1457,8 +1443,7 @@ public partial class ProxyView : UserControl
             _markMutation?.Invoke();
             ShowFeedback(string.Empty, false);
             await _api.ImportClashConfigAsync(file.Name, text, _appCt);
-            _measuredDelays.Clear();
-            _timedOutNodes.Clear();
+            ResetMeasurements();
             _markMutation?.Invoke();
             ShowFeedback($"已导入配置：{file.Name}", false);
             if (_refreshStatusRequested is not null) await _refreshStatusRequested();
@@ -1507,6 +1492,7 @@ public partial class ProxyView : UserControl
             return;
 
         _isTestingDelay = true;
+        ResetMeasurements();
         var testedMainNic = _mainNic;
         UpdateTestDelayButtonState();
         BtnTestDelay.Content = "测速中…";
@@ -1521,47 +1507,11 @@ public partial class ProxyView : UserControl
                 return;
             }
 
-            var handled = new HashSet<string>(StringComparer.Ordinal);
-            foreach (var item in _nodes)
-            {
-                if (item.IsAutoGroup) continue;
-                handled.Add(item.Name);
-
-                if (delays.TryGetValue(item.Name, out var ms) && ms > 0)
-                {
-                    _measuredDelays[item.Name] = ms;
-                    _timedOutNodes.Remove(item.Name);
-                    item.IsTimedOut = false;
-                    item.DelayMs = ms;
-                }
-                else
-                {
-                    // Timed out or omitted by mihomo delay response: clear stale delay
-                    _measuredDelays.Remove(item.Name);
-                    _timedOutNodes.Add(item.Name);
-                    item.DelayMs = null;
-                    item.IsTimedOut = true;
-                }
-            }
-
-            foreach (var kv in delays)
-            {
-                if (handled.Contains(kv.Key)) continue;
-                if (kv.Value > 0)
-                {
-                    _measuredDelays[kv.Key] = kv.Value;
-                    _timedOutNodes.Remove(kv.Key);
-                }
-                else
-                {
-                    _measuredDelays.Remove(kv.Key);
-                    _timedOutNodes.Add(kv.Key);
-                }
-            }
-
-            var totalCount = handled.Count > 0 ? handled.Count : delays.Count;
+            // Read the provider's complete samples, including failures. The job only
+            // returns the medians of successful nodes and cannot describe jitter.
+            if (_refreshNodesRequested is not null) await _refreshNodesRequested();
             var okCount = delays.Count(kv => kv.Value > 0);
-            ShowFeedback($"测速完成：共 {totalCount} 个节点，{okCount} 个可用", false);
+            ShowFeedback($"测速完成，{okCount} 个节点可用，共 {_lastAutoNodeCount} 个节点", false);
         }
         catch (OperationCanceledException) when (_appCt.IsCancellationRequested)
         {
@@ -1578,6 +1528,7 @@ public partial class ProxyView : UserControl
         finally
         {
             _isTestingDelay = false;
+            foreach (var item in _nodes) item.ClearPending();
             BtnTestDelay.Content = "全部测速";
             UpdateTestDelayButtonState();
         }
@@ -1600,7 +1551,7 @@ public partial class ProxyView : UserControl
             foreach (var item in _nodes)
                 item.IsActive = string.Equals(item.Name, nodeName, StringComparison.Ordinal);
 
-            CurrentNodeBadgeText.Text = $"当前：{nodeName}";
+            CurrentNodeBadgeText.Text = nodeName == "proxy-auto" ? "当前使用自动选优" : $"当前使用 {nodeName}";
             ShowFeedback($"已切换到节点：{nodeName}", false);
 
             if (_refreshNodesRequested is not null)

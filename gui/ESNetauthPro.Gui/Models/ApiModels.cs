@@ -206,6 +206,38 @@ public sealed class ShutdownStatusDto
     public string Message { get; set; } = string.Empty;
 }
 
+public sealed record NodeQuality(int Cold, int Median, int Jitter, int Success, int Total,
+    long At, string Error, int Score)
+{
+    private const int MaxAge = 900;
+    public bool IsCurrent(long now) => At <= now && now - At <= MaxAge;
+
+    public static NodeQuality? Read(JsonElement item)
+    {
+        if (item.ValueKind != JsonValueKind.Object) return null;
+        static int Number(JsonElement obj, string name) =>
+            obj.TryGetProperty(name,out var value) && value.ValueKind == JsonValueKind.Number &&
+            value.TryGetInt32(out int result) ? result : -1;
+        if (!item.TryGetProperty("at",out var time) || time.ValueKind != JsonValueKind.Number ||
+            !time.TryGetInt64(out var at) || at is <= 0 or >= 253402214400) return null;
+        int cold = Number(item,"cold"), median = Number(item,"median"), jitter = Number(item,"jitter"),
+            success = Number(item,"success"), total = Number(item,"total"), score = Number(item,"score");
+        if (total != 3 || success is < 0 or > 3 || cold is < 0 or > 65535 ||
+            jitter is < 0 or > 65535 || median is < 0 or > 65535 || score < 0 ||
+            (median > 0 && (success < 2 || cold == 0))) return null;
+        string error = item.TryGetProperty("error",out var code) && code.ValueKind == JsonValueKind.String
+            ? code.GetString() ?? "" : "";
+        return new(cold, median, jitter, success, total, at, error, score);
+    }
+
+    public string ErrorText => Error switch
+    {
+        "timeout" => "超时", "canceled" => "已取消", "dns" => "解析失败", "dial" => "连接失败",
+        "tls" => "TLS 失败", "http" or "status" => "响应异常", "closed" => "连接关闭",
+        _ => "样本不足"
+    };
+}
+
 public sealed class ProxyNodesSnapshot
 {
     public string MainNic { get; set; } = "ethernet";
@@ -213,7 +245,7 @@ public sealed class ProxyNodesSnapshot
     public string AutoCurrentNode { get; set; } = string.Empty;
     public List<string> SelectNodes { get; set; } = new();
     public List<string> AutoNodes { get; set; } = new();
-    public Dictionary<string, int> HistoryDelays { get; set; } = new(StringComparer.Ordinal);
+    public Dictionary<string, NodeQuality> Quality { get; } = new(StringComparer.Ordinal);
 }
 
 public sealed class ProxyNodeItem : INotifyPropertyChanged
@@ -237,9 +269,51 @@ public sealed class ProxyNodeItem : INotifyPropertyChanged
         var n when n.StartsWith("美国") => "US",
         var n => string.Concat(n.EnumerateRunes().Take(2)).ToUpperInvariant()
     };
+    private NodeQuality? _quality;
+    private string? _delayLabel;
+    public string ColdText => _quality is { Cold: > 0 } sample ? $"{sample.Cold} ms" : "—";
+    public string JitterText => _quality is { Success: >= 2 } sample ? $"{sample.Jitter} ms" : "—";
+    public string SuccessText => _quality is { Total: > 0 } sample ? $"{100.0 * sample.Success / sample.Total:0}%" : "—";
+    public string SampleTime => _quality is { } sample ? DateTimeOffset.FromUnixTimeSeconds(sample.At).ToLocalTime().ToString("HH:mm:ss") : "—";
+    public string SampleDetail => _quality is { } q
+        ? $"{DisplayName} · 成功 {q.Success}/{q.Total} 次" +
+            (q.Success < q.Total ? $" · {q.ErrorText}" : "") + (q.Score > 0 ? $" · 选优评分 {q.Score}" : "")
+        : DisplayName;
+
+    public void ExpireQuality(long now)
+    {
+        if (_quality is { } quality && !quality.IsCurrent(now)) ApplyQuality(quality, now);
+    }
+
+    public void ClearPending()
+    {
+        if (_quality == null && _delayLabel is "排队中" or "测量中")
+            ApplyQuality(null, 0);
+    }
+
+    public void ApplyQuality(NodeQuality? quality, long now, string? missing = null)
+    {
+        bool expired = quality != null && !quality.IsCurrent(now);
+        if (expired) quality = null;
+        string? label = expired ? "已过期" : quality is { Median: 0 } ? quality.ErrorText :
+            quality == null ? missing : null;
+        if (_quality == quality && _delayLabel == label && DelayMs == (quality is { Median: > 0 } ? quality.Median : null))
+            return;
+        _quality = quality;
+        _delayLabel = label;
+        IsTimedOut = quality is { Median: 0 };
+        DelayMs = quality is { Median: > 0 } ? quality.Median : null;
+        OnPropertyChanged(nameof(DelayText));
+        OnPropertyChanged(nameof(ColdText));
+        OnPropertyChanged(nameof(JitterText));
+        OnPropertyChanged(nameof(SuccessText));
+        OnPropertyChanged(nameof(SampleTime));
+        OnPropertyChanged(nameof(SampleDetail));
+    }
+
     public bool IsFast => !_isTimedOut && _delayMs is > 0 and < 150;
 
-    public string DisplayName => IsAutoGroup ? "proxy-auto（自动选择）" : Name;
+    public string DisplayName => IsAutoGroup ? "自动选优" : Name;
 
     public string Subtitle
     {
@@ -296,6 +370,7 @@ public sealed class ProxyNodeItem : INotifyPropertyChanged
     {
         get
         {
+            if (_delayLabel != null) return _delayLabel;
             if (IsAutoGroup && _delayMs is null && !_isTimedOut)
                 return "自动";
             if (_isTimedOut)
@@ -782,57 +857,20 @@ public static class ProxyNodesParser
             providersOuter.TryGetProperty("providers", out var providersInner) &&
             providersInner.ValueKind == JsonValueKind.Object)
         {
-            var isWifi = string.Equals(snapshot.MainNic, "wifi", StringComparison.OrdinalIgnoreCase);
-            var delayProviderName = isWifi ? "sub-delay-wifi" : "sub-delay-eth";
-            var stripPrefix = isWifi ? "[W] " : "[E] ";
-
-            JsonElement providerEl;
-            if (providersInner.TryGetProperty(delayProviderName, out providerEl) &&
-                providerEl.ValueKind == JsonValueKind.Object)
+            // The selected provider is also the source for auto-selection.
+            // Legacy per-NIC provider copies may contain stale, unrelated tests.
+            if (providersInner.TryGetProperty("sub", out var provider) && provider.ValueKind == JsonValueKind.Object &&
+                provider.TryGetProperty("proxies", out var list) && list.ValueKind == JsonValueKind.Array)
             {
-                ReadProviderDelays(providerEl, stripPrefix, snapshot.HistoryDelays);
-            }
-            else if (providersInner.TryGetProperty("sub", out providerEl) &&
-                     providerEl.ValueKind == JsonValueKind.Object)
-            {
-                ReadProviderDelays(providerEl, null, snapshot.HistoryDelays);
-            }
-        }
-
-        return snapshot;
-    }
-
-    private static void ReadProviderDelays(JsonElement provider, string? stripPrefix, Dictionary<string, int> target)
-    {
-        if (!provider.TryGetProperty("proxies", out var proxies) || proxies.ValueKind != JsonValueKind.Array)
-            return;
-
-        foreach (var p in proxies.EnumerateArray())
-        {
-            if (p.ValueKind != JsonValueKind.Object) continue;
-            if (!p.TryGetProperty("name", out var nameEl) || nameEl.ValueKind != JsonValueKind.String) continue;
-            var name = nameEl.GetString();
-            if (string.IsNullOrEmpty(name)) continue;
-
-            if (!string.IsNullOrEmpty(stripPrefix) && name.StartsWith(stripPrefix, StringComparison.Ordinal))
-                name = name[stripPrefix.Length..];
-
-            if (p.TryGetProperty("history", out var historyEl) && historyEl.ValueKind == JsonValueKind.Array)
-            {
-                var delay = 0;
-                foreach (var h in historyEl.EnumerateArray())
+                foreach (var entry in list.EnumerateArray())
                 {
-                    if (h.ValueKind == JsonValueKind.Object &&
-                        h.TryGetProperty("delay", out var delayEl) &&
-                        delayEl.TryGetInt32(out var d))
-                    {
-                        delay = d;
-                    }
+                    if (entry.ValueKind == JsonValueKind.Object && entry.TryGetProperty("name", out var name) &&
+                        name.ValueKind == JsonValueKind.String && name.GetString() is { Length: > 0 } node &&
+                        entry.TryGetProperty("esnQuality", out var data) && NodeQuality.Read(data) is { } quality)
+                        snapshot.Quality[node] = quality;
                 }
-
-                if (delay > 0)
-                    target[name] = delay;
             }
         }
+        return snapshot;
     }
 }

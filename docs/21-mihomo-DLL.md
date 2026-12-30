@@ -14,6 +14,9 @@
 | `src/mihomo_dll/mihomo_dll.h` | C 侧 ABI 函数指针定义头文件 |
 | `src/mihomo_dll/stats/route.go` | 按出口累计直连与代理流量 |
 | `src/mihomo_dll/loop/guard.go` | 内核出口套接字登记、Windows 接口绑定判断、TUN 防回环和命中统计 |
+| `src/mihomo_dll/stats/view.go` | 限定只读连接快照中可展示的进程、目标和分流路径 |
+| `src/mihomo_dll/quality/quality.go`、`tools/overlay_quality.ps1` | 节点采样、评分、并发控制、自动选择和固定版本的 Go 构建覆盖 |
+| `src/mihomo_dll/domestic/resolver.go`、`tools/overlay_dns.ps1` | 国内 DoH 地址引导、故障切换、并发请求合并和按出口缓存 |
 | `tools/build_mihomo_dll.ps1` | 可复现构建脚本，将产物输出至 `build/mihomo.dll` |
 | `src/apps/websrv/proxy.c` | 移除 `CreateProcessW`/`TerminateProcess`，改为按需加载并调用 `mihomo.dll` |
 | `tests/test_mihomo_dll.c` | 独立 CTest 验证程序（使用临时空闲端口，不触碰 7899/9099/8888） |
@@ -26,6 +29,8 @@
 | --- | --- | --- |
 | `mihomo_route_totals` | `void mihomo_route_totals(long long* direct, long long* proxied)` | 返回当前进程直连和代理的上下行累计字节，桌面和热点各自读数。统计不包含内部拨号和健康检查 |
 | `mihomo_loop_stats` | `void mihomo_loop_stats(long long* blocked, long long* lastUnix)` | 两个指针均有效时写入当前进程的防回环命中次数与最后命中的 Unix 时间戳（秒）。首次命中前均为 0 |
+| `mihomo_connections` | `int mihomo_connections(char* buf, int cap)` | 读取当前进程活动连接的 UTF-8 JSON 快照，返回所需字节数，失败返回 -1 |
+| `mihomo_cancel_delay` | `void mihomo_cancel_delay(void)` | 取消本进程正在进行的手动测速批次，无手测任务时直接返回。后台健康检查与业务连接保持原状 |
 | `mihomo_validate_provider` | `int mihomo_validate_provider(const char* provider)` | 使用上游 YAML 库、配置类型和结构解码器，检查非空节点、重复名称、类型和必填字段。成功返回 0，格式无效返回非 0。旧版 DLL 缺少此导出时拒绝覆盖订阅与节点 |
 | `mihomo_set_log_file` | `int mihomo_set_log_file(const char* log_path)` | 将 mihomo 的 `logrus` 输出重定向到指定文件（追加写入，超过 5 MB 自动轮转为 `.1`）；传 `NULL` 或 `""` 关闭并释放文件句柄 |
 | `mihomo_start` | `int mihomo_start(const char* home_dir, const char* config_path)` | 设置 HomeDir/ConfigPath，预检 `external-controller` 端口，先执行 `executor.ApplyConfig` 并校验 `mixed-port` 与 TUN（若启用）再启动 ExternalController，最后通过带 `Bearer <secret>` 的 `GET /version` 校验就绪后才置位运行标志；返回 `0` 成功，非 `0` 失败 |
@@ -65,6 +70,99 @@ $env:GOTELEMETRY = 'off'
 go test -v src/mihomo_dll/loop/guard.go src/mihomo_dll/loop/guard_test.go
 ```
 
+## RC4 的国内 DNS 容错
+
+`Add-EsnDnsOverlay` 将 `domestic/resolver.go` 映射到固定内核的 `component/esndns`，在 `dns/resolver.go` 和 `dns/doh.go` 中接入。宿主的 `emit_dns` 与热点工作进程的 `GatewayPlan.Dns` 生成带 `esn=cn` 标记的国内 DoH 列表。只对指定的 HTTPS 服务使用此路径。普通境外解析仍由上游按 `#proxy-select` 或 `#selected` 处理。没有全局备用服务器，也不会在失败后降级到明文 DNS。
+
+### 加密解析与重试
+
+| 顺序 | TCP 连接目标 | TLS 和 HTTP 使用的域名 | 单次查询预算 |
+| --- | --- | --- | --- |
+| 首选 | `223.5.5.5` | `dns.alidns.com` | 1.1 秒 |
+| 备用 | `1.12.12.12` | `doh.pub` | 1.1 秒 |
+| 最后一次 | 通过独立加密引导得到的 IPv4 地址 | `dns.alidns.com` | 1.7 秒，含引导 |
+
+前两个地址只用于 TCP 拨号。请求保留供应商域名作为 HTTP Host 和 TLS 服务器名，校验证书，禁止重定向。最后一次尝试通过 `default-nameserver` 顺序使用 `223.6.6.6` 与 `120.53.53.53` 查询服务域名，两者分别沿用上述两家服务的 TLS 域名。引导列表只含固定 IP，不会递归请求正在解析的服务。节点地址也有独立于代理选择器的解析路径。
+
+每次共享查询预算为 4 秒。传输失败、超时、截断、问题不匹配或服务返回 `SERVFAIL`、`REFUSED` 等错误才尝试后续服务。正常回答和 `NXDOMAIN` 立即返回。备用固定地址接替首选成功后，接下来 15 秒优先尝试该备用。全部失败时返回错误。调用方取消后可立即结束等待，其他调用方仍可复用同一查询。
+
+### 缓存和分流边界
+
+同一配置内，出口名称和服务器列表均相同的解析器共享缓存。合并在途请求时保留 DNS 查询内容、标志和扩展选项，忽略请求 ID，返回副本时还原各自的 ID。每组最多保留 2,048 个普通地址回答，缓存时间取记录最短 TTL 与 300 秒的较小值。零 TTL、否定回答、包含附加记录的回答均不复用。重置连接或清空缓存会替换缓存状态，较早发出的查询无法写入新状态。
+
+网易云音乐的 `music.163.com` 和 `music.126.net` 及其子域名随 `cn_domain` 使用国内 DNS。电脑规则模式下另有 `cloudmusic.exe` 进程规则，业务出口按国内聚合偏好选择，进程匹配不参与 DNS 域名判断。热点工作进程只按域名和 IP 分流。电脑与热点各自维护缓存，热点还区分 `uplink`、`primary` 和 `pinned` 出口。具体开关与优先级见 [本机 HTTP API 契约](04-WebAPI契约.md#网易云音乐的直连条件)。
+
+### 离线验证国内 DNS
+
+从项目根目录运行以下 PowerShell 命令，将 `$mh` 设为已缓存依赖的固定内核源码路径。测试使用内存中的模拟响应，覆盖顺序切换、错误码、取消、合并查询、缓存 TTL 和网络重置。不会启动客户端或连接 DNS 服务，因而不能验证实际线路连通性和供应商证书。
+
+```powershell
+$env:GOPROXY = 'off'
+$env:GOSUMDB = 'off'
+$env:GOTOOLCHAIN = 'local'
+$env:GOTELEMETRY = 'off'
+$mh = 'C:\Tools\mihomo'
+$src = (Resolve-Path -LiteralPath '.\src\mihomo_dll\domestic').Path
+go test -C $mh -mod=readonly -v "$src\resolver.go" "$src\resolver_test.go"
+```
+
+## RC4 的节点测速与自动优选
+
+桌面默认测速和自动优选共用 `proxy-auto` 的订阅节点 `sub`，保留原有拨号路径。固定主网卡时从主卡拨出。聚合时新连接可以走不同的物理网卡，因此各节点的样本未必来自同一条线路。兼容请求 `delay-eth` 和 `delay-wifi` 分别使用 `sub-delay-eth` 和 `sub-delay-wifi` 的独立样本。它们不覆盖桌面列表或 `proxy-auto` 的评分。其他组、其他 URL 和热点独立节点沿用上游行为。
+
+### 测量与失败判定
+
+- 宿主向本地控制器请求 `/group/proxy-auto/delay`，整批上限 180 秒。手动和后台检测在同一个进程内合计最多同时测四个节点。手测时已开始的后台检测可完成，新后台检测暂缓。每个节点出队后最多用 5 秒完成建连、预热及三次采样。整批超时时，仍在排队的项也标为超时。
+- 计时从调用代理拨号器开始。先对 `https://www.gstatic.com/generate_204` 发一次 HTTPS HEAD，记录首次响应耗时。随后在同一连接上再发三次 HEAD。禁用跳转，拒绝重新拨号。只有 HTTP 204 有效。这个值反映经节点到测试站的响应时间，和 ICMP 往返时间、业务站点的速度均可能不同。
+- 首次请求须成功，三个后续请求中至少两个成功才有有效中位数。仅两个成功时取两者平均并向上取整。抖动是有效热样本的最大值减最小值。时间以毫秒表示，单次测量至少记 1 毫秒。传输中断会结束本次测量，缺失的样本仍计入三次计划次数。
+- 组测速响应是节点名到中位数的映射。未达标、超时或取消的节点返回 0。控制器的 `/providers/proxies` 在有结果的节点上附带 `esnQuality`。该对象属于具体节点实例，订阅替换后同名的新实例不会继承历史读数。前端读取 `sub`，失败时清除旧中位数。
+
+| 字段 | 含义 |
+| --- | --- |
+| `cold`、`median`、`jitter` | 首次响应耗时、热样本中位数和极差 |
+| `success`、`total` | 成功热样本数与计划热样本数 3，均不含预热 |
+| `at` | 采样完成的 Unix 时间戳，单位为秒 |
+| `error` | 空串或 `timeout`、`canceled`、`dns`、`dial`、`tls`、`http`、`status`、`closed`、`invalid`。不返回原始异常。部分成功也可能有错误码 |
+| `score` | 自动选优分数，越低越好。0 表示样本不足 |
+
+### 自动选择
+
+选优分数为 `median + jitter / 2 + max(0, cold - median) / 4 + 250 × (3 - success)`。除法取整数部分。优先使用 15 分钟内的有效结果。当现有节点仍有有效评分，且与最佳分数的差距不超过 50 时，继续使用当前节点。缺少新鲜有效样本时，优先保留未测或过期的候选，避免将最近失败当成低延迟。全部失败时保留当前实际节点或回退到首个实际节点，不代表连通成功。仅有策略动作时，自动选优拒绝转发。
+
+手测过程中保留现有出口，批次结束时清除自动组的短时选择缓存。已有明确选择且仍在列表中的节点优先，测速不会清除该选择，也不会切换外层 `proxy-select`。后台轮次会复用本轮启动前十秒内或启动后已得到的样本，避免因后台队列滞后而重复检测。用户取消操作只影响手动批次。
+
+### 离线复现
+
+在 Windows 项目根目录使用已安装的 Go 工具链和已缓存的模块，运行纯模拟测试。用例提供虚拟时钟、响应、取消和超时信号，不访问测试站。
+
+```powershell
+$env:GOPROXY = 'off'
+$env:GOSUMDB = 'off'
+$env:GOTOOLCHAIN = 'local'
+$env:GOTELEMETRY = 'off'
+go test -v src/mihomo_dll/quality/quality.go src/mihomo_dll/quality/quality_test.go
+```
+
+若需独立验证质量覆盖层，可继续对本地固定版本源码执行下列编译检查。将 `$mh` 改为源码路径。使用全新临时目录存放覆盖文件，保留上游源码原样。该命令不运行内核或创建网络接口。
+
+```powershell
+$mh = 'C:\Tools\mihomo'
+$stage = Join-Path $env:TEMP ('esn-quality-' + [Guid]::NewGuid().ToString('N'))
+[void][IO.Directory]::CreateDirectory($stage)
+. .\tools\overlay_quality.ps1
+$replace = @{}
+Add-EsnQualityOverlay -MihomoSrc $mh -StageDir $stage -RepoRoot (Get-Location).Path -Replace $replace
+$file = Join-Path $stage 'overlay.json'
+[IO.File]::WriteAllText($file, (@{ Replace = $replace } | ConvertTo-Json), [Text.UTF8Encoding]::new($false))
+go build -C $mh -mod=readonly -overlay $file ./adapter ./adapter/provider ./adapter/outboundgroup ./hub/route
+```
+
+## RC4 的只读连接快照
+
+`mihomo_connections` 提供当前进程内核跟踪的活动连接。每条记录含连接 ID、进程文件名、传输协议、可用的目标域名和地址、端口、开始时间、双向字节数，以及筛选过的内核路径和规则。仅保留允许的内部组或线路标识，隐藏进程完整路径、源地址、入站用户、订阅节点名称和任意规则原文。快照仍包含目标信息，请按需查看。未经过该进程内核的连接不会出现在结果中。
+
+返回值为完整 UTF-8 JSON 长度，不含结尾零字节。仅当缓冲区非空且容量大于返回长度时才写入完整 JSON 和结尾零字节。两次调用之间连接数可能变化，调用方应复核长度。内核未运行、记录超过 20,000 条、JSON 超过 8 MiB 或生成失败时返回 -1。
+
 ## 可复现构建方法
 
 ### 1. 工具链与源码准备（放在仓库外）
@@ -100,7 +198,14 @@ powershell -NoProfile -ExecutionPolicy Bypass `
 - 通过 `-ldflags` 注入 `github.com/metacubex/mihomo/constant.Version=v1.19.35` 与 UTC 构建时间。
 - 设置 `CGO_LDFLAGS="-static-libgcc -Wl,-Bstatic -lpthread -Wl,-Bdynamic"`，使 `mihomo.dll` 仅依赖 Windows 系统库（`KERNEL32.dll` + UCRT `api-ms-win-crt-*`），不依赖任何 MinGW 运行时 DLL。
 
-构建成功后保留 DLL 同目录的 `mihomo.dll.build.json`。`installer/build_installer.ps1` 会核对版本、提交和五个 SHA-256 值。它们分别对应 DLL（`sha256`）、包装源码（`wrapperSha256`）、分流计数（`routeSha256`）、防回环源码（`loopSha256`）和构建脚本（`builderSha256`）。可用 `Get-FileHash -Algorithm SHA256` 对照本次构建记录。构建时间写入 DLL，因此分次构建的二进制哈希可能不同。
+构建成功后保留 DLL 同目录的 `mihomo.dll.build.json`。`installer/build_installer.ps1` 会核对版本、提交和以下十个 SHA-256 值。可用 `Get-FileHash -Algorithm SHA256` 对照本次构建记录。构建时间写入 DLL，因此分次构建的二进制哈希可能不同。
+
+| 构建记录字段 | 校验对象 |
+| --- | --- |
+| `sha256`、`wrapperSha256`、`builderSha256` | `mihomo.dll`、`src/mihomo_dll/mihomo_dll.go`、`tools/build_mihomo_dll.ps1` |
+| `routeSha256`、`loopSha256`、`viewSha256` | 分流计数 `stats/route.go`、防回环 `loop/guard.go`、连接快照 `stats/view.go` |
+| `qualitySha256`、`qualityOverlaySha256` | 节点质量采样 `quality/quality.go` 和 `tools/overlay_quality.ps1` |
+| `dnsSha256`、`dnsOverlaySha256` | DNS 解析 `domestic/resolver.go` 和 `tools/overlay_dns.ps1` |
 
 ### 3. 构建宿主 DLL 与 GUI
 
@@ -122,7 +227,7 @@ dotnet build .\gui\ESNetauthPro.Gui\ESNetauthPro.Gui.csproj -c Release
 - **多次启停/重启与关闭清理**：
   - 上游 `executor.Shutdown()` 仅关闭 TUN 并持久化 fake-ip，不会关闭 `mixed-port`、DNS、NTP、`ExternalController` 监听，也不会重置 `listener.LastTunConf`（会导致下次启用相同 TUN 配置时被 `Equal(LastTunConf)` 跳过）。
   - `mihomo_stop()` 关闭各监听、活跃连接和提供者，停止控制器，调用 `executor.Shutdown()` 后清空解析器全局引用。控制器 TCP 端口在 1.5 秒内无法确认释放时，停止函数返回非零并保留地址与错误。再次停止或启动都会先复核该地址。仅凭 `mihomo_is_running() == 0` 无法确认清理完成，宿主必须检查停止返回值。
-  - 如果启动失败后清理也未能确认端口释放，`mihomo_start` 返回 2。宿主会保留待复核状态。离线回归用例 `TestControllerReleaseTimeout` 使用模拟探针测试端口未释放与随后恢复的情况，`TestProviderValidation` 测试离线节点校验。将包装源码和同目录的 `mihomo_dll_test.go` 一并复制到上游源码树的独立 `cmd` 子目录，在该目录运行 `go test -tags with_gvisor -run '^Test(ControllerReleaseTimeout|ProviderValidation)$'`。这两项用例无需打开端口。
+  - 如果启动失败后清理也未能确认端口释放，`mihomo_start` 返回 2。宿主会保留待复核状态。离线回归用例 `TestControllerReleaseTimeout` 使用模拟探针测试端口未释放与随后恢复的情况，`TestProviderValidation` 测试离线节点校验。包装源码依赖构建时映射的组件。在隔离副本中复现这两个测试时，需要使用主构建脚本生成的完整 `-overlay` 映射和 `with_gvisor` 标记，并将 `mihomo_dll_test.go` 与包装源码放在同一临时包下。这两项用例无需打开端口。
   - 关停与重启不再依赖 WinHTTP `PATCH /configs {"tun":{"enable":false}}` + 300ms 睡眠，由 `mihomo_stop()` 同步完成 TUN 关闭，消除瞬时 HTTP 失败导致的 `tun_closed: false` 误报并缩短关停耗时。
 - **ExternalController 危险路由屏蔽**：`mihomo_dll.go` 通过 `route.Register` 在 `:9099` 上显式屏蔽 `POST /restart`、`/restart/*`、`/upgrade`、`/upgrade/*`（统一返回 HTTP `403`），避免第三方 Clash 面板误触发导致退出或覆盖宿主进程 `ESNetauth_Pro.exe`，同时保留 `PATCH /configs` 以支持模式切换。切勿将 `:9099` 与本机随机 `secret` 暴露给不可信面板或外部网络。
 - **状态兼容性**。`/api/proxy/status` 的 `pid` 在运行中返回宿主进程 PID，停止时返回 0。`subscription_url` 为空字符串，改用 `subscription_configured` 和 `subscription_host` 展示来源。
@@ -155,6 +260,6 @@ dotnet build .\gui\ESNetauthPro.Gui\ESNetauthPro.Gui.csproj -c Release
 
 1. **DLL 体积**：`mihomo.dll` 含完整 Go 运行时 + mihomo + `with_gvisor`，体积约 60 MB（原 `mihomo.exe` 约 35-40 MB，c-shared 模式下附加了导出表与运行时静态代码）。
 2. **进程内共享内存与隔离性**：代理内核与 GUI/C 后端在同一进程地址空间运行；如果未来 mihomo 内部发生无法 `recover` 的原生崩溃（如底层 CGO/WinTun 异常），会直接影响宿主进程（此前子进程崩溃仅退出 `mihomo.exe`）。Go 层 `mihomo_start`/`mihomo_stop`/`mihomo_set_log_file` 已加 `recover()` 防护。
-3. **`wintun.dll` 放置要求**：由于使用 `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32` 加载 `mihomo.dll`，启用 TUN 模式时需将 `wintun.dll`（amd64）放置在 `mihomo.dll` / `ESNetauth_Pro.exe` 同目录或 `C:\Windows\System32`，并以管理员身份运行；若 `wintun.dll` 缺失或驱动创建失败，`mihomo_start` 会校验 `listener.GetTunConf().Enable` 并明确报错回滚，不再静默返回成功。
+3. **内嵌 Wintun**　本版固定依赖 `github.com/metacubex/sing-tun v0.4.30`。其 `internal/wintun/dll_windows_amd64.go` 通过 `go:embed` 嵌入 x64 `wintun.dll`，`dll_windows.go` 通过 `memmod.LoadLibrary` 从内存加载。发布包无需额外分发独立的 Wintun DLL，也无需复制到系统目录。启用 TUN 仍需管理员权限和允许加载驱动的系统环境。启动时若 TUN 未就绪，`mihomo_start` 会报错并尝试回滚。
 4. **`cachefile.Cache()` 单例**：mihomo 内部 `cachefile` 使用 `sync.Once` 首次打开 `HomeDir/cache.db`，同一进程切换不同 `homeDir` 时不会重新打开新的 `cache.db`；在 `ESNetauth_Pro.exe` 生产运行中 `homeDir` 始终固定，无影响。
-5. **TUN 实机验证**：离线测试使用普通非特权临时端口验证启停/重启/REST API/端口冲突/非提权 TUN 报错；开启 TUN（`wintun.dll` + 管理员权限）下的多次 `start -> stop -> start` 仍需在部署后由用户实机确认。
+5. **验证范围**　模拟测试和静态编译可检查策略、采样、接口和错误处理。它们无法确认实际驱动兼容性、真实节点延迟及多次启停后的系统路由。

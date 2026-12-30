@@ -1236,6 +1236,7 @@ bool na_web_init(na_web_t* app, na_http_server_t* server, const char* config_pat
         {"POST", "/api/proxy/system_proxy", na_proxy_api_system_proxy},
         {"POST", "/api/proxy/tun", na_proxy_api_tun},
         {"GET",  "/api/proxy/nodes", na_proxy_api_nodes},
+        {"GET",  "/api/proxy/connections", na_proxy_api_connections},
         {"POST", "/api/proxy/select", na_proxy_api_select},
         {"POST", "/api/proxy/delay", na_proxy_api_delay},
         {"POST", "/api/proxy/import", na_proxy_api_import},

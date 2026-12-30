@@ -56,7 +56,7 @@ BOOL WINAPI InternetSetOptionW(HINTERNET hInternet, DWORD dwOption, LPVOID lpBuf
 #define PROXY_RULES_LINE_MAX 1024u
 #define PROXY_RULES_MAX 4096u
 #define PROXY_SUB_UA "clash-verge/v2.2.3"
-#define PROXY_DELAY_URL "http://www.gstatic.com/generate_204"
+#define PROXY_DELAY_URL "https://www.gstatic.com/generate_204"
 #define PROXY_HEALTH_URL "https://www.gstatic.com/generate_204"
 #define PROXY_BYPASS_MAX 64u
 #define PROXY_BYPASS_ITEM_LEN 128u
@@ -161,6 +161,8 @@ typedef struct {
     mihomo_copy_last_error_fn copy_last_error;
     mihomo_last_error_fn last_error;
     mihomo_version_fn version;
+    mihomo_connections_fn connections;
+    mihomo_cancel_delay_fn cancel_delay;
 } mihomo_dll_t;
 
 static mihomo_dll_t g_mihomo = {.init_once = INIT_ONCE_STATIC_INIT};
@@ -272,6 +274,10 @@ static bool ensure_mihomo_dll(const char* dll_path, char* err, size_t errcap)
     g_mihomo.is_running = p_running.fn;
     g_mihomo.copy_last_error = p_copy_err.fn;
     g_mihomo.last_error = p_last_err.fn;
+    union { FARPROC raw; mihomo_connections_fn fn; } snapshot = { GetProcAddress(mod, "mihomo_connections") };
+    union { FARPROC raw; mihomo_cancel_delay_fn fn; } cancel = { GetProcAddress(mod, "mihomo_cancel_delay") };
+    g_mihomo.connections = snapshot.fn;
+    g_mihomo.cancel_delay = cancel.fn;
     g_mihomo.version = p_ver.fn;
     (void)InterlockedExchangePointer((PVOID volatile*)&g_mihomo.mod, mod);
     LeaveCriticalSection(&g_mihomo.lock);
@@ -1083,7 +1089,7 @@ static bool winhttp_call(struct proxy_job* job, const wchar_t* host, uint16_t po
     HINTERNET ses = WinHttpOpen(L"ESNetauth_Pro/1.0", WINHTTP_ACCESS_TYPE_NO_PROXY,
                                 WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (ses == NULL) { snprintf(err, errcap, "WinHttpOpen 失败 (%lu)", GetLastError()); return false; }
-    const int timeout = job ? (job->url[0] ? 10000 : 7500) : 1200;
+    const int timeout = job ? (job->url[0] ? 10000 : 185000) : 1200;
     (void)WinHttpSetTimeouts(ses, timeout, timeout, timeout, timeout);
     HINTERNET con = NULL, req = NULL;
     con = WinHttpConnect(ses, host, port, 0);
@@ -1332,6 +1338,7 @@ static void job_detach(struct na_proxy* p, const char* reason)
     p->job = NULL;
     if (reason) {
         InterlockedExchange(&job->cancelled, 1);
+        if (!job->url[0] && g_mihomo.cancel_delay) g_mihomo.cancel_delay();
         set_text(p->job_error, sizeof p->job_error, reason);
     }
     CloseHandle(job->thread);
@@ -1358,7 +1365,7 @@ static void job_start(struct na_proxy* p, const char* url, wchar_t* path, const 
     job->strip_prefix = strip;
     set_text(job->url, sizeof job->url, url);
     set_text(job->secret, sizeof job->secret, p->secret);
-    job->deadline = GetTickCount64() + (url ? 30000u : 10000u);
+    job->deadline = GetTickCount64() + (url ? 30000u : 190000u);
     job->refs = 2;
     if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, (LPCWSTR)&g_mihomo, &job->module)) {
         job->thread = CreateThread(NULL, 0, job_run, job, 0, NULL);
@@ -2199,7 +2206,8 @@ static void emit_hotspot_guard(abuf* b)
 }
 
 /* .cn / .中国 / .公司 / .网络 are also useful without GeoSite.dat. */
-static const char* const cn_suffixes[] = {"cn", "xn--fiqs8s", "xn--55qx5d", "xn--io0a7i"};
+static const char* const cn_suffixes[] = {"music.163.com", "music.126.net",
+                                          "cn", "xn--fiqs8s", "xn--55qx5d", "xn--io0a7i"};
 
 /* Keep DNS and routing in sync. Only suffix-match dedicated update and
  * Store delivery zones, never Microsoft sign-in, telemetry or general CDNs.
@@ -2225,7 +2233,12 @@ static const struct {
 
 static void emit_dns(abuf* b, const struct na_proxy* p, bool use_proxy, const struct geo_files* geo)
 {
-    static const char local[] = "['https://dns.alidns.com/dns-query', 'https://doh.pub/dns-query']";
+    /* The tagged domestic resolver uses one transport at a time. A name-based
+     * last attempt is bootstrapped only over a separate encrypted IP pair.
+     * Do not set a global fallback: it would also see overseas questions. */
+    static const char local[] = "['https://223.5.5.5/dns-query#esn=cn', "
+                                "'https://1.12.12.12/dns-query#esn=cn', "
+                                "'https://dns.alidns.com/dns-query#esn=cn']";
     static const char remote[] = "['https://1.1.1.1/dns-query#proxy-select', 'https://8.8.8.8/dns-query#proxy-select']";
     /* Resolve the provider's own hosts without going through that provider.
      * Enable the internal resolver for mixed-port clients too, without opening
@@ -2233,7 +2246,8 @@ static void emit_dns(abuf* b, const struct na_proxy* p, bool use_proxy, const st
     abuf_adds(b, "\ndns:\n  enable: true\n  ipv6: false\n");
     if (p->want_tun)
         abuf_adds(b, "  enhanced-mode: fake-ip\n  fake-ip-range: 198.18.0.1/16\n");
-    abuf_printf(b, "  default-nameserver: [223.5.5.5, 119.29.29.29]\n"
+    abuf_printf(b, "  default-nameserver: ['https://223.6.6.6/dns-query#esn=cn', "
+                   "'https://120.53.53.53/dns-query#esn=cn']\n"
                    "  proxy-server-nameserver: %s\n  direct-nameserver: %s\n  nameserver: %s\n",
                 local, local, use_proxy ? remote : local);
     if (!use_proxy || (!p->routing.cn_domain && !p->routing.windows_direct)) return;
@@ -2297,6 +2311,9 @@ static void emit_cn_rules(abuf* b, const struct na_proxy* p, struct geo_files* g
 {
     const char* target = p->link_aggregation && p->routing.cn_aggregate ? "dual-direct" : "DIRECT";
     if (p->routing.cn_domain) {
+        /* Covers IP-only music requests in addition to the dedicated suffixes.
+         * Keep explicit user rules ahead of this, including plain DIRECT bypass. */
+        if (p->network_proxy) abuf_printf(b, "  - PROCESS-NAME,cloudmusic.exe,%s\n", target);
         for (size_t i = 0; i < sizeof cn_suffixes / sizeof *cn_suffixes; ++i)
             abuf_printf(b, "  - DOMAIN-SUFFIX,%s,%s\n", cn_suffixes[i], target);
         if (have_rule_data(geo, "GEOSITE", "CN")) abuf_printf(b, "  - GEOSITE,CN,%s\n", target);
@@ -3925,6 +3942,37 @@ static bool node_api_ready(const struct na_proxy* p, na_http_reply_t* res)
     return true;
 }
 
+void na_proxy_api_connections(const na_http_request_in_t* req, na_http_reply_t* res, void* ctx)
+{
+    na_web_t* app = ctx;
+    if (!na_web_guard(app, req, res, false)) return;
+    /* This view belongs to the authenticated desktop host only. */
+    if (!app->api_token || !app->api_token[0]) { na_web_error(res, 403); return; }
+    if (!app->proxy || !app->proxy->api_ready) {
+        na_web_error_detail(res, 409, "代理内核未运行或尚未就绪");
+        return;
+    }
+    if (!g_mihomo.connections) {
+        na_web_error_detail(res, 503, "当前内核不支持实时连接，请使用同版本组件");
+        return;
+    }
+    int cap = 128 * 1024;
+    for (int i=0; i<3; ++i) {
+        char* json = malloc((size_t)cap);
+        if (!json) { na_web_error(res, 500); return; }
+        const int len = g_mihomo.connections(json, cap);
+        if (len > 0 && len < cap && json[len] == 0 && json[0] == '{') {
+            na_web_json(res, 200, json);
+            return;
+        }
+        free(json);
+        if (len < cap || len > 8 * 1024 * 1024) break;
+        /* Allow growth between snapshots. Never return partial JSON. */
+        cap = len < 4 * 1024 * 1024 ? len * 2 : 8 * 1024 * 1024 + 1;
+    }
+    na_web_error_detail(res, 503, "暂时无法读取完整的连接列表，请稍后刷新");
+}
+
 void na_proxy_api_nodes(const na_http_request_in_t* req, na_http_reply_t* res, void* ctx)
 {
     na_web_t* app = (na_web_t*)ctx;
@@ -4186,16 +4234,9 @@ void na_proxy_api_delay(const na_http_request_in_t* req, na_http_reply_t* res, v
         }
         set_text(gcopy, sizeof gcopy, "proxy-auto");
     } else if (main_group) {
-        const char* target = app->main_nic == NA_NIC_WIFI ? "delay-wifi" : "delay-eth";
-        if (p->routes.yaml) {
-            if (!p->routes.eth && !p->routes.wifi) target = "proxy-auto";
-            else if (!p->routes.eth) target = "delay-wifi";
-            else if (!p->routes.wifi) target = "delay-eth";
-        } else if (!p->link_aggregation) {
-            target = p->bound_type == NA_IF_TYPE_WIFI ? "delay-wifi" :
-                     p->bound_type == NA_IF_TYPE_ETHERNET ? "delay-eth" : "proxy-auto";
-        }
-        set_text(gcopy, sizeof gcopy, target);
+        /* Exercise the same provider and actual dialer policy as auto-selection.
+         * Explicit legacy delay-eth / delay-wifi requests remain supported. */
+        set_text(gcopy, sizeof gcopy, "proxy-auto");
     } else {
         set_text(gcopy, sizeof gcopy, group);
     }
@@ -4210,7 +4251,7 @@ void na_proxy_api_delay(const na_http_request_in_t* req, na_http_reply_t* res, v
     url_encode_path(&path, gcopy);
     abuf_adds(&path, "/delay?url=");
     url_encode_path(&path, PROXY_DELAY_URL);
-    abuf_adds(&path, "&timeout=5000");
+    abuf_adds(&path, (!strcmp(gcopy, "proxy-auto") || strip_prefix) ? "&expected=204&timeout=180000" : "&timeout=5000");
     if (path.failed) { free(path.data); na_web_error(res, 500); return; }
     wchar_t* wp = na_win32_wide(path.data);
     free(path.data);
