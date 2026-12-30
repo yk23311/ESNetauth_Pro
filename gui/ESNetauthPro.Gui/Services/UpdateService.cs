@@ -861,7 +861,8 @@ public static class UpdateService
         string? currentVersionOverride = null,
         CancellationToken ct = default,
         TimeSpan? perReadTimeout = null,
-        TimeSpan? totalTimeout = null)
+        TimeSpan? totalTimeout = null,
+        string? updateChannel = null)
     {
         if (string.IsNullOrWhiteSpace(manifestSource))
             throw new ArgumentException("请先填写更新源 URL 或选择本地 update.json 清单", nameof(manifestSource));
@@ -893,6 +894,9 @@ public static class UpdateService
             {
                 using var resp = await SendWithSafeRedirectsAsync(
                     client, initialUri, effectivePerRead, totalCts.Token, ct).ConfigureAwait(false);
+                if (resp.StatusCode == HttpStatusCode.NotFound && updateChannel == GuiSettings.Beta &&
+                    source == GuiSettings.DefaultBetaUpdateUrl)
+                    throw new InvalidDataException("测试版清单暂不可用，可能尚未发布。请稍后重试或手动选择正式版。");
                 resp.EnsureSuccessStatusCode();
                 source = resp.RequestMessage?.RequestUri?.AbsoluteUri ?? source;
                 if (resp.Content.Headers.ContentLength is > MaxManifestBytes)
@@ -935,6 +939,13 @@ public static class UpdateService
         }
 
         var manifest = ParseManifest(manifestJson, source);
+        // The explicit local file picker accepts either type. Channel checks
+        // must not offer an artifact from a misconfigured or swapped feed.
+        bool prerelease = !string.IsNullOrEmpty(manifest.ParsedVersion.PreRelease);
+        if (updateChannel == GuiSettings.Stable && prerelease)
+            throw new InvalidDataException("正式版更新源返回了测试版，已停止更新。请检查更新源。");
+        if (updateChannel == GuiSettings.Beta && !prerelease)
+            throw new InvalidDataException("测试版更新源返回了正式版，已停止更新。请检查更新源。");
         var cmp = manifest.ParsedVersion.CompareTo(currentSemVer);
         return new UpdateCheckResult(
             CurrentVersion: currentSemVer.ToString(),

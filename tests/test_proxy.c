@@ -513,10 +513,32 @@ static void check_aggregation(struct na_proxy* p)
     strcpy(preview->bypass.items[0], "mock?.exe");
     cfg = build_config(preview, true, new_sub, err, sizeof err);
     CHECK(cfg && strstr(cfg, "tun:\n  enable: true") && strstr(cfg, "PROCESS-NAME-WILDCARD,mock?.exe,DIRECT"));
+    CHECK(strstr(cfg, "device: ESNetauth-TUN") && strstr(cfg, "strict-route: false"));
+    CHECK(strstr(cfg, "allow-lan: false\nbind-address: 127.0.0.1\nmode: rule"));
+    CHECK(strstr(cfg, "external-controller: 127.0.0.1:9099"));
+    CHECK(strstr(cfg, "proxies: [PASS, DIRECT, na-global]"));
+    CHECK(strstr(cfg, "type: rematch\n    target-sub-rule: na-global-only"));
+    CHECK(strstr(cfg, "na-global-only:\n    - MATCH,proxy-select\n    - MATCH,REJECT\n"));
+    CHECK(strstr(cfg, "IP-CIDR,127.0.0.0/8,REJECT") && strstr(cfg, "IP-CIDR,192.168.0.0/16,REJECT"));
+    const char* guard = strstr(cfg, "SUB-RULE,(SRC-IP-CIDR,127.0.0.2/31),na-hotspot");
+    const char* mode_rule = strstr(cfg, "NETWORK,tcp,na-mode");
+    const char* hotspot_direct = strstr(cfg, "SRC-IP-CIDR,127.0.0.3/32,dual-direct");
+    CHECK(guard && hotspot_direct && mode_rule && guard < hotspot_direct && hotspot_direct < mode_rule);
+    CHECK(mode_rule < strstr(cfg, "PROCESS-NAME-WILDCARD,"));
+    CHECK(!strcmp(mode_target(preview, "global"), "na-global"));
+    CHECK(!strcmp(mode_target(preview, "direct"), "DIRECT"));
+    CHECK(!strcmp(mode_target(preview, "rule"), "PASS"));
     free(cfg);
     preview->network_proxy = false;
+    CHECK(!strcmp(mode_target(preview, "global"), "dual-direct"));
+    strcpy(preview->mode, "global");
     cfg = build_config(preview, true, NULL, err, sizeof err);
     CHECK(cfg && strstr(cfg, "MATCH,dual-direct") && !strstr(cfg, "proxy-select"));
+    CHECK(strstr(cfg, "mode: rule") && strstr(cfg, "proxies: [dual-direct, PASS, DIRECT]"));
+    free(cfg);
+    strcpy(preview->mode, "direct");
+    cfg = build_config(preview, true, NULL, err, sizeof err);
+    CHECK(cfg && strstr(cfg, "mode: rule") && strstr(cfg, "proxies: [DIRECT, PASS, dual-direct]"));
     free(cfg);
     free(preview);
     char* provider = read_generated(p->routes_path);
@@ -630,6 +652,162 @@ static void check_aggregation(struct na_proxy* p)
     app->links = NULL;
 }
 
+static void post_proxy(na_web_t* app, const char* path, const char* body, unsigned expected)
+{
+    na_http_request_in_t req = {.host = "localhost", .path = path,
+        .content_type = "application/json", .body = body, .body_len = strlen(body)};
+    na_http_reply_t res = {0};
+    if (!strcmp(path, "/api/proxy/settings")) na_proxy_api_settings(&req, &res, app);
+    else na_proxy_api_delay(&req, &res, app);
+    CHECK(res.status == expected);
+    free(res.body);
+}
+
+static void check_pin_status(struct na_proxy* p, bool pin, bool waiting)
+{
+    char* status = status_json(p);
+    CHECK(status && strstr(status, pin ? "\"pin_proxy\":true" : "\"pin_proxy\":false"));
+    CHECK(strstr(status, waiting ? "\"waiting_for_primary\":true" : "\"waiting_for_primary\":false"));
+    free(status);
+}
+
+static void check_pin_proxy(struct na_proxy* p)
+{
+    const char* settings = "/api/proxy/settings";
+    const char* delay = "/api/proxy/delay";
+    na_web_t* app = p->app;
+    post_proxy(app, settings, "{\"network_proxy\":false}", 200);
+    check_pin_status(p, false, false);
+    post_proxy(app, settings, "{\"pin_proxy\":1}", 400);
+    post_proxy(app, settings, "{\"pin_proxy\":null}", 400);
+    post_proxy(app, settings, "{\"pin_proxy\":true}", 200);
+    CHECK(!p->running && !proxy_core_needed(p));
+    settings_load(p);
+    check_pin_status(p, true, false);
+    fail_path = p->settings_path;
+    post_proxy(app, settings, "{\"pin_proxy\":false}", 500);
+    fail_path = NULL;
+    check_pin_status(p, true, false);
+
+    /* Legacy two-interface preview has no links manager. It still binds the
+     * requested card, preserves TUN and does not create per-card node sets. */
+    char err[256] = {0};
+    app->main_nic = NA_NIC_WIFI;
+    char* cfg = na_proxy_build_config_for_test(p, true, true, true, "LAN", "WLAN", new_sub, err, sizeof err);
+    CHECK(cfg && strstr(cfg, "dialer-proxy: na-primary-direct\n      interface-name: \"WLAN\""));
+    CHECK(strstr(cfg, "device: ESNetauth-TUN") && !strstr(cfg, "sub-delay-"));
+    free(cfg);
+    app->main_nic = NA_NIC_ETHERNET;
+    app->links = (struct na_links*)(uintptr_t)1;
+    links_online = 3;
+    ++generation;
+    primary_type = NA_IF_TYPE_WIFI;
+    primary_name = "无线 \"二\"\\B";
+    post_proxy(app, settings, "{\"network_proxy\":true,\"link_aggregation\":true}", 200);
+    tick_after(app, 1);
+    CHECK(p->running && p->api_ready);
+    cfg = read_generated(p->yaml_path);
+    CHECK(strstr(cfg, "name: na-primary-direct\n    type: direct\n    interface-name: \"无线 \\\"二\\\"\\\\B\""));
+    CHECK(strstr(cfg, "dialer-proxy: na-primary-direct\n      interface-name: \"无线 \\\"二\\\"\\\\B\""));
+    CHECK(count_substrings(cfg, "dialer-proxy:") == 1 && !strstr(cfg, "sub-delay-"));
+    CHECK(strstr(cfg, "exclude-type: 'rematch|dns'") && strstr(cfg, "use: [sub]\n    empty-fallback: REJECT"));
+    CHECK(count_substrings(cfg, PROXY_HEALTH_URL) == 1 && !strstr(cfg, "name: delay-"));
+    CHECK(strstr(cfg, "MATCH,dual-direct") && strstr(cfg, "strategy: round-robin"));
+    free(cfg);
+    post_proxy(app, delay, "{\"group\":\"delay-eth\"}", 400);
+    post_proxy(app, delay, "{\"group\":\"delay-wifi\"}", 400);
+    post_proxy(app, delay, "{\"group\":\"dual-direct\"}", 400);
+    CHECK(!p->job);
+    post_proxy(app, delay, "{}", 202);
+    CHECK(p->job && !p->job->strip_prefix && wcsstr(p->job->path, L"/group/proxy-auto/delay?"));
+    CHECK(WaitForSingleObject(p->job->thread, 4000) == WAIT_OBJECT_0);
+    job_poll(p);
+
+    /* Weight changes update only the provider. Same type does not mean same card. */
+    unsigned before = starts;
+    weights[0] = 30;
+    ++generation;
+    tick_after(app, 1);
+    tick_after(app, 1000);
+    CHECK(starts == before);
+    char* routes = read_generated(p->routes_path);
+    CHECK(count_substrings(routes, "\"card-0\"") == 3 && count_substrings(routes, "\"card-2\"") == 2);
+    free(routes);
+    primary_name = "Wi-Fi 7";
+    CHECK(na_proxy_on_main_nic_changed(app, err, sizeof err));
+    cfg = read_generated(p->yaml_path);
+    CHECK(strstr(cfg, "interface-name: \"Wi-Fi 7\"") && !strstr(cfg, "dialer-proxy: dual-direct"));
+    free(cfg);
+    CHECK(commit_provider(p, new_sub, "https://other.example/path", NULL, NULL, err, sizeof err));
+    cfg = read_generated(p->yaml_path);
+    CHECK(strstr(cfg, "dialer-proxy: na-primary-direct") && !strstr(cfg, "sub-delay-"));
+    free(cfg);
+
+    /* A non-aggregating primary can go offline and return without changing generation. */
+    primary_name = NULL;
+    tick_after(app, 1100);
+    tick_after(app, 1);
+    CHECK(p->running && p->api_ready);
+    check_pin_status(p, true, true);
+    cfg = read_generated(p->yaml_path);
+    CHECK(!strstr(cfg, PROXY_NODES_FILE) && !strstr(cfg, "dialer-proxy:"));
+    CHECK(strstr(cfg, "name: proxy-select\n    type: select\n    proxies: [REJECT]"));
+    CHECK(strstr(cfg, "name: proxy-auto\n    type: select\n    proxies: [REJECT]"));
+    CHECK(strstr(cfg, "MATCH,dual-direct") && strstr(cfg, "use: [na-links]"));
+    free(cfg);
+    post_proxy(app, delay, "{}", 409);
+    primary_name = "Mobile";
+    primary_type = 243;
+    tick_after(app, 1100);
+    tick_after(app, 1);
+    check_pin_status(p, true, false);
+    cfg = read_generated(p->yaml_path);
+    CHECK(strstr(cfg, "interface-name: \"Mobile\"") && strstr(cfg, "dialer-proxy: na-primary-direct"));
+    free(cfg);
+
+    /* Failed saves and failed restarts must leave both disk and core pinned. */
+    fail_path = p->settings_path;
+    post_proxy(app, settings, "{\"pin_proxy\":false}", 500);
+    fail_path = NULL;
+    check_pin_status(p, true, false);
+    CHECK(p->running);
+    cfg = read_generated(p->yaml_path);
+    CHECK(strstr(cfg, "dialer-proxy: na-primary-direct"));
+    free(cfg);
+    fail_starts = 1;
+    post_proxy(app, settings, "{\"pin_proxy\":false}", 400);
+    check_pin_status(p, true, false);
+    CHECK(p->running);
+    cfg = read_generated(p->yaml_path);
+    CHECK(strstr(cfg, "dialer-proxy: na-primary-direct"));
+    free(cfg);
+    cfg = read_generated(p->settings_path);
+    CHECK(strstr(cfg, "\"pin_proxy\":true"));
+    free(cfg);
+    post_proxy(app, settings, "{\"pin_proxy\":false}", 200);
+    cfg = read_generated(p->yaml_path);
+    CHECK(strstr(cfg, "dialer-proxy: dual-direct") && strstr(cfg, "sub-delay-eth") && !strstr(cfg, "exclude-type:"));
+    free(cfg);
+
+    /* Network-proxy-only must not start on the legacy Ethernet fallback. */
+    primary_name = NULL;
+    post_proxy(app, settings, "{\"pin_proxy\":true,\"link_aggregation\":false}", 200);
+    check_pin_status(p, true, true);
+    CHECK(!p->running);
+    primary_name = "Ethernet 3";
+    primary_type = NA_IF_TYPE_ETHERNET;
+    tick_after(app, 1100);
+    tick_after(app, 1);
+    CHECK(p->running && p->api_ready);
+    cfg = read_generated(p->yaml_path);
+    CHECK(strstr(cfg, "interface-name: \"Ethernet 3\"") && !strstr(cfg, "sub-delay-"));
+    free(cfg);
+    post_proxy(app, settings, "{\"network_proxy\":false}", 200);
+    check_pin_status(p, true, false);
+    CHECK(na_pf_file_delete(p->routes_path));
+    app->links = NULL;
+}
+
 int main(void)
 {
     char dir[128], path[160];
@@ -656,6 +834,7 @@ int main(void)
     check_recovery(p);
     check_jobs(p);
     check_aggregation(p);
+    check_pin_proxy(p);
     CHECK(na_pf_file_delete(p->sub_path));
     CHECK(na_pf_file_delete(p->nodes_path));
     CHECK(na_pf_file_delete(p->yaml_path));

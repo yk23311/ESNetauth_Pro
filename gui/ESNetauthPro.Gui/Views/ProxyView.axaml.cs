@@ -2,6 +2,7 @@ using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.Text;
 using Avalonia.Controls;
+using Avalonia.Input.Platform;
 using Avalonia.Interactivity;
 using Avalonia.Platform.Storage;
 using ESNetauthPro.Gui.Models;
@@ -31,6 +32,7 @@ public partial class ProxyView : UserControl
     private bool _lastElevated;
     private int _lastModeIndex;
     private bool _canUseProxyNodes;
+    private bool _waitingForPrimary;
     private bool _isTestingDelay;
     private bool _isSwitchingNode;
     private bool _canApplyProxy;
@@ -39,13 +41,29 @@ public partial class ProxyView : UserControl
     private string? _lastServerBypassText;
     private string _mainNic = "ethernet";
     private int _lastAutoNodeCount;
+    private string? _hotspotEndpoint;
+    private bool _syncingHotspot;
+    private GatewayState _gateway = new(false, false, false, "自动共享已关闭", "", 0, 0, 0);
+    private bool _syncingGateway;
+    private bool _confirmingGateway;
+    private bool _hostAvailable = true;
+    private bool _allowRecovery;
+    private string[] _gatewayNodes = ["自动选择"];
+    private string _gatewayNode = "";
+
+    public event Action<bool>? HotspotRequested;
+    public event Action<bool>? HotspotProxyRequested;
+    public event Action<GatewayOptions?>? GatewayRequested;
 
     public ProxyView()
     {
         InitializeComponent();
+        ComboGatewayNode.ItemsSource = _gatewayNodes;
+        ComboGatewayNode.SelectedIndex = 0;
         _isInitialized = true;
         NodesItemsControl.ItemsSource = _nodes;
         BtnTestDelay.IsEnabled = false;
+        UpdateSharingControls();
     }
 
     public void Initialize(
@@ -71,8 +89,8 @@ public partial class ProxyView : UserControl
 
     private void SelectPage(int index)
     {
-        Button[] tabs = [Tab0, Tab1, Tab2, Tab3];
-        Control[] pages = [Page0, Page1, Page2, Page3];
+        Button[] tabs = [Tab0, Tab1, Tab2, Tab3, Tab4];
+        Control[] pages = [Page0, Page1, Page2, Page3, Page4];
         for (var i = 0; i < tabs.Length; i++)
         {
             tabs[i].Classes.Set("active", i == index);
@@ -80,6 +98,266 @@ public partial class ProxyView : UserControl
         }
         PageScroll.Offset = default;
         FeedbackBanner.IsVisible = false;
+    }
+
+    private void OnSharingPanel(object? sender, RoutedEventArgs e)
+        => ShowSharingPanel(manual: sender == BtnManualSharing);
+
+    private void ShowSharingPanel(bool manual)
+    {
+        BtnAutoSharing.Classes.Set("selected", !manual);
+        BtnManualSharing.Classes.Set("selected", manual);
+        GatewayPanel.IsVisible = !manual;
+        ManualSharingPanel.IsVisible = manual;
+        PageScroll.Offset = default;
+        FeedbackBanner.IsVisible = false;
+    }
+
+    public void SetHostAvailable(bool available, bool allowRecovery)
+    {
+        _hostAvailable = available;
+        _allowRecovery = allowRecovery;
+        ProxyToolbar.IsEnabled = BtnManualSharing.IsEnabled = available;
+        UpdateSharingControls();
+    }
+
+    private void OnHotspotSettings(object? sender, RoutedEventArgs e)
+    {
+        try
+        {
+            Process.Start(new ProcessStartInfo("ms-settings:network-mobilehotspot") { UseShellExecute = true });
+        }
+        catch (Exception)
+        {
+            ShowFeedback("请在 Windows「设置」的「网络和 Internet」中打开「移动热点」。", true);
+        }
+    }
+
+    public void SetGatewayState(GatewayState state)
+    {
+        _gateway = state;
+        GatewayStatus.Text = state.Status;
+        GatewayStatus.Classes.Set("good", state.Enabled && !state.Busy);
+        GatewayStatus.Classes.Set("warning", state.Busy || (!state.Enabled && state.Pending));
+        GatewayDetail.Text = state.Detail;
+        GatewayDetail.IsVisible = !string.IsNullOrWhiteSpace(state.Detail);
+        GatewayConnections.Text = state.Enabled ? state.Connections.ToString() : "—";
+        GatewayUpload.Text = state.Enabled ? FormatBytes(state.Upload) : "—";
+        GatewayDownload.Text = state.Enabled ? FormatBytes(state.Download) : "—";
+        UpdateSharingControls();
+    }
+
+    public void SetGatewayNodes(IReadOnlyList<string> nodes)
+    {
+        // Keep the draft by name across subscription refreshes. A missing choice
+        // must never silently turn into a request for automatic selection.
+        if (_gatewayNodes.Skip(1).SequenceEqual(nodes, StringComparer.Ordinal)) return;
+        _syncingGateway = true;
+        try
+        {
+            _gatewayNodes = ["自动选择", .. nodes];
+            ComboGatewayNode.ItemsSource = _gatewayNodes;
+            ComboGatewayNode.SelectedIndex = _gatewayNode.Length == 0 ? 0 : Array.IndexOf(_gatewayNodes, _gatewayNode, 1);
+        }
+        finally { _syncingGateway = false; }
+        UpdateSharingControls();
+    }
+
+    private void OnGatewaySelectionChanged(object? sender, SelectionChangedEventArgs e)
+    {
+        if (!_isInitialized || _syncingGateway) return;
+        var index = ComboGatewayNode.SelectedIndex;
+        if (sender == ComboGatewayNode && index >= 0)
+        {
+            _gatewayNode = index == 0 ? "" : _gatewayNodes[index];
+            ToolTip.SetTip(ComboGatewayNode, _gatewayNodes[index]);
+        }
+        UpdateSharingControls();
+    }
+
+    private void OnGatewayOptionChanged(object? sender, RoutedEventArgs e)
+    {
+        if (_isInitialized) UpdateSharingControls();
+    }
+
+    private void UpdateSharingControls()
+    {
+        _syncingGateway = true;
+        try { ToggleGateway.IsChecked = _gateway.Enabled; }
+        finally { _syncingGateway = false; }
+
+        var manual = ToggleHotspot.IsChecked == true;
+        var busy = _gateway.Busy || _confirmingGateway;
+        var restore = !_gateway.Enabled && _gateway.Pending;
+        // ICS recovery runs independently of the desktop core. When it fails,
+        // expose only the existing automatic sharing panel and recovery action.
+        var recoveryOnly = !_hostAvailable && _allowRecovery && (restore || _gateway.Busy);
+        if (recoveryOnly && (!Page4.IsVisible || !GatewayPanel.IsVisible))
+        {
+            SelectPage(4);
+            ShowSharingPanel(manual: false);
+        }
+        IsEnabled = _hostAvailable || recoveryOnly;
+        var useProxy = ToggleGatewayProxy.IsChecked == true;
+        var missingNode = useProxy && ComboGatewayNode.SelectedIndex < 0;
+        var canSubmit = _hostAvailable && !busy && !manual && !restore && !missingNode;
+        ToggleGateway.IsEnabled = _gateway.Enabled ? _hostAvailable && !busy : canSubmit;
+        GatewayManualHint.IsVisible = manual;
+        BtnRestoreGateway.IsVisible = restore;
+        BtnRestoreGateway.IsEnabled = !busy;
+        BtnApplyGateway.IsVisible = _gateway.Enabled;
+        BtnApplyGateway.IsEnabled = canSubmit;
+        GatewayOptionsPanel.IsEnabled = _hostAvailable && !busy;
+        GatewayPolicyHint.Text = _gateway.Enabled
+            ? "修改后点「应用」，热点可能短暂重连。"
+            : "独立于电脑的聚合和代理开关。";
+        GatewayProxyOptions.IsEnabled = useProxy;
+        GatewayNodeWarning.IsVisible = missingNode || (useProxy && _gatewayNodes.Length == 1);
+        GatewayNodeWarningText.Text = _gatewayNodes.Length == 1
+            ? "电脑代理未加载节点时，首次启动会读取已导入的订阅并自动选点。"
+            : "原节点已不在列表中，请重新选择。";
+        GatewayUdpHint.Text = !useProxy
+            ? "开启热点网络代理后，可单独选择节点和 UDP 策略。"
+            : ComboGatewayUdp.SelectedIndex == 1
+                ? "节点不支持 UDP 时，阻止这部分流量，部分游戏或通话可能无法使用。"
+                : "节点不支持 UDP 时，允许这部分流量直连。";
+
+        var manualBlocked = _gateway.Enabled || busy || restore;
+        ToggleHotspot.IsEnabled = manual || !manualBlocked;
+        ToggleHotspotProxy.IsEnabled = !manualBlocked;
+        ManualGatewayHint.IsVisible = manualBlocked;
+        ManualGatewayHint.Text = busy ? "正在切换自动共享，请稍候。"
+            : restore ? "请先在「自动共享」中恢复原共享源。"
+            : "请先关闭「自动共享」，再开启手动代理。";
+    }
+
+    private GatewayOptions ReadGatewayOptions()
+    {
+        var proxy = ToggleGatewayProxy.IsChecked == true;
+        return new GatewayOptions(Aggregate: ToggleGatewayAggregate.IsChecked == true, UseProxy: proxy,
+            StrictUdp: proxy && ComboGatewayUdp.SelectedIndex == 1, Node: proxy ? _gatewayNode : "");
+    }
+
+    private async void OnGatewayChanged(object? sender, RoutedEventArgs e)
+    {
+        if (!_isInitialized || _syncingGateway || _appCt.IsCancellationRequested) return;
+        var enable = ToggleGateway.IsChecked == true;
+        if (enable == _gateway.Enabled || !ToggleGateway.IsEnabled)
+        {
+            UpdateSharingControls();
+            return;
+        }
+        if (!enable)
+        {
+            GatewayRequested?.Invoke(null);
+            return;
+        }
+
+        _confirmingGateway = true;
+        UpdateSharingControls();
+        bool accepted;
+        try
+        {
+            accepted = await Confirm.AskAsync(this, "允许切换 Windows 共享源？",
+                "请先在 Windows 中开启移动热点。程序会创建专用网卡及低优先级临时路由，将 Windows 连接共享（ICS）切换到该网卡。热点设备可能短暂重连。停止时将尝试恢复原共享源。\n\n" +
+                "仅接入可信设备。手机如已设置手动代理，请先关闭。电脑的代理和聚合策略保持不变。",
+                "同意切换并开启");
+        }
+        catch (Exception ex)
+        {
+            ShowFeedback($"无法确认自动共享：{ex.Message}", true);
+            return;
+        }
+        finally
+        {
+            _confirmingGateway = false;
+            UpdateSharingControls();
+        }
+        if (accepted && !_appCt.IsCancellationRequested && !_gateway.Enabled && ToggleGateway.IsEnabled)
+            GatewayRequested?.Invoke(ReadGatewayOptions());
+    }
+
+    private void OnApplyGateway(object? sender, RoutedEventArgs e)
+    {
+        if (!_appCt.IsCancellationRequested && _gateway.Enabled && BtnApplyGateway.IsEnabled)
+            GatewayRequested?.Invoke(ReadGatewayOptions());
+    }
+
+    private void OnRestoreGateway(object? sender, RoutedEventArgs e)
+    {
+        if (!_appCt.IsCancellationRequested && !_gateway.Enabled && _gateway.Pending && !_gateway.Busy)
+            GatewayRequested?.Invoke(null);
+    }
+
+    public void SetHotspotState(HotspotState state)
+    {
+        _syncingHotspot = true;
+        try
+        {
+            ToggleHotspot.IsChecked = state.Enabled;
+            ToggleHotspotProxy.IsChecked = state.UseProxy;
+        }
+        finally { _syncingHotspot = false; }
+        UpdateSharingControls();
+
+        HotspotProxyHint.Text = state.UseProxy
+            ? "跟随电脑的网络代理开关和分流模式。"
+            : "跳过代理节点，使用链路聚合。未开启聚合时走主网卡直连。";
+        var ready = state.Enabled && state.Port > 0 && !string.IsNullOrWhiteSpace(state.Address);
+        _hotspotEndpoint = ready ? $"{state.Address}:{state.Port}" : null;
+        BtnCopyHotspot.IsEnabled = ready;
+        HotspotAddress.Text = ready ? state.Address : "—";
+        HotspotPort.Text = ready ? state.Port.ToString() : "—";
+        HotspotConnections.Text = ready ? state.ClientCount.ToString() : "—";
+        HotspotStatus.Text = state.Status;
+        HotspotStatus.Classes.Set("good", ready);
+        HotspotStatus.Classes.Set("warning", state.Enabled && !ready);
+        HotspotDetail.Text = state.Detail;
+        HotspotDetail.IsVisible = !string.IsNullOrWhiteSpace(state.Detail);
+        HotspotSharedHint.IsVisible = state.TunShared;
+        HotspotTunStatus.Text = state.TunShared
+            ? "如需单独控制热点，请使用普通热点和手动代理。"
+            : state.TunEnabled ? "TUN 已开启，可继续使用手动代理。" : "TUN 模式也支持手动代理";
+    }
+
+    private void OnHotspotChanged(object? sender, RoutedEventArgs e)
+    {
+        if (!_isInitialized || _syncingHotspot || _appCt.IsCancellationRequested) return;
+        if (ToggleHotspot.IsChecked == true && !ToggleHotspot.IsEnabled)
+        {
+            _syncingHotspot = true;
+            try { ToggleHotspot.IsChecked = false; }
+            finally { _syncingHotspot = false; }
+            return;
+        }
+        HotspotRequested?.Invoke(ToggleHotspot.IsChecked == true);
+    }
+
+    private void OnHotspotProxyChanged(object? sender, RoutedEventArgs e)
+    {
+        if (!_isInitialized || _syncingHotspot || _appCt.IsCancellationRequested) return;
+        HotspotProxyRequested?.Invoke(ToggleHotspotProxy.IsChecked == true);
+    }
+
+    private void OnHotspotHelp(object? sender, RoutedEventArgs e)
+        => HotspotHelp.IsVisible = !HotspotHelp.IsVisible;
+
+    private async void OnCopyHotspot(object? sender, RoutedEventArgs e)
+    {
+        if (_hotspotEndpoint is not { } endpoint || _appCt.IsCancellationRequested) return;
+        try
+        {
+            var clipboard = TopLevel.GetTopLevel(this)?.Clipboard;
+            if (clipboard is null) throw new InvalidOperationException();
+            await clipboard.SetTextAsync(endpoint);
+            if (Page4.IsVisible && !_appCt.IsCancellationRequested)
+                ShowFeedback(endpoint == _hotspotEndpoint ? "已复制热点代理地址和端口。" : "热点代理已变化，请重新复制。", endpoint != _hotspotEndpoint);
+        }
+        catch (Exception)
+        {
+            if (Page4.IsVisible && !_appCt.IsCancellationRequested)
+                ShowFeedback("无法访问剪贴板，请手动填写地址和端口。", true);
+        }
     }
 
     private void UpdateNodesHintText()
@@ -114,6 +392,13 @@ public partial class ProxyView : UserControl
         {
             ToggleLinkAggregation.IsChecked = status.LinkAggregation;
             ToggleNetworkProxy.IsChecked = status.NetworkProxy;
+            TogglePinProxy.IsChecked = status.PinProxy;
+            PinProxyWarning.IsVisible = status.WaitingForPrimary;
+            if (_waitingForPrimary != status.WaitingForPrimary)
+            {
+                _waitingForPrimary = status.WaitingForPrimary;
+                BtnRefreshNodes.IsEnabled = !_waitingForPrimary && !_isProxyMutating;
+            }
             _canApplyProxy = status.Running && status.ApiReady;
             _lastElevated = status.Elevated;
             CheckSystemProxy.IsChecked = status.SystemProxy;
@@ -164,12 +449,12 @@ public partial class ProxyView : UserControl
         }
 
         var statusMainNic = string.Equals(status.MainNic, "wifi", StringComparison.OrdinalIgnoreCase) ? "wifi" : "ethernet";
-        _canUseProxyNodes = _canApplyProxy && status.NetworkProxy;
+        _canUseProxyNodes = _canApplyProxy && status.NetworkProxy && !_waitingForPrimary;
         HandleMainNicChanged(statusMainNic);
         if (!_canUseProxyNodes)
         {
-            ClearProxyNodes(status.Running
-                ? "网络代理未开启（当前仅启用链路聚合，无需选择代理节点）"
+            ClearProxyNodes(_waitingForPrimary ? "主网卡不可用，代理节点已暂停。"
+                : status.Running && !status.NetworkProxy ? "网络代理未开启（当前仅启用链路聚合，无需选择代理节点）"
                 : DefaultEmptyNodesHint);
         }
         else if (_nodes.Count == 0)
@@ -187,7 +472,12 @@ public partial class ProxyView : UserControl
         ApiReadyText.Classes.Set("good", status.ApiReady);
         SystemHint.Text = _canApplyProxy ? "将系统代理指向本机代理端口" : "需先开启网络代理或链路聚合";
         TunAdminHint.Text = status.Elevated ? "通过虚拟网卡转发流量" : "需要管理员权限";
-        if (!_canUseProxyNodes || _nodes.Count == 0)
+        if (_waitingForPrimary)
+        {
+            NodeTitle.Text = "代理节点已暂停";
+            NodeDetail.Text = "主网卡不可用，正在等待恢复。";
+        }
+        else if (!_canUseProxyNodes || _nodes.Count == 0)
         {
             NodeTitle.Text = status.NetworkProxy ? "等待代理节点" : "网络代理未开启";
             NodeDetail.Text = status.NetworkProxy ? "请检查订阅或导入配置" : "开启后可选择节点";
@@ -256,7 +546,9 @@ public partial class ProxyView : UserControl
         _timedOutNodes.Clear();
         _lastAutoNodeCount = 0;
         CurrentNodeBadgeText.Text = "当前：—";
-        NodesHintText.Text = "点击任意节点即可切换 proxy-select 当前出口";
+        NodesHintText.Text = _waitingForPrimary
+            ? "主网卡恢复后可继续选择节点和测速。"
+            : "点击任意节点即可切换 proxy-select 当前出口";
         EmptyNodesText.Text = emptyMessage;
         EmptyNodesText.IsVisible = true;
     }
@@ -271,6 +563,7 @@ public partial class ProxyView : UserControl
         _isProxyMutating = busy;
         ToggleLinkAggregation.IsEnabled = !busy;
         ToggleNetworkProxy.IsEnabled = !busy;
+        TogglePinProxy.IsEnabled = !busy;
         CheckSystemProxy.IsEnabled = !busy && (_canApplyProxy || CheckSystemProxy.IsChecked == true);
         CheckTun.IsEnabled = !busy && _lastElevated && (_canApplyProxy || CheckTun.IsChecked == true);
         ComboMode.IsEnabled = !busy;
@@ -280,7 +573,7 @@ public partial class ProxyView : UserControl
         BtnSaveSubscribe.IsEnabled = !busy;
         BtnRefreshSub.IsEnabled = !busy && _subscriptionConfigured;
         BtnImportClash.IsEnabled = !busy;
-        BtnRefreshNodes.IsEnabled = !busy;
+        BtnRefreshNodes.IsEnabled = !busy && !_waitingForPrimary;
         NodesItemsControl.IsEnabled = !busy && !_isSwitchingNode;
         UpdateTestDelayButtonState();
     }
@@ -504,6 +797,39 @@ public partial class ProxyView : UserControl
         {
             SetProxyMutationBusy(false);
         }
+    }
+
+    private async void OnPinProxyChanged(object? sender, RoutedEventArgs e)
+    {
+        if (!_isInitialized || _isSyncingUi || _api is null || _isProxyMutating || _appCt.IsCancellationRequested) return;
+        var enabled = TogglePinProxy.IsChecked == true;
+        SetProxyMutationBusy(true);
+        try
+        {
+            _markMutation?.Invoke();
+            ShowFeedback(string.Empty, false);
+            var updated = await _api.UpdateProxySettingsAsync(pinProxy: enabled, ct: _appCt);
+            _markMutation?.Invoke();
+            UpdateProxyStatus(updated);
+            ShowFeedback(updated.PinProxy ? "已保存，代理节点固定使用主网卡。" : "已取消代理固定主网卡。", false);
+        }
+        catch (OperationCanceledException) when (_appCt.IsCancellationRequested)
+        {
+            return;
+        }
+        catch (Exception ex)
+        {
+            _isSyncingUi = true;
+            try { TogglePinProxy.IsChecked = !enabled; }
+            finally { _isSyncingUi = false; }
+            ShowFeedback($"保存代理固定主网卡设置失败：{ex.Message}", true);
+        }
+        finally
+        {
+            SetProxyMutationBusy(false);
+        }
+        if (_refreshStatusRequested is not null && !_appCt.IsCancellationRequested)
+            await _refreshStatusRequested();
     }
 
     private async void OnSystemProxyChanged(object? sender, RoutedEventArgs e)
@@ -1004,7 +1330,7 @@ public partial class ProxyView : UserControl
 
     private async void OnRefreshNodesClick(object? sender, RoutedEventArgs e)
     {
-        if (_refreshNodesRequested is null || _isProxyMutating || _appCt.IsCancellationRequested) return;
+        if (_refreshNodesRequested is null || _isProxyMutating || _waitingForPrimary || _appCt.IsCancellationRequested) return;
         BtnRefreshNodes.IsEnabled = false;
         try
         {
@@ -1021,7 +1347,7 @@ public partial class ProxyView : UserControl
         }
         finally
         {
-            BtnRefreshNodes.IsEnabled = !_isProxyMutating;
+            BtnRefreshNodes.IsEnabled = !_isProxyMutating && !_waitingForPrimary;
         }
     }
 

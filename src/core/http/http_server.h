@@ -29,13 +29,15 @@ typedef struct {
 
 typedef void (*na_http_handler_fn)(const na_http_request_in_t* request, na_http_reply_t* reply, void* ctx);
 
-/* Port 0 requests an ephemeral loopback port. IPv6 is optional. */
+/* Port 0 or a busy IPv4 port selects an OS-assigned loopback port. IPv6 is optional. */
 na_http_server_t* na_http_server_open(uint16_t port);
 bool na_http_server_external(const na_http_server_t* server);
 uint16_t na_http_server_port(const na_http_server_t* server);
+bool na_http_server_using_fallback(const na_http_server_t* server);
 /* Reserve a new port before acknowledging a change. Commit keeps existing clients. */
 bool na_http_server_prepare_port(na_http_server_t* server, uint16_t port);
 void na_http_server_commit_port(na_http_server_t* server);
+void na_http_server_on_port_changed(na_http_server_t* server, void (*notify)(void*, uint16_t), void* ctx);
 void na_http_server_cancel_port(na_http_server_t* server);
 void na_http_server_close(na_http_server_t* server);
 /* Method, path, handler and context must stay valid while registered. */

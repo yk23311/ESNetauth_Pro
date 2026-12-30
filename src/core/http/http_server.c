@@ -39,6 +39,7 @@ struct listeners {
     na_socket_t ipv4;
     na_socket_t ipv6;
     uint16_t port;
+    uint16_t fallback_for;
     bool external;
 };
 
@@ -47,6 +48,8 @@ static const struct listeners no_listeners = {.ipv4 = NA_INVALID_SOCKET, .ipv6 =
 struct na_http_server {
     struct listeners current;
     struct listeners pending;
+    void (*port_changed)(void*, uint16_t);
+    void* port_ctx;
     bool prefer_ipv6;
     struct connection clients[HTTP_CLIENTS];
     struct route routes[HTTP_ROUTES];
@@ -79,13 +82,13 @@ static void close_client(struct connection* c)
     *c = (struct connection){.socket = NA_INVALID_SOCKET};
 }
 
-static struct listeners listen_on(uint16_t port)
+static struct listeners listen_on(uint16_t port, bool* conflict)
 {
     struct listeners listeners = no_listeners;
-    listeners.ipv4 = na_socket_listen_loopback(&port, false);
+    listeners.ipv4 = na_socket_listen_loopback(&port, false, conflict);
     if (listeners.ipv4 != NA_INVALID_SOCKET) {
         listeners.port = port;
-        listeners.ipv6 = na_socket_listen_loopback(&port, true);
+        listeners.ipv6 = na_socket_listen_loopback(&port, true, NULL);
         listeners.external = na_socket_bound_external(listeners.ipv4) ||
                              na_socket_bound_external(listeners.ipv6);
     }
@@ -109,8 +112,11 @@ na_http_server_t* na_http_server_open(uint16_t port)
     }
     s->pending = no_listeners;
     for (size_t i = 0; i < HTTP_CLIENTS; ++i) s->clients[i].socket = NA_INVALID_SOCKET;
-    s->current = listen_on(port);
-    if (s->current.ipv4 != NA_INVALID_SOCKET) return s;
+    s->current = no_listeners;
+    if (na_http_server_prepare_port(s, port)) {
+        na_http_server_commit_port(s);
+        return s;
+    }
     na_http_server_close(s);
     return NULL;
 }
@@ -125,20 +131,50 @@ uint16_t na_http_server_port(const na_http_server_t* s)
     return s->current.port;
 }
 
+bool na_http_server_using_fallback(const na_http_server_t* s)
+{
+    return s->current.fallback_for != 0;
+}
+
 bool na_http_server_prepare_port(na_http_server_t* s, uint16_t port)
 {
-    if (s->pending.ipv4 != NA_INVALID_SOCKET) return false;
-    if (port == s->current.port) return true;
-    s->pending = listen_on(port);
+    if (s->pending.port) return false;
+    if (port && port == s->current.port) {
+        /* Adopt the temporary port as the preference only after config commits. */
+        s->pending.port = port;
+        return true;
+    }
+    bool conflict = false;
+    s->pending = listen_on(port, &conflict);
+    if (conflict) {
+        /* Reapplying the same preference must not churn a working fallback. */
+        if (s->current.fallback_for == port) return true;
+        /* Bind port zero directly and keep the socket reserved until commit. */
+        s->pending = listen_on(0, NULL);
+        s->pending.fallback_for = port;
+    }
     return s->pending.ipv4 != NA_INVALID_SOCKET;
+}
+
+void na_http_server_on_port_changed(na_http_server_t* s, void (*notify)(void*, uint16_t), void* ctx)
+{
+    s->port_changed = notify;
+    s->port_ctx = ctx;
 }
 
 void na_http_server_commit_port(na_http_server_t* s)
 {
-    if (s->pending.ipv4 == NA_INVALID_SOCKET) return;
-    close_listeners(&s->current);
+    if (s->pending.ipv4 == NA_INVALID_SOCKET) {
+        if (s->pending.port) s->current.fallback_for = 0;
+        s->pending = no_listeners;
+        return;
+    }
+    struct listeners old = s->current;
     s->current = s->pending;
     s->pending = no_listeners;
+    /* Publish the new endpoint while we still own the old one. */
+    if (s->port_changed) s->port_changed(s->port_ctx, s->current.port);
+    close_listeners(&old);
 }
 
 void na_http_server_cancel_port(na_http_server_t* s)

@@ -264,6 +264,26 @@ static DWORD WINAPI serve_single_204(LPVOID param)
     return 0;
 }
 
+static void check_last_error_copy(struct host_api* api)
+{
+    const size_t full_len = api->copy_last_error(NULL, 0);
+    CHECK(full_len > 0);
+    char err_buf[600] = {0};
+    CHECK(api->copy_last_error(err_buf, sizeof(err_buf)) == full_len);
+    CHECK(strlen(err_buf) == full_len && strcmp(err_buf, api->last_error()) == 0);
+    CHECK(is_valid_utf8(err_buf));
+
+    /* Truncated copies must always stay NUL-terminated and valid UTF-8. */
+    static const size_t caps[] = {1, 2, 5, 16, 17, 32};
+    for (size_t i = 0; i < sizeof(caps) / sizeof(*caps); ++i) {
+        char small[64];
+        memset(small, 0x7F, sizeof(small));
+        CHECK(api->copy_last_error(small, caps[i]) == full_len);
+        CHECK(memchr(small, '\0', caps[i]) != NULL);
+        CHECK(is_valid_utf8(small));
+    }
+}
+
 static void test_lifecycle_restart(struct host_api* api)
 {
     wchar_t dir[MAX_PATH], cfg_path[MAX_PATH];
@@ -285,10 +305,7 @@ static void test_lifecycle_restart(struct host_api* api)
 
         /* Starting twice while running must fail cleanly without disturbing the running host. */
         CHECK(api->start(cfg_path, L"http://127.0.0.1:1/") != 0);
-        char err_copy[256] = {0};
-        CHECK(api->copy_last_error(err_copy, sizeof(err_copy)) > 0);
-        CHECK(err_copy[0] != '\0');
-        CHECK(strcmp(err_copy, api->last_error()) == 0);
+        check_last_error_copy(api);
         CHECK(api->is_running() == 1);
 
         char resp[4096];
@@ -437,12 +454,12 @@ static void test_headless_cli(struct host_api* api)
     cleanup_temp_dir(dir);
 }
 
-static void test_bind_error(struct host_api* api)
+static void test_port_fallback(struct host_api* api)
 {
     SOCKET blocker = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     CHECK(blocker != INVALID_SOCKET);
     const int exclusive = 1;
-    setsockopt(blocker, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char*)&exclusive, sizeof(exclusive));
+    CHECK(setsockopt(blocker, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char*)&exclusive, sizeof(exclusive)) == 0);
     struct sockaddr_in addr = {0};
     addr.sin_family = AF_INET;
     addr.sin_port = 0;
@@ -454,42 +471,54 @@ static void test_bind_error(struct host_api* api)
     const uint16_t occupied = ntohs(addr.sin_port);
 
     wchar_t dir[MAX_PATH], cfg_path[MAX_PATH];
-    make_temp_dir(dir, L"binderr");
+    make_temp_dir(dir, L"fallback");
     swprintf(cfg_path, MAX_PATH, L"%ls\\config.json", dir);
     char cfg[160];
-    snprintf(cfg, sizeof(cfg), "{\"web_port\":%u,\"enabled\":false,\"log_lv\":0}\n", (unsigned)occupied);
+    snprintf(cfg, sizeof(cfg), "{\"revision\":4,\"web_port\":%u,\"enabled\":false,\"log_lv\":0}\n", (unsigned)occupied);
     write_file_utf8(cfg_path, cfg);
 
-    CHECK(api->start(cfg_path, L"http://127.0.0.1:1/") != 0);
-    CHECK(api->is_running() == 0);
-    CHECK(api->port() == 0);
+    CHECK(api->start(cfg_path, L"http://127.0.0.1:1/") == 0);
+    CHECK(api->is_running() == 1 && api->copy_last_error(NULL, 0) == 0);
+    const int actual = api->port();
+    CHECK(actual > 0 && actual <= UINT16_MAX && actual != (int)occupied);
+    CHECK(get_token && strlen(get_token()) == 64);
+    char resp[4096];
+    override_token = "";
+    CHECK(http_call(actual, "GET", "/api/status/sys", NULL, resp, sizeof(resp)) == 403);
+    override_token = NULL;
+    CHECK(http_call(actual, "GET", "/api/status/sys", NULL, resp, sizeof(resp)) == 200);
+    CHECK(api->stop_timeout(5000) == 1);
+    CHECK(!api->is_running() && api->port() == 0 && !get_token()[0]);
 
-    const size_t full_len = api->copy_last_error(NULL, 0);
-    CHECK(full_len > 0);
-    char err_buf[600] = {0};
-    CHECK(api->copy_last_error(err_buf, sizeof(err_buf)) == full_len);
-    CHECK(strstr(err_buf, "WSA ") != NULL);
-    CHECK(strstr(err_buf, "web_port") != NULL);
-    CHECK(strcmp(err_buf, api->last_error()) == 0);
-    CHECK(is_valid_utf8(err_buf));
+    /* Neither the startup self-check nor the API requests may reach the existing listener. */
+    int listening = 0;
+    len = sizeof(listening);
+    CHECK(getsockopt(blocker, SOL_SOCKET, SO_ACCEPTCONN, (char*)&listening, &len) == 0 && listening);
+    fd_set pending;
+    FD_ZERO(&pending);
+    FD_SET(blocker, &pending);
+    struct timeval immediate = {0};
+    CHECK(select(0, &pending, NULL, NULL, &immediate) == 0);
+    CHECK(closesocket(blocker) == 0);
 
-    /* Truncated copies must always stay NUL-terminated and valid UTF-8. */
-    static const size_t caps[] = {1, 2, 5, 16, 17, 32};
-    for (size_t i = 0; i < sizeof(caps) / sizeof(*caps); ++i) {
-        char small[64];
-        memset(small, 0x7F, sizeof(small));
-        CHECK(api->copy_last_error(small, caps[i]) == full_len);
-        CHECK(strlen(small) < caps[i]);
-        CHECK(is_valid_utf8(small));
-    }
-
-    /* After releasing the occupied port, recovery start on the same config must succeed. */
-    closesocket(blocker);
+    /* The temporary fallback must not overwrite the configured preference. */
     CHECK(api->start(cfg_path, L"http://127.0.0.1:1/") == 0);
     CHECK(api->is_running() == 1);
     CHECK(api->port() == (int)occupied);
-    char resp[4096];
-    CHECK(http_call((int)occupied, "GET", "/api/status/sys", NULL, resp, sizeof(resp)) == 200);
+    CHECK(http_call(api->port(), "GET", "/api/status/sys", NULL, resp, sizeof(resp)) == 200);
+
+    /* Match the GUI-only port patch on a fresh profile with no credentials. */
+    const uint16_t target = pick_free_port();
+    char patch[180];
+    snprintf(patch, sizeof(patch), "{\"revision\":4,\"account_id\":\"acc-1\","
+             "\"set\":{\"web_port\":%u},\"password_action\":\"keep\"}", (unsigned)target);
+    CHECK(http_call(api->port(), "POST", "/api/v2/config", patch, resp, sizeof(resp)) == 200);
+    CHECK(api->port() == (int)occupied);
+    CHECK(http_call(api->port(), "POST", "/api/applyConfigs", "{\"apply\":true}", resp, sizeof(resp)) == 204);
+    for (int i = 0; i < 100 && api->port() == (int)occupied; ++i) Sleep(20);
+    CHECK(api->port() == (int)target);
+    CHECK(http_call(api->port(), "GET", "/api/status/sys", NULL, resp, sizeof(resp)) == 200);
+    CHECK(strstr(resp, "\"active_revision\":5") != NULL);
     api->stop();
     CHECK(api->is_running() == 0);
 
@@ -506,7 +535,7 @@ int main(int argc, char** argv)
     if (strcmp(argv[1], "lifecycle_restart") == 0) test_lifecycle_restart(&api);
     else if (strcmp(argv[1], "shutdown_no_exit") == 0) test_shutdown_no_exit(&api);
     else if (strcmp(argv[1], "headless_cli") == 0) test_headless_cli(&api);
-    else if (strcmp(argv[1], "bind_error") == 0) test_bind_error(&api);
+    else if (strcmp(argv[1], "port_fallback") == 0) test_port_fallback(&api);
     else CHECK(0);
 
     FreeLibrary(api.dll);

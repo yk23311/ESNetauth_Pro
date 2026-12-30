@@ -90,8 +90,6 @@ if ($Case -in 'dual_stack', 'ipv6_occupied') {
 
 $work = Join-Path ([IO.Path]::GetTempPath()) ('esnetauth-p5-test-' + [guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory($work)
-$stdout = Join-Path $work 'stdout.txt'
-$stderr = Join-Path $work 'stderr.txt'
 $reservation = $null
 $ipv6Reservation = $null
 $child = $null
@@ -100,7 +98,10 @@ try {
     $argsForWeb = @('--probe-url', 'http://127.0.0.1:1/')
 
     $bindConflict = 'bind[^\r\n]+WSA 100(13|48)\b'
+    $announcement = '(?m)^本地 API 服务：[ \t]+http://127\.0\.0\.1:([1-9][0-9]{0,4})/'
     for ($attempt = 1; $attempt -le 3; ++$attempt) {
+        $stdout = Join-Path $work "stdout-$attempt.txt"
+        $stderr = Join-Path $work "stderr-$attempt.txt"
         $reservation = Open-Listener $v4
         $port = $reservation.LocalEndpoint.Port
         if ($Case -eq 'ipv6_occupied') {
@@ -116,27 +117,37 @@ try {
         }
 
         [IO.File]::WriteAllText((Join-Path $work 'config.json'), ('{{"web_port":{0},"enabled":false}}' -f $port))
-        if ($Case -ne 'bind_failure') { $reservation.Stop() }
+        if ($Case -ne 'port_fallback') { $reservation.Stop() }
         $child = Start-Process -FilePath $WebExe -WorkingDirectory $work -ArgumentList $argsForWeb `
             -WindowStyle Hidden -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
-        if ($Case -eq 'bind_failure') { break }
-
-        $address = "http://127.0.0.1:$port/"
         $ready = [Diagnostics.Stopwatch]::StartNew()
         do {
             $output = Read-Output $stdout
-            if ($output.Contains($address) -or $child.HasExited) { break }
+            $endpoint = [regex]::Match($output, $announcement)
+            if ($endpoint.Success -or $child.HasExited) { break }
             Start-Sleep -Milliseconds 30
         } while ($ready.ElapsedMilliseconds -lt 5000)
 
         if ($child.HasExited) {
             $child.WaitForExit()
             $output = Read-Output $stdout
-            if ($output -notmatch $bindConflict -or $attempt -eq 3) {
+            if ($Case -eq 'port_fallback' -or $output -notmatch $bindConflict -or $attempt -eq 3) {
                 throw "Web server exited before listening: $output $([IO.File]::ReadAllText($stderr))"
             }
-        } elseif (!$output.Contains($address)) {
-            throw "Web server did not announce $address"
+        } elseif (!$endpoint.Success -or [int]$endpoint.Groups[1].Value -gt 65535) {
+            throw "Web server did not announce a valid IPv4 loopback port: $output"
+        } elseif ($Case -eq 'port_fallback') {
+            $actualPort = [int]$endpoint.Groups[1].Value
+            if ($actualPort -eq $port -or $reservation.Pending()) {
+                throw "The occupied IPv4 port $port must be left untouched"
+            }
+            # Only send the token to the listening endpoint of this exact child process.
+            $listener = Get-NetTCPConnection -State Listen -LocalAddress '127.0.0.1' -LocalPort $actualPort -OwningProcess $child.Id
+            if (!$listener -or $child.HasExited) { throw "No matching child listener on $actualPort" }
+            $port = $actualPort
+            break
+        } elseif ([int]$endpoint.Groups[1].Value -ne $port) {
+            if ($attempt -eq 3) { throw "Could not reserve the requested IPv4 port: $output" }
         } elseif ($Case -ne 'dual_stack' -or $output -notmatch "警告[^\r\n]+\[::1\][^\r\n]+$bindConflict") {
             break
         } elseif ($attempt -eq 3) {
@@ -150,40 +161,33 @@ try {
         $child = $null
         if ($ipv6Reservation) { $ipv6Reservation.Stop(); $ipv6Reservation = $null }
     }
-    if ($Case -eq 'bind_failure') {
-        if (!$child.WaitForExit(5000) -or $child.ExitCode -eq 0) { throw 'Expected a nonzero exit on an occupied IPv4 port' }
-        $output = [IO.File]::ReadAllText($stdout)
-        if ($output -notmatch 'WSA 100(13|48)[^\r\n]+：\S' -or $output -notmatch 'config\.json[^\r\n]+web_port') {
-            throw "Missing Winsock details or port change instructions: $output"
-        }
-    } else {
-        if ($Case -eq 'selfcheck') {
-            if ($output -notmatch '自检通过：GET /health 返回 200（\d+ ms）') { throw $output }
-            # Keep the short-lived argument check independent of ShellExecute and the
-            # outer test runner's console handles. The invalid option must fail in parsing.
-            $usageOut = Join-Path $work 'removed-flag-stdout.txt'
-            $usageErr = Join-Path $work 'removed-flag-stderr.txt'
-            $removedFlagProc = Start-Process -FilePath $WebExe -WorkingDirectory $work -ArgumentList @('--portal', 'unused') `
-                -WindowStyle Hidden -RedirectStandardOutput $usageOut -RedirectStandardError $usageErr -PassThru
-            try {
-                if (!$removedFlagProc.WaitForExit(5000)) { throw 'Removed --portal flag did not exit' }
-                $removedFlagProc.WaitForExit()
-                if ($removedFlagProc.ExitCode -eq 0 -or (Read-Output $usageErr) -notmatch 'Usage: ESNetauth_Pro_web') {
-                    throw 'Expected argument error when passing removed --portal flag'
-                }
-            } finally {
-                if (!$removedFlagProc.HasExited) { $removedFlagProc.Kill() }
-                $removedFlagProc.Dispose()
+    if (($Case -in 'selfcheck', 'port_fallback') -and $output -notmatch '自检通过：GET /health 返回 200（\d+ ms）') { throw $output }
+    if ($Case -eq 'selfcheck') {
+        # Keep the short-lived argument check independent of ShellExecute and the
+        # outer test runner's console handles. The invalid option must fail in parsing.
+        $usageOut = Join-Path $work 'removed-flag-stdout.txt'
+        $usageErr = Join-Path $work 'removed-flag-stderr.txt'
+        $removedFlagProc = Start-Process -FilePath $WebExe -WorkingDirectory $work -ArgumentList @('--portal', 'unused') `
+            -WindowStyle Hidden -RedirectStandardOutput $usageOut -RedirectStandardError $usageErr -PassThru
+        try {
+            if (!$removedFlagProc.WaitForExit(5000)) { throw 'Removed --portal flag did not exit' }
+            $removedFlagProc.WaitForExit()
+            if ($removedFlagProc.ExitCode -eq 0 -or (Read-Output $usageErr) -notmatch 'Usage: ESNetauth_Pro_web') {
+                throw 'Expected argument error when passing removed --portal flag'
             }
+        } finally {
+            if (!$removedFlagProc.HasExited) { $removedFlagProc.Kill() }
+            $removedFlagProc.Dispose()
         }
-        if ($Case -eq 'dual_stack') { Assert-ApiOk '[::1]' '/api/status/sys' }
-        if ($Case -eq 'ipv6_occupied' -and $output -notmatch '警告：[^\r\n]+\[::1\][^\r\n]+WSA 100(13|48)') { throw $output }
-        Assert-ApiOk '127.0.0.1' '/api/status/sys'
-        Assert-NotFound '127.0.0.1' '/'
-        Assert-NotFound '127.0.0.1' '/assets/js/app.js'
-        $output = Read-Output $stdout
-        if ($Case -eq 'dual_stack' -and !$output.Contains("http://localhost:$port/")) { throw $output }
     }
+    if ($Case -eq 'dual_stack') { Assert-ApiOk '[::1]' '/api/status/sys' }
+    if ($Case -eq 'ipv6_occupied' -and $output -notmatch '警告：[^\r\n]+\[::1\][^\r\n]+WSA 100(13|48)') { throw $output }
+    Assert-ApiOk '127.0.0.1' '/api/status/sys'
+    Assert-NotFound '127.0.0.1' '/'
+    Assert-NotFound '127.0.0.1' '/assets/js/app.js'
+    if ($Case -eq 'port_fallback' -and $reservation.Pending()) { throw 'A request reached the original listener' }
+    $output = Read-Output $stdout
+    if ($Case -eq 'dual_stack' -and !$output.Contains("http://localhost:$port/")) { throw $output }
     Write-Output "P5 $Case passed on port $port"
 } finally {
     if ($child) {

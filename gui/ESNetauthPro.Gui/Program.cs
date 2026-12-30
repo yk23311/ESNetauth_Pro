@@ -24,6 +24,12 @@ internal static class Program
     [STAThread]
     public static int Main(string[] args)
     {
+        if (args is ["--hotspot-worker", var pipeName])
+        {
+            int workerExit = HotspotWorker.RunChild(pipeName);
+            TerminateCurrentProcessImmediately(workerExit);
+            return workerExit;
+        }
         if (IsHeadlessInvocation(args))
             return RunHeadless(args);
 

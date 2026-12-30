@@ -112,7 +112,7 @@ static bool word_character(wchar_t ch)
     return GetStringTypeW(CT_CTYPE1, &ch, 1, &type) && (type & (C1_ALPHA | C1_DIGIT)) != 0;
 }
 
-static bool tunnel_name(const char* name)
+static bool excluded_uplink(const char* name)
 {
     static const wchar_t* const tokens[] = {
         L"tap", L"tun", L"wintun", L"wireguard", L"vpn", L"clash", L"mihomo"
@@ -122,7 +122,14 @@ static bool tunnel_name(const char* name)
     bool match = false;
     if (_wcslwr(wide) != NULL) {
         match = wcsstr(wide, L"tunnel") != NULL || wcsstr(wide, L"隧道") != NULL ||
-                wcsstr(wide, L"雪莲") != NULL;
+                wcsstr(wide, L"雪莲") != NULL ||
+                /* A Mobile Hotspot is a downstream, even when a driver
+                 * incorrectly sets the hardware-interface bit. */
+                wcsstr(wide, L"esnetauth-hotspot") != NULL ||
+                wcsstr(wide, L"microsoft wi-fi direct") != NULL ||
+                wcsstr(wide, L"microsoft hosted network") != NULL ||
+                wcsstr(wide, L"microsoft 托管网络") != NULL ||
+                wcsstr(wide, L"microsoft 託管網路") != NULL;
         for (size_t i = 0; !match && i < sizeof(tokens) / sizeof(*tokens); ++i) {
             const size_t len = wcslen(tokens[i]);
             for (const wchar_t* p = wcsstr(wide, tokens[i]); p != NULL; p = wcsstr(p + len, tokens[i])) {
@@ -140,7 +147,7 @@ static bool tunnel_name(const char* name)
 bool na_win32_adapter_eligible(const na_adapter_t* a)
 {
     return a && a->id[0] && a->name[0] && a->type != IF_TYPE_SOFTWARE_LOOPBACK &&
-           a->type != IF_TYPE_TUNNEL && !tunnel_name(a->name) && !tunnel_name(a->description);
+           a->type != IF_TYPE_TUNNEL && !excluded_uplink(a->name) && !excluded_uplink(a->description);
 }
 
 unsigned na_win32_adapter_rank(const na_adapter_t* a)
@@ -151,7 +158,7 @@ unsigned na_win32_adapter_rank(const na_adapter_t* a)
         strncmp(a->link.ipv4, "127.", 4) == 0 || strncmp(a->link.ipv4, "169.254.", 8) == 0 ||
         a->type == IF_TYPE_SOFTWARE_LOOPBACK || a->type == IF_TYPE_TUNNEL ||
         !a->hardware_interface || !a->connector_present ||
-        tunnel_name(a->name) || tunnel_name(a->description)) return 0;
+        excluded_uplink(a->name) || excluded_uplink(a->description)) return 0;
     unsigned rank = 1;
     if (a->type == IF_TYPE_ETHERNET_CSMACD || a->type == IF_TYPE_IEEE80211) rank += 2;
     if (a->link.gateway[0] != '\0' && strcmp(a->link.gateway, "0.0.0.0") != 0) ++rank;

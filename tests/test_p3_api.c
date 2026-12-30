@@ -784,6 +784,46 @@ static void disabled_command(struct fixture* f, struct response* r)
     post_empty(f, "/api/disconnect", "{}", r);
 }
 
+static void note_port(void* ctx, uint16_t port)
+{
+    *(uint16_t*)ctx = port;
+}
+
+static void port_only(struct fixture* f, struct response* r)
+{
+    na_http_server_t* spare = na_http_server_open(0);
+    CHECK(spare != NULL);
+    const uint16_t port = na_http_server_port(spare);
+    const uint16_t old_port = na_http_server_port(f->server);
+    uint16_t notified = 0;
+    na_http_server_on_port_changed(f->server, note_port, &notified);
+    f->app->engine.pending = NA_COMMAND_NONE;
+    f->app->engine.status = NA_ENGINE_ONLINE;
+    f->app->engine.keep_due_ms = 100000;
+    f->app->engine.state_due_ms = 100000;
+    strcpy(f->app->engine.session.ticket, TICKET);
+    f->transport.post = fake_term;
+    char patch[256];
+    snprintf(patch, sizeof(patch),
+             "{\"revision\":4,\"account_id\":\"a\",\"set\":{\"web_port\":%u},"
+             "\"account_set\":{},\"password_action\":\"keep\"}", (unsigned)port);
+    p3_post(f->server, "/api/v2/config", patch, r);
+    CHECK(r->status == 200 && f->app->saved.web_port == port);
+    na_http_server_close(spare);
+    post_empty(f, "/api/applyConfigs", "{\"apply\":true}", r);
+    CHECK(!notified && na_http_server_port(f->server) == old_port);
+    na_web_tick(f->app);
+    CHECK(notified == port && na_http_server_port(f->server) == port);
+    CHECK(f->app->active.web_port == port && f->app->active.revision == 5);
+    CHECK(!f->app->apply_pending && f->app->engine.status == NA_ENGINE_ONLINE);
+    CHECK(!strcmp(f->app->engine.session.ticket, TICKET) && f->fake.terms == 0 && !f->fake.probes);
+    p3_exchange(f->server, GET("/api/status/sys"), r);
+    na_json_t* status = json(r);
+    CHECK(number(status, "listening_web_port") == port && number(status, "preferred_web_port") == port);
+    na_json_free(status);
+    na_http_server_on_port_changed(f->server, NULL, NULL);
+}
+
 static void apply(struct fixture* f, struct response* r)
 {
     na_http_server_t* spare = na_http_server_open(0);
@@ -799,15 +839,27 @@ static void apply(struct fixture* f, struct response* r)
     CHECK(flag(pending, "restart_pending"));
     na_json_free(pending);
     const uint16_t old_port = na_http_server_port(f->server);
-    p3_post(f->server, "/api/applyConfigs", "{\"apply\":true}", r);
-    CHECK(r->status == 409 && !f->app->apply_pending);
-    CHECK(na_http_server_port(f->server) == old_port);
-    na_http_server_close(spare);
     post_empty(f, "/api/applyConfigs", "{\"apply\":true}", r);
+    CHECK(f->app->apply_pending && na_http_server_port(f->server) == old_port);
     f->fake.code = 204;
     na_web_tick(f->app);
     CHECK(f->app->active.enabled && f->app->engine.status == NA_ENGINE_OPEN);
-    CHECK(na_http_server_port(f->server) == port);
+    const uint16_t actual = na_http_server_port(f->server);
+    CHECK(actual && actual != old_port && actual != port && !na_http_server_external(f->server));
+    CHECK(na_http_server_using_fallback(f->server) && f->app->active.web_port == port);
+    p3_exchange(f->server, GET("/api/status/sys"), r);
+    pending = json(r);
+    CHECK(number(pending, "preferred_web_port") == port && number(pending, "listening_web_port") == actual);
+    CHECK(!flag(pending, "restart_pending"));
+    na_json_free(pending);
+    /* Retrying a busy preference keeps working connections on a stable endpoint. */
+    post_empty(f, "/api/applyConfigs", "{\"apply\":true}", r);
+    na_web_tick(f->app);
+    CHECK(na_http_server_port(f->server) == actual);
+    na_http_server_close(spare);
+    post_empty(f, "/api/applyConfigs", "{\"apply\":true}", r);
+    na_web_tick(f->app);
+    CHECK(na_http_server_port(f->server) == port && !na_http_server_using_fallback(f->server));
     p3_exchange(f->server, GET("/api/status/sys"), r);
     pending = json(r);
     CHECK(!flag(pending, "restart_pending"));
@@ -2453,6 +2505,13 @@ static size_t json_array_len(const na_json_t* arr)
     return n;
 }
 
+#define ROUTING_PREFIX(target) \
+    "\nrules:\n" \
+    "  - SUB-RULE,(SRC-IP-CIDR,127.0.0.2/31),na-hotspot\n" \
+    "  - SRC-IP-CIDR,127.0.0.3/32," target "\n" \
+    "  - NETWORK,tcp,na-mode\n" \
+    "  - NETWORK,udp,na-mode\n"
+
 static void proxy_bypass_processes(void)
 {
     CreateDirectoryA("p3-proxy-bp-dir", NULL);
@@ -2555,8 +2614,8 @@ static void proxy_bypass_processes(void)
     CHECK(p_ot != NULL && p_quote != NULL && p_q != NULL && p_wc != NULL);
     CHECK(p_portal != NULL && p_sub_conflict != NULL && p_sub != NULL);
     CHECK(strstr(rules_pos, "100.64.0.0/10") == NULL);
-    /* First rule right after "rules:\n" must be OneThingPcLite.exe, preceding portal & conflicting sub rule. */
-    CHECK(p_ot == rules_pos + strlen("\nrules:\n"));
+    /* Bypass is first after the internal safety and mode rules. */
+    CHECK(p_ot == rules_pos + strlen(ROUTING_PREFIX("dual-direct")));
     CHECK(p_ot < p_quote && p_quote < p_q && p_q < p_wc && p_wc < p_portal &&
           p_portal < p_sub_conflict && p_sub_conflict < p_sub);
     free(yaml);
@@ -2719,7 +2778,7 @@ static void proxy_bypass_processes(void)
     CHECK(yaml != NULL);
     CHECK(strstr(yaml, "PROCESS-NAME,OneThingPcLite.exe,DIRECT") == NULL);
     rules_pos = strstr(yaml, "\nrules:\n");
-    CHECK(rules_pos != NULL && strncmp(rules_pos + strlen("\nrules:\n"),
+    CHECK(rules_pos != NULL && strncmp(rules_pos + strlen(ROUTING_PREFIX("eth-direct")),
                                        "  - IP-CIDR,175.12.104.1/32,DIRECT,no-resolve\n", 45) == 0);
     free(yaml);
 
@@ -2995,7 +3054,7 @@ static void proxy_rules(void)
 
     char err[256] = {0};
 
-    /* 1) Missing both rules.txt and rules.default.txt: NO hardcoded rules, only portal + MATCH,
+    /* 1) Missing both rules.txt and rules.default.txt: after the shared security and mode prelude only portal + MATCH,
      *    and status exposes non-empty rules_warning (H1 + L4). */
     struct response r;
     p3_exchange(f.server, GET("/api/proxy/status"), &r);
@@ -3011,7 +3070,7 @@ static void proxy_rules(void)
     const char* rules_pos = strstr(yaml, "\nrules:\n");
     CHECK(rules_pos != NULL);
     CHECK(strcmp(rules_pos,
-                 "\nrules:\n"
+                 ROUTING_PREFIX("eth-direct")
                  "  - IP-CIDR,175.12.104.1/32,DIRECT,no-resolve\n"
                  "  - MATCH,proxy-select\n") == 0);
     free(yaml);
@@ -3022,7 +3081,7 @@ static void proxy_rules(void)
     rules_pos = strstr(yaml, "\nrules:\n");
     CHECK(rules_pos != NULL);
     CHECK(strcmp(rules_pos,
-                 "\nrules:\n"
+                 ROUTING_PREFIX("dual-direct")
                  "  - IP-CIDR,175.12.104.1/32,DIRECT,no-resolve\n"
                  "  - MATCH,dual-direct\n") == 0);
     free(yaml);
@@ -3242,7 +3301,8 @@ static void proxy_rules(void)
     rules_pos = strstr(yaml, "\nrules:\n");
     CHECK(rules_pos != NULL);
     CHECK(strstr(rules_pos, "RULE-SET") == NULL);
-    CHECK(strstr(rules_pos, "SUB-RULE") == NULL);
+    CHECK(count_substr(rules_pos, "SUB-RULE") == 1);
+    CHECK(strstr(rules_pos, "SUB-RULE,(SRC-IP-CIDR,127.0.0.2/31),na-hotspot"));
     CHECK(strstr(rules_pos, "DOMAIN-SUFIX") == NULL);
     CHECK(strstr(rules_pos, "UNKNOWN-RULE") == NULL);
     CHECK(strstr(rules_pos, "  - 'DOMAIN-REGEX,^[a-z]{1,3}\\.example\\.com$,proxy-select'\n") != NULL);
@@ -3277,7 +3337,8 @@ static void proxy_rules(void)
     rules_pos = strstr(yaml, "\nrules:\n");
     CHECK(rules_pos != NULL);
     CHECK(strstr(rules_pos, "RULE-SET") == NULL);
-    CHECK(strstr(rules_pos, "SUB-RULE") == NULL);
+    CHECK(count_substr(rules_pos, "SUB-RULE") == 1);
+    CHECK(strstr(rules_pos, "SUB-RULE,(SRC-IP-CIDR,127.0.0.2/31),na-hotspot"));
     CHECK(strstr(rules_pos, "(DOMAIN,d00.test)") != NULL);
     CHECK(strstr(rules_pos, "(DOMAIN,d29.test)),proxy-select'\n") != NULL);
     CHECK(strstr(rules_pos, "  - 'IP-CIDR,8.8.8.8/32,dual-direct,no-resolve'\n") != NULL);
@@ -3390,7 +3451,8 @@ int main(int argc, char** argv)
     }
     struct fixture f = {0};
     struct response r;
-    const char* cfg = strcmp(name, "logs") == 0 ? "{\"log_dir\":\"p3-logs\"}" :
+    const char* cfg = strcmp(name, "port_only") == 0 ? "{\"revision\":4,\"enabled\":true,\"log_lv\":0,\"selected_account_id\":\"a\",\"accounts\":[{\"id\":\"a\",\"username\":\"first\",\"password\":\"secret-a\"}]}" :
+                      strcmp(name, "logs") == 0 ? "{\"log_dir\":\"p3-logs\"}" :
                       strcmp(name, "online") == 0 ? ONLINE_FIXTURE :
                       strcmp(name, "probe_classification") == 0 ? ONLINE_FIXTURE :
                       strcmp(name, "probe_fallback") == 0 ? ONLINE_FIXTURE :
@@ -3439,6 +3501,7 @@ int main(int argc, char** argv)
     else if (strcmp(name, "config_snapshot") == 0) config_snapshot(&f, &r);
     else if (strcmp(name, "external_guard") == 0) external_guard(&f, &r);
     else if (strcmp(name, "apply") == 0) apply(&f, &r);
+    else if (strcmp(name, "port_only") == 0) port_only(&f, &r);
     else CHECK(0);
     finish(&f);
     return EXIT_SUCCESS;

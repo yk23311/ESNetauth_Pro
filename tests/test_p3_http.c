@@ -23,7 +23,29 @@ int main(int argc, char** argv)
     CHECK(na_http_server_route(server, "GET", "/empty", empty, NULL));
     struct response r;
     const char* name = argv[1];
-    if (strcmp(name, "body") == 0) {
+    if (strcmp(name, "port_commit") == 0) {
+        na_http_server_t* owner = na_http_server_open(0);
+        CHECK(owner != NULL);
+        const uint16_t busy = na_http_server_port(owner);
+        const uint16_t original = na_http_server_port(server);
+        CHECK(na_http_server_prepare_port(server, busy));
+        CHECK(!na_http_server_prepare_port(server, busy));
+        na_http_server_cancel_port(server);
+        CHECK(na_http_server_port(server) == original && !na_http_server_using_fallback(server));
+        CHECK(na_http_server_prepare_port(server, busy));
+        na_http_server_commit_port(server);
+        const uint16_t actual = na_http_server_port(server);
+        CHECK(actual && actual != busy && actual != original && na_http_server_using_fallback(server));
+        CHECK(na_http_server_prepare_port(server, actual));
+        na_http_server_cancel_port(server);
+        CHECK(na_http_server_using_fallback(server));
+        CHECK(na_http_server_prepare_port(server, actual));
+        na_http_server_commit_port(server);
+        CHECK(na_http_server_port(server) == actual && !na_http_server_using_fallback(server));
+        p3_exchange(server, "GET /empty HTTP/1.1\r\nHost: localhost\r\n\r\n", &r);
+        CHECK(r.status == 204);
+        na_http_server_close(owner);
+    } else if (strcmp(name, "body") == 0) {
         SOCKET client = p3_client(server);
         p3_send(client, "POST /echo HTTP/1.1\r\nHost: localhost\r\ncontent-len");
         na_http_server_poll(server);

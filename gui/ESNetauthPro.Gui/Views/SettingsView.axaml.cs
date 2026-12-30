@@ -68,7 +68,12 @@ public partial class SettingsView : UserControl
     private bool _isSaving;
     private bool _isSyncingEditor;
     private bool _isSyncingDesktopPrefs;
-    private string? _lastSavedUpdateUrl;
+    private string _sourceChannel = GuiSettings.Stable;
+    private string _stableDraft = GuiSettings.DefaultUpdateUrl;
+    private string _betaDraft = GuiSettings.DefaultBetaUpdateUrl;
+    private (string Channel, string Stable, string Beta)? _savedSources;
+    private bool IsBeta => _sourceChannel == GuiSettings.Beta;
+    private string DefaultSource => IsBeta ? GuiSettings.DefaultBetaUpdateUrl : GuiSettings.DefaultUpdateUrl;
     private bool _syncingLinks;
     private bool _savingLinks;
     private LinksSnapshot? _links;
@@ -191,7 +196,34 @@ public partial class SettingsView : UserControl
     public void SetHostAvailable(bool available)
     {
         _hostAvailable = available;
+        if (!available)
+        {
+            ApiEndpoint.Text = "等待核心服务";
+            ApiPortHint.Text = string.Empty;
+        }
         UpdateEditorAvailability();
+    }
+
+    private int ListeningPort(SysStatusDto sys) =>
+        sys.ListeningWebPort is >= 1 and <= 65535 ? sys.ListeningWebPort : _api?.CurrentPort ?? 0;
+
+    public void UpdateApiEndpoint(SysStatusDto sys)
+    {
+        // Status polls must not overwrite the user's preferred port draft.
+        var actual = ListeningPort(sys);
+        if (!_hostAvailable || actual == 0) return;
+        var preferred = sys.PreferredWebPort;
+        var fallback = preferred > 0 && preferred != actual;
+        ApiEndpoint.Text = $"当前地址　127.0.0.1:{actual}";
+        ApiPortHint.Classes.Set("warning", fallback);
+        ApiPortHint.Text = fallback
+            ? $"首选端口 {preferred} 不可用，已自动切换。可点「保存并应用」重试。"
+            : "首选端口被占用时自动切换到空闲端口。";
+    }
+
+    private void OnResetWebPort(object? sender, RoutedEventArgs e)
+    {
+        TxtWebPort.Text = ApiClient.DefaultPort.ToString();
     }
 
     private void UpdateEditorAvailability()
@@ -200,7 +232,7 @@ public partial class SettingsView : UserControl
         BtnReloadConfig.IsEnabled = available;
         AdapterOptions.IsEnabled = available && !_savingLinks && _links?.Pending == false;
         Adapters.IsEnabled = available;
-        ServiceEditor.IsEnabled = available && _hasLoadedConfig;
+        PortEditor.IsEnabled = ServiceEditor.IsEnabled = available && _hasLoadedConfig;
         GlobalEditor.IsEnabled = AccountsEditor.IsEnabled = BtnSaveApply.IsEnabled = available && _hasLoadedConfig;
     }
 
@@ -257,7 +289,7 @@ public partial class SettingsView : UserControl
         UnsavedBadge.IsVisible = dirty;
     }
 
-    private bool ComputeIsDirty()
+    private bool ComputeIsDirty(bool ignoreWebPort = false)
     {
         if (!_hasLoadedConfig || _loadedSnapshot is null)
             return false;
@@ -270,7 +302,7 @@ public partial class SettingsView : UserControl
         if (!string.Equals(TxtLogDir.Text ?? string.Empty, snap.LogDir, StringComparison.Ordinal)) return true;
         if (!string.Equals(TxtConnTimeout.Text ?? string.Empty, snap.ConnTimeoutText, StringComparison.Ordinal)) return true;
         if (!string.Equals(TxtOpTimeout.Text ?? string.Empty, snap.OpTimeoutText, StringComparison.Ordinal)) return true;
-        if (!string.Equals(TxtWebPort.Text ?? string.Empty, snap.WebPortText, StringComparison.Ordinal)) return true;
+        if (!ignoreWebPort && !string.Equals(TxtWebPort.Text ?? string.Empty, snap.WebPortText, StringComparison.Ordinal)) return true;
         if (!string.Equals(_selectedAccountId, snap.SelectedAccountId, StringComparison.Ordinal)) return true;
 
         if (_accounts.Count != snap.Accounts.Count)
@@ -553,11 +585,11 @@ public partial class SettingsView : UserControl
                 GuiSettings.CloseExit => 2,
                 _ => 0
             };
-            // An appearance or tray preference change must not discard a pending update URL.
-            if (!_isUpdating && TxtUpdateUrl is not null && !TxtUpdateUrl.IsFocused &&
-                (_lastSavedUpdateUrl is null || TxtUpdateUrl.Text == _lastSavedUpdateUrl))
-                TxtUpdateUrl.Text = settings.UpdateUrl;
-            _lastSavedUpdateUrl = settings.UpdateUrl;
+            // Changing the theme, tray or startup options must not discard either draft.
+            if (!_isUpdating && (_savedSources is null ||
+                (_savedSources == (_sourceChannel, _stableDraft, _betaDraft) && !TxtUpdateUrl.IsFocused &&
+                 TxtUpdateUrl.Text == (IsBeta ? _betaDraft : _stableDraft))))
+                LoadUpdateSources(settings);
         }
         finally
         {
@@ -568,6 +600,8 @@ public partial class SettingsView : UserControl
     private void SetUpdateBusy(bool busy, bool canCancel = false)
     {
         _isUpdating = busy;
+        ComboUpdateChannel.IsEnabled = !busy;
+        BtnResetUpdateUrl.IsEnabled = !busy;
         BtnSaveUpdateUrl.IsEnabled = !busy;
         BtnCheckUpdate.IsEnabled = !busy;
         BtnPickLocalUpdate.IsEnabled = !busy;
@@ -634,9 +668,56 @@ public partial class SettingsView : UserControl
         UpdateInfoSubcard.IsVisible = true;
     }
 
+    private void LoadUpdateSources(GuiSettings settings)
+    {
+        var saved = (settings.UpdateChannel, settings.UpdateUrl, settings.BetaUpdateUrl);
+        if (_savedSources != null && _savedSources != saved) InvalidateUpdateCheck();
+        _savedSources = saved;
+        (_sourceChannel, _stableDraft, _betaDraft) = saved;
+        ComboUpdateChannel.SelectedIndex = IsBeta ? 1 : 0;
+        ShowSelectedSource();
+    }
+
+    private void ShowSelectedSource()
+    {
+        TxtUpdateUrl.Text = IsBeta ? _betaDraft : _stableDraft;
+        UpdateSourceLabel.Text = IsBeta ? "测试版更新源" : "正式版更新源";
+        UpdateChannelHint.Text = IsBeta
+            ? "提前体验新功能，可能存在问题。切回正式版不会自动降级。"
+            : "只接收正式发布的版本。保存后记住通道和地址。";
+        UpdateChannelHint.Classes.Set("warning", IsBeta);
+    }
+
+    private void CaptureSourceDraft()
+    {
+        var text = TxtUpdateUrl.Text ?? string.Empty;
+        if (IsBeta) _betaDraft = text;
+        else _stableDraft = text;
+    }
+
+    private void OnUpdateChannelChanged(object? sender, SelectionChangedEventArgs e)
+    {
+        if (!_isInitialized || _isSyncingDesktopPrefs || _isUpdating || ComboUpdateChannel.SelectedIndex < 0) return;
+        var channel = ComboUpdateChannel.SelectedIndex == 1 ? GuiSettings.Beta : GuiSettings.Stable;
+        if (_sourceChannel == channel) return;
+        CaptureSourceDraft();
+        _sourceChannel = channel;
+        InvalidateUpdateCheck();
+        ShowSelectedSource();
+        SetUpdateStatus("点击「保存更新源」记住通道和两路地址。");
+    }
+
+    private void OnResetUpdateUrlClick(object? sender, RoutedEventArgs e)
+    {
+        if (_isUpdating) return;
+        InvalidateUpdateCheck();
+        TxtUpdateUrl.Text = DefaultSource;
+        SetUpdateStatus("已填入当前通道的 GitHub 默认地址，保存后生效。");
+    }
+
     private void OnUpdateSourceChanged(object? sender, TextChangedEventArgs e)
     {
-        if (!_isInitialized || _pendingUpdateManifest is null || _isUpdating) return;
+        if (!_isInitialized || _isUpdating || _checkedUpdateUrl == null) return;
         if (!string.Equals(_checkedUpdateUrl, TxtUpdateUrl.Text?.Trim(), StringComparison.Ordinal))
             InvalidateUpdateCheck();
     }
@@ -656,14 +737,15 @@ public partial class SettingsView : UserControl
             return;
 
         InvalidateUpdateCheck();
-        var rawUrl = (TxtUpdateUrl.Text ?? string.Empty).Trim();
+        CaptureSourceDraft();
         var settings = GuiSettingsService.Load();
-        settings.UpdateUrl = rawUrl;
+        settings.UpdateChannel = _sourceChannel;
+        settings.UpdateUrl = _stableDraft;
+        settings.BetaUpdateUrl = _betaDraft;
         if (GuiSettingsService.Save(settings, out var err))
         {
-            _lastSavedUpdateUrl = settings.UpdateUrl;
-            TxtUpdateUrl.Text = settings.UpdateUrl;
-            SetUpdateStatus(rawUrl.Length == 0 ? "已恢复 GitHub 默认更新源" : "更新源 URL 已保存", isSuccess: true);
+            LoadUpdateSources(settings);
+            SetUpdateStatus(IsBeta ? "已选择测试版，更新源已保存。" : "已选择正式版，更新源已保存。", isSuccess: true);
         }
         else
         {
@@ -679,11 +761,11 @@ public partial class SettingsView : UserControl
         var source = (TxtUpdateUrl.Text ?? string.Empty).Trim();
         if (string.IsNullOrWhiteSpace(source))
         {
-            source = GuiSettingsService.Load().UpdateUrl;
+            source = DefaultSource;
             TxtUpdateUrl.Text = source;
         }
 
-        await RunCheckUpdateAsync(source);
+        await RunCheckUpdateAsync(source, _sourceChannel);
     }
 
     private async void OnPickLocalUpdateClick(object? sender, RoutedEventArgs e)
@@ -736,7 +818,7 @@ public partial class SettingsView : UserControl
         }
     }
 
-    private async Task RunCheckUpdateAsync(string manifestSource)
+    private async Task RunCheckUpdateAsync(string manifestSource, string? channel = null)
     {
         _pendingUpdateManifest = null;
         _checkedUpdateUrl = TxtUpdateUrl.Text?.Trim();
@@ -748,7 +830,7 @@ public partial class SettingsView : UserControl
 
         try
         {
-            var result = await UpdateService.CheckForUpdateAsync(manifestSource, ct: opCts.Token);
+            var result = await UpdateService.CheckForUpdateAsync(manifestSource, ct: opCts.Token, updateChannel: channel);
             if (_appCt.IsCancellationRequested)
                 return;
 
@@ -810,6 +892,7 @@ public partial class SettingsView : UserControl
 
         var manifest = _pendingUpdateManifest;
         if (!await Confirm.AskAsync(this, "安装更新", $"将停止代理并注销各网卡会话，更新至 v{manifest.Version} 后重启程序。", "继续更新")) return;
+        if (!ReferenceEquals(manifest, _pendingUpdateManifest) || _isUpdating || _appCt.IsCancellationRequested) return;
         var destDir = AppContext.BaseDirectory;
         if (string.IsNullOrWhiteSpace(destDir) || !Directory.Exists(destDir))
         {
@@ -1189,22 +1272,15 @@ public partial class SettingsView : UserControl
         return true;
     }
 
-    private bool TryBuildSaveRequest(
+    private bool TryBuildFullSaveRequest(
+        int webPort,
         out ConfigV2SaveRequestDto request,
-        out int webPort,
         out List<string> literalKeepPasswordIds,
         out string errorMessage)
     {
         request = new ConfigV2SaveRequestDto();
-        webPort = ApiClient.DefaultPort;
         literalKeepPasswordIds = new List<string>();
         errorMessage = string.Empty;
-
-        if (!_hasLoadedConfig)
-        {
-            errorMessage = "尚未成功加载配置，请先点击“重新加载”";
-            return false;
-        }
 
         if (!int.TryParse(TxtConnTimeout.Text?.Trim(), out var connTimeout) || connTimeout is < 1 or > 120)
         {
@@ -1215,12 +1291,6 @@ public partial class SettingsView : UserControl
         if (!int.TryParse(TxtOpTimeout.Text?.Trim(), out var opTimeout) || opTimeout is < 1 or > 300)
         {
             errorMessage = "认证操作超时 (op_timeout) 必须为 1–300 之间的整数";
-            return false;
-        }
-
-        if (!int.TryParse(TxtWebPort.Text?.Trim(), out webPort) || webPort is < 1 or > 65535)
-        {
-            errorMessage = "本地 API 端口 (web_port) 必须为 1–65535 之间的整数";
             return false;
         }
 
@@ -1349,17 +1419,32 @@ public partial class SettingsView : UserControl
         if (!_hostAvailable || _api is null || _isSaving || _isRefreshing || _appCt.IsCancellationRequested)
             return;
 
-        if (!TryBuildSaveRequest(out var request, out var targetPort, out var literalKeepPasswordIds, out var validationError))
+        if (!_hasLoadedConfig || _loadedSnapshot is null)
+        {
+            ShowFeedback("尚未成功加载配置，请先点击「重新加载」。", true);
+            return;
+        }
+        if (!int.TryParse(TxtWebPort.Text?.Trim(), System.Globalization.NumberStyles.None,
+                System.Globalization.CultureInfo.InvariantCulture, out var targetPort) || targetPort is < 1 or > 65535)
+        {
+            ShowFeedback("本地 API 首选端口必须为 1–65535 之间的整数。", true);
+            return;
+        }
+
+        // A port-only edit or retry must not normalize and resubmit account fields.
+        var portChanged = targetPort != _api.CurrentPort || TxtWebPort.Text != _loadedSnapshot.WebPortText;
+        var portOnly = portChanged && !ComputeIsDirty(ignoreWebPort: true);
+        ConfigV2SaveRequestDto? request = null;
+        List<string> literalKeepPasswordIds = [];
+        if (!portOnly && !TryBuildFullSaveRequest(targetPort, out request, out literalKeepPasswordIds, out var validationError))
         {
             ShowFeedback(validationError, true);
             return;
         }
 
-        if ((_loadedSnapshot?.Enabled == true && !request.Config.Enabled || _accounts.Any(x => x.ClearPassword)) &&
+        if (request is not null && (_loadedSnapshot.Enabled && !request.Config.Enabled || _accounts.Any(x => x.ClearPassword)) &&
             !await Confirm.AskAsync(this, "应用认证设置", "保存后将按当前设置停用认证或清除所选账号的密码，相关线路可能断开。", "保存并应用")) return;
-        var oldPort = _api.CurrentPort;
-        var portChanged = targetPort != oldPort;
-        var effectiveOpTimeout = Math.Max(_loadedOpTimeout, request.Config.OpTimeout);
+        var effectiveOpTimeout = Math.Max(_loadedOpTimeout, request?.Config.OpTimeout ?? _loadedOpTimeout);
 
         _isSaving = true;
         UpdateEditorAvailability();
@@ -1372,10 +1457,12 @@ public partial class SettingsView : UserControl
             ShowFeedback(string.Empty, false);
             _markUserMutation?.Invoke();
 
-            // Step 1: POST /api/v2/config (full config request)
+            // Step 1: POST /api/v2/config
             try
             {
-                savedResp = await _api.SaveConfigV2Async(request, _appCt);
+                savedResp = request is null
+                    ? await _api.PatchWebPortAsync(_revision, _selectedAccountId, targetPort, _appCt)
+                    : await _api.SaveConfigV2Async(request, _appCt);
             }
             catch (ApiException ex) when (ex.StatusCode == 409)
             {
@@ -1445,15 +1532,17 @@ public partial class SettingsView : UserControl
             // All probes use its current port and token, including while disconnect is running.
             BtnSaveApply.Content = portChanged ? "切换端口…" : "确认应用中…";
             var deadline = DateTimeOffset.UtcNow.AddSeconds(Math.Clamp(effectiveOpTimeout * 2 + 5, 10, 610));
-            var confirmed = false;
+            var actualPort = 0;
             while (DateTimeOffset.UtcNow < deadline)
             {
                 try
                 {
                     var sys = await _api.GetSysStatusAsync(TimeSpan.FromSeconds(3), _appCt);
-                    if (sys.ActiveRevision == savedResp.Revision && !sys.RestartPending && _api.CurrentPort == targetPort)
+                    if (sys.ActiveRevision == savedResp.Revision && !sys.RestartPending && !sys.ApplyPending &&
+                        (sys.PreferredWebPort == 0 || sys.PreferredWebPort == targetPort))
                     {
-                        confirmed = true;
+                        actualPort = ListeningPort(sys);
+                        UpdateApiEndpoint(sys);
                         break;
                     }
                     if (sys.ActiveRevision > savedResp.Revision || !sys.ApplyPending)
@@ -1466,9 +1555,12 @@ public partial class SettingsView : UserControl
                 await Task.Delay(300, _appCt);
             }
             TryApplyConfigToUi(savedResp);
-            ShowFeedback(confirmed
-                ? $"配置已保存并应用（修订号 #{savedResp.Revision}，端口 {targetPort}）"
-                : $"配置已保存（修订号 #{savedResp.Revision}），尚未确认生效。请检查会话注销结果和日志。", !confirmed);
+            if (actualPort == 0)
+                ShowFeedback($"配置已保存（修订号 #{savedResp.Revision}），尚未确认生效。请检查核心服务状态和日志。", true);
+            else if (actualPort != targetPort)
+                ShowFeedback($"配置已应用。首选端口 {targetPort} 不可用，已自动切换至 127.0.0.1:{actualPort}。", false);
+            else
+                ShowFeedback($"配置已保存并应用（修订号 #{savedResp.Revision}，端口 {actualPort}）", false);
 
             _markUserMutation?.Invoke();
             if (_refreshStatusRequested is not null)

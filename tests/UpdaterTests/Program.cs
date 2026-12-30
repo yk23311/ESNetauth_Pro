@@ -715,6 +715,53 @@ await RunTest("github_release_manifest_after_asset_redirects", async () =>
         "absolute ZIP address must survive the final CDN redirect");
 });
 
+await RunTest("separate_release_channels_and_prerelease_order", async () =>
+{
+    var old = JsonSerializer.Deserialize<GuiSettings>("""{"update_url":"https://legacy.example/update.json"}""")!;
+    Assert(old.UpdateChannel=="stable" && old.UpdateUrl=="https://legacy.example/update.json", "migrate existing source");
+    Assert(old.BetaUpdateUrl=="https://raw.githubusercontent.com/yk23311/ESNetauth_Pro/beta/updates/beta.json", "independent test default");
+    old.BetaUpdateUrl=" https://beta.example/channel.json ";
+    old.UpdateChannel="beta";
+    var copy=JsonSerializer.Deserialize<GuiSettings>(JsonSerializer.Serialize(GuiSettingsService.Normalize(old)))!;
+    Assert(copy.UpdateChannel=="beta" && copy.UpdateUrl==old.UpdateUrl && copy.BetaUpdateUrl=="https://beta.example/channel.json","save both channels");
+    copy.BetaUpdateUrl="  ";
+    Assert(copy.BetaUpdateUrl==GuiSettings.DefaultBetaUpdateUrl && copy.UpdateUrl==old.UpdateUrl,"reset beta only");
+    var bad=JsonSerializer.Deserialize<GuiSettings>("""{"update_channel":"unknown","update_url":null,"beta_update_url":null}""")!;
+    Assert(bad.UpdateChannel=="stable" && bad.UpdateUrl==GuiSettings.DefaultUpdateUrl &&
+        bad.BetaUpdateUrl==GuiSettings.DefaultBetaUpdateUrl, "safe fallback");
+
+    var seen=new List<string>();
+    var beta="3.1.0-rc1";
+    var stable="3.1.0";
+    bool missing=false;
+    using var client=new HttpClient(new StubRedirectHandler(req=>
+    {
+        string url=req.RequestUri!.AbsoluteUri;
+        seen.Add(url);
+        if(missing) return new HttpResponseMessage(HttpStatusCode.NotFound);
+        var version=url==GuiSettings.DefaultBetaUpdateUrl ? beta : stable;
+        return new HttpResponseMessage(HttpStatusCode.OK){RequestMessage=req, Content=new StringContent(JsonSerializer.Serialize(new {
+            version, url=$"https://github.com/yk23311/ESNetauth_Pro/releases/download/v{version}/ESNetauth_Pro-v{version}-win-x64.zip",
+            sha256=new string('a',64)
+        }))};
+    }));
+    Task<UpdateCheckResult> Check(string channel, string current) =>
+        UpdateService.CheckForUpdateAsync(channel=="beta"?GuiSettings.DefaultBetaUpdateUrl:GuiSettings.DefaultUpdateUrl,
+            client,current,updateChannel:channel);
+    var rc=await Check("beta","3.0.2");
+    Assert(rc.UpdateAvailable && rc.Manifest.Version=="3.1.0-rc1" &&
+        rc.Manifest.ResolvedPackageSource.EndsWith("/v3.1.0-rc1/ESNetauth_Pro-v3.1.0-rc1-win-x64.zip"),"rc asset");
+    Assert(!(await Check("beta","3.1.0")).UpdateAvailable,"no downgrade");
+    Assert((await Check("stable","3.1.0-rc1")).UpdateAvailable,"same-version release supersedes rc");
+    Assert(seen.SequenceEqual([GuiSettings.DefaultBetaUpdateUrl,GuiSettings.DefaultBetaUpdateUrl,GuiSettings.DefaultUpdateUrl]),"no cross-channel lookup");
+    (stable,beta)=(beta,stable);
+    await AssertThrowsAsync<InvalidDataException>(()=>Check("stable","3.0.2"),"stable rejects RC");
+    await AssertThrowsAsync<InvalidDataException>(()=>Check("beta","3.0.2"),"beta rejects stable");
+    missing=true;
+    await AssertThrowsAsync<InvalidDataException>(()=>Check("beta","3.0.2"),"missing beta manifest");
+    Assert(seen.Count==6 && seen.Last()==GuiSettings.DefaultBetaUpdateUrl,"no fallback request on 404");
+});
+
 await RunTest("redirect_manifest_base_and_credentials", async () =>
 {
     var calls = 0;

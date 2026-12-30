@@ -11,7 +11,7 @@
 static void adapter_rank(void)
 {
     na_adapter_t adapter = {
-        .name = "Ethernet", .description = "USB network", .type = IF_TYPE_ETHERNET_CSMACD, .up = true,
+        .id = "m1", .name = "Ethernet", .description = "USB network", .type = IF_TYPE_ETHERNET_CSMACD, .up = true,
         .hardware_interface = true, .connector_present = true,
         .link = {.ipv4 = "192.0.2.10", .gateway = "192.0.2.1", .mac = "001122334455", .interface_index = 1}
     };
@@ -25,10 +25,13 @@ static void adapter_rank(void)
 
     static const char* const rejected[] = {
         "Meta Tunnel", "VPN", "WinTun", "tap-Windows", "校园隧道",
-        "Proxy TUN Adapter", "WireGuard adapter", "雪莲", "雪莲虚拟网卡", "我的雪莲网卡", "Clash", "mihomo-tun"
+        "Proxy TUN Adapter", "WireGuard adapter", "雪莲", "雪莲虚拟网卡", "我的雪莲网卡", "Clash", "mihomo-tun",
+        "ESNetauth-TUN", "ESNetauth-Hotspot", "Microsoft Wi-Fi Direct Virtual Adapter #2", "Microsoft Wi-Fi Direct 虚拟适配器",
+        "Microsoft Hosted Network Virtual Adapter", "Microsoft 托管网络虚拟适配器", "Microsoft 託管網路虛擬介面卡"
     };
     for (size_t i = 0; i < sizeof(rejected) / sizeof(*rejected); ++i) {
         strcpy(adapter.description, rejected[i]);
+        CHECK(!na_win32_adapter_eligible(&adapter));
         CHECK(na_win32_adapter_rank(&adapter) == 0);
         strcpy(adapter.name, rejected[i]);
         strcpy(adapter.description, "USB network");
@@ -37,7 +40,7 @@ static void adapter_rank(void)
     }
     strcpy(adapter.name, "Tapo span");
     strcpy(adapter.description, "VPNless");
-    CHECK(na_win32_adapter_rank(&adapter) > 0);
+    CHECK(na_win32_adapter_eligible(&adapter) && na_win32_adapter_rank(&adapter) > 0);
     adapter.hardware_interface = false;
     CHECK(na_win32_adapter_rank(&adapter) == 0);
     adapter.hardware_interface = true;

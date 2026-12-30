@@ -11,7 +11,8 @@ typedef uintptr_t na_socket_t;
 
 bool na_socket_start(void);
 void na_socket_stop(void);
-na_socket_t na_socket_listen_loopback(uint16_t* port, bool ipv6);
+/* Optional conflict flag distinguishes an unavailable preferred port from fatal I/O errors. */
+na_socket_t na_socket_listen_loopback(uint16_t* port, bool ipv6, bool* conflict);
 /* True only if getsockname confirms a non-loopback IPv4 or IPv6 bind. */
 bool na_socket_bound_external(na_socket_t listener);
 na_socket_t na_socket_accept(na_socket_t listener);

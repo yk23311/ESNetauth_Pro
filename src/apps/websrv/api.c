@@ -824,6 +824,8 @@ static void status_sys(const na_http_request_in_t* req, na_http_reply_t* res, vo
     na_json_write(&w, ",\"apply_pending\":%s", boolean(app->apply_pending));
     na_json_write(&w, ",\"ip_changed\":%s", boolean(e->ip_changed));
     na_json_write(&w, ",\"active_revision\":%" PRId32, cfg->revision);
+    na_json_write(&w, ",\"preferred_web_port\":%u,\"listening_web_port\":%u",
+                  (unsigned)cfg->web_port, (unsigned)na_http_server_port(app->server));
     na_json_write(&w, ",\"program_enabled\":%s,\"configured\":%s,\"config_corrupt\":%s,"
                   "\"restart_pending\":%s,\"account_count\":%zu,\"thread_count\":%zu,\"portal_live\":",
                   boolean(cfg->enabled), boolean(na_config_has_credentials(cfg)), boolean(app->config_corrupt),
@@ -921,8 +923,9 @@ static void apply_config(const na_http_request_in_t* req, na_http_reply_t* res, 
     else if (app->apply_pending || app->force_logout_pending || app->session_reinit_pending ||
              app->shutdown_state != NA_SHUTDOWN_NONE || app->engine.pending != NA_COMMAND_NONE) na_web_error(res, 409);
     else if (!na_web_reload_saved(app)) na_web_error(res, 422);
-    else if (app->saved.web_port != app->active.web_port &&
-             !na_http_server_prepare_port(app->server, app->saved.web_port)) na_web_error(res, 409);
+    else if ((app->saved.web_port != app->active.web_port || na_http_server_using_fallback(app->server)) &&
+             !na_http_server_prepare_port(app->server, app->saved.web_port))
+        na_web_error_detail(res, 409, "无法分配本地 API 端口，仍使用原监听地址");
     else {
         app->staged = app->saved;
         app->apply_pending = true;
@@ -1039,6 +1042,13 @@ void na_web_log(void* ctx, na_log_level_t level, const char* message)
 static void report_applied_config(na_web_t* app)
 {
     const struct na_config* cfg = &app->active;
+    const uint16_t actual = na_http_server_port(app->server);
+    if (actual != cfg->web_port && na_http_server_using_fallback(app->server)) {
+        char line[160];
+        snprintf(line, sizeof(line), "本地 API 首选端口 %u 已被占用或保留，已自动切换至 127.0.0.1:%u",
+                 (unsigned)cfg->web_port, (unsigned)actual);
+        na_web_log(app, NA_LOG_WARN, line);
+    }
     const char* message = "配置已应用";
     if (!cfg->enabled) {
         message = na_config_has_credentials(cfg) ? "配置已应用，认证已停用"
@@ -1257,8 +1267,41 @@ static bool portals_changed(const struct na_config* a,const struct na_config* b)
     return false;
 }
 
+/* Compare the persisted fields except revision and port. The public projection
+   deliberately omits secrets, and comparing struct padding is unreliable. */
+static bool only_port_changed(const na_web_t* app)
+{
+    const struct na_config* a = &app->active;
+    const struct na_config* b = &app->staged;
+    if (a->web_port == b->web_port && !na_http_server_using_fallback(app->server)) return false;
+    if (a->enabled != b->enabled || a->auto_auth != b->auto_auth ||
+        a->web_external_acc != b->web_external_acc || a->conn_timeout != b->conn_timeout ||
+        a->op_timeout != b->op_timeout || a->log_lv != b->log_lv || strcmp(a->log_dir, b->log_dir) ||
+        strcmp(a->client_id, b->client_id) || strcmp(a->selected_account_id, b->selected_account_id) ||
+        a->account_count != b->account_count) return false;
+    for (size_t i = 0; i < a->account_count; ++i) {
+        const struct na_account* old = &a->accounts[i];
+        const struct na_account* next = &b->accounts[i];
+        if (strcmp(old->id, next->id) || strcmp(old->username, next->username) ||
+            strcmp(old->password, next->password) || strcmp(old->province, next->province) ||
+            strcmp(old->portal, next->portal) || old->portal_port != next->portal_port ||
+            strcmp(old->mscgip, next->mscgip)) return false;
+    }
+    return true;
+}
+
 static void apply_pending(na_web_t* app)
 {
+    if (only_port_changed(app)) {
+        /* Do not tear down an authenticated session for a local listener change. */
+        na_http_server_commit_port(app->server);
+        app->active.web_port = app->staged.web_port;
+        app->active.revision = app->staged.revision;
+        app->apply_pending = false;
+        na_links_finish_save(app);
+        report_applied_config(app);
+        return;
+    }
     if (app->links) {
         if (!na_links_apply(app)) {
             if (na_links_busy(app)) return;

@@ -24,7 +24,29 @@ public sealed class GuiSettings
     public bool StartMinimizedToTray { get; set; }
 
     public const string DefaultUpdateUrl = "https://github.com/yk23311/ESNetauth_Pro/releases/latest/download/update.json";
+    public const string DefaultBetaUpdateUrl = "https://raw.githubusercontent.com/yk23311/ESNetauth_Pro/beta/updates/beta.json";
+    public const string Stable = "stable";
+    public const string Beta = "beta";
     private string _updateUrl = DefaultUpdateUrl;
+    private string _betaUpdateUrl = DefaultBetaUpdateUrl;
+    private string _updateChannel = Stable;
+
+    [JsonPropertyName("update_channel")]
+    public string UpdateChannel
+    {
+        get => _updateChannel;
+        set => _updateChannel = string.Equals(value?.Trim(), Beta, StringComparison.OrdinalIgnoreCase) ? Beta : Stable;
+    }
+
+    [JsonPropertyName("beta_update_url")]
+    public string BetaUpdateUrl
+    {
+        get => _betaUpdateUrl;
+        set => _betaUpdateUrl = string.IsNullOrWhiteSpace(value) ? DefaultBetaUpdateUrl : value.Trim();
+    }
+
+    // Keep update_url bound to the stable channel even when beta is selected.
+    // This also lets an older client read its original preference.
 
     [JsonPropertyName("update_url")]
     public string UpdateUrl
@@ -107,7 +129,9 @@ public static class GuiSettingsService
             DarkMode = settings.DarkMode,
             CloseBehavior = GuiSettings.NormalizeCloseBehavior(settings.CloseBehavior),
             StartMinimizedToTray = settings.StartMinimizedToTray,
-            UpdateUrl = settings.UpdateUrl
+            UpdateChannel = settings.UpdateChannel,
+            UpdateUrl = settings.UpdateUrl,
+            BetaUpdateUrl = settings.BetaUpdateUrl
         };
 
     public static bool Save(GuiSettings settings, out string? error)

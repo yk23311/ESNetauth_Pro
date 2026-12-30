@@ -1,4 +1,4 @@
-# 本机 HTTP API 契约 · Windows 3.0.2
+# 本机 HTTP API 契约 · Windows 3.1.0
 
 桌面 GUI 客户端调用以下 `/api/*` 接口（旧版 `portal/` WebUI 已移除）。
 
@@ -104,7 +104,7 @@ Windows 保存账号密码时使用当前用户的 DPAPI，首次加载旧配置
 
 ## POST /api/applyConfigs
 
-发送 `{"apply":true}`。204 表示已接受应用请求，应用操作由后续服务循环执行。请求体缺少 `apply: true` 时返回 400，已有操作排队或新端口无法绑定时返回 409，磁盘配置无效时返回 422。端口更改生效后使用宿主报告的新地址访问。保存时若网卡仍占用要改名、删除或替换的账号，返回 409，请先断开对应认证或调整分配。修改密码后只重建引用该账号的会话。旧会话注销未确认时保留票据，运行设置仍可能是旧版本。`GET /api/status/sys` 中 `apply_pending` 降为假后核对 `active_revision` 是否为目标修订号。`restart_pending` 仍表示存在未应用的更新。
+发送 `{"apply":true}`。204 表示已接受应用请求，应用操作由后续服务循环执行。请求体缺少 `apply: true` 时返回 400，已有操作排队或无法建立可用监听器时返回 409，磁盘配置无效时返回 422。首选端口被占用时，系统自动分配空闲的 IPv4 回环端口，不覆盖配置中的 `web_port`。端口更改生效后只使用宿主报告的新地址访问。保存时若网卡仍占用要改名、删除或替换的账号，返回 409，请先断开对应认证或调整分配。修改密码后只重建引用该账号的会话。旧会话注销未确认时保留票据，运行设置仍可能是旧版本。`GET /api/status/sys` 中 `apply_pending` 降为假后核对 `active_revision` 是否为目标修订号。`restart_pending` 仍表示存在未应用的更新。
 
 ## GET /api/links
 
@@ -153,10 +153,14 @@ Windows 保存账号密码时使用当前用户的 DPAPI，首次加载旧配置
 
 ## GET /api/status/sys
 
+`preferred_web_port` 是已生效配置中的首选端口，`listening_web_port` 是当前实际监听端口。两者不同表示已自动改用备用端口。只改端口时，服务保留当前认证会话与代理状态。再次应用或重启时会尝试恢复首选端口。
+
 ```json
 {
-  "version": "3.0.2",
+  "version": "3.1.0",
   "active_revision": 4,
+  "preferred_web_port": 8888,
+  "listening_web_port": 53177,
   "apply_pending": false,
   "ip_changed": false,
   "uptime_ms": 123456,
@@ -221,18 +225,20 @@ Windows 保存账号密码时使用当前用户的 DPAPI，首次加载旧配置
 - `GET /api/proxy/status` 返回运行态、配置和 `bypass_processes`。订阅地址只显示 `subscription_configured` 和 `subscription_host`，兼容字段 `subscription_url` 始终为空。实际状态看 `mode_now`、`tun_now` 和 `system_proxy_now`，发出命令后应检查 `api_ready`。
 - `POST /api/proxy/tun` 和 `POST /api/proxy/system_proxy` 仅接收带布尔字段 `enabled` 的 JSON 对象。缺少字段、类型错误、空请求或解析失败均返回 400，保留当前状态。仅当代理内核就绪时才能启用。
 - 系统代理开启前先保存旧的 `ProxyEnable` 与 `ProxyServer`，区分原值为空和注册表项不存在。保留 Windows 原有例外列表。启动时若检测到上次未清理的快照，先恢复再尝试启动代理。若其他程序已经更改服务器地址，客户端保留外部修改。
-- `POST /api/proxy/settings` 接收 `{link_aggregation?: bool, network_proxy?: bool, mode?: "rule"|"global"|"direct", bypass_processes?: string[]}`：
+- `POST /api/proxy/settings` 接收 `{link_aggregation?: bool, network_proxy?: bool, pin_proxy?: bool, mode?: "rule"|"global"|"direct", bypass_processes?: string[]}`：
+  - `pin_proxy` 省略时保留原值，默认 `false`，持久化在 `proxy.json`。开启后代理节点使用主网卡，禁用按网卡测速。`GET /api/proxy/status` 返回 `pin_proxy` 和 `waiting_for_primary`，后者表示电脑代理节点正在等待主网卡。直连仍可聚合。
   - `bypass_processes` 省略时保留现有列表；传入后经校验写回 `bypass_processes.txt`（传入 `[]` 可清空）。
   - 校验规则：必须是字符串数组，每项自动去除首尾空白、去空、按大小写不敏感去重；最多 64 项、每项最长 128 字符，禁止逗号 `,`、路径分隔符 `/` `\`、控制字符、以 `#` 开头以及纯通配项（如 `*`、`?`、`?*`）；非法输入返回 `400`。加载文件时遇到损坏或非法条目记录 `WARN` 日志并跳过。
   - 当 `network_proxy=true` 且代理内核运行中时，修改 `bypass_processes` 会重新生成 `proxy-mihomo.yaml` 并重启 mihomo 生效（重启失败自动回滚）。
+- Windows 桌面端的自动共享、手动代理以及热点独立出口策略均为本次进程的本地选项，不写入 `proxy.json`，不改变 Web API 绑定、权限和模式字段。移动热点与 TUN 网卡不参与认证或出口聚合。
 - 规则生成顺序与生效边界：
-  - 生成的 `proxy-mihomo.yaml` 显式写入 `find-process-mode: strict`，`rules:` 严格按以下顺序组装：
+  - 生成的 `proxy-mihomo.yaml` 显式写入 `find-process-mode: strict`，先执行热点入口防护、热点独立出口和内部模式选择。在规则模式中，后续业务规则按以下顺序组装。
     1. **按进程直连规则**（来自 `bypass_processes.txt`，仅 `network_proxy=true` 时生成）：`PROCESS-NAME,<name>,DIRECT`（含 `*` 或 `?` 时为 `PROCESS-NAME-WILDCARD,<name>,DIRECT`）。
     2. **门户直连规则**按 `portal` 类型生成。IPv4 用 `IP-CIDR,<address>/32,DIRECT,no-resolve`，域名用 `DOMAIN,<host>,DIRECT`。代理规则生成器可识别 IPv6 单地址，但门户配置仍受认证链路支持范围限制。应用新门户后，运行中的内核会重载配置。
     3. **自定义分流规则**（来自配置目录 `rules.txt`，文件存在且校验通过的行按顺序写入）。
     4. **订阅规则**（仅 `network_proxy=true`、订阅文件存在 `rules:` 且前序未出现 `MATCH` 时动态写入；目标自动改写：`DIRECT` → `link_aggregation ? "dual-direct" : "DIRECT"`，`REJECT`/`REJECT-DROP`/`PASS` 保留，其余目标 → `proxy-select`）。
     5. **自动兜底 `MATCH`**（若前序未输出 `MATCH` 则自动追加在最后：`network_proxy=true` → `MATCH,proxy-select`；仅 `link_aggregation=true` → `MATCH,dual-direct`；其余 → `MATCH,DIRECT`）。
-  - `mode: "global"` 下 mihomo 直接走 `GLOBAL`、跳过全部 `rules:`，按进程直连与自定义分流规则均**不生效**。
+  - 客户端仍报告 `rule`、`global`、`direct`。内核保持规则模式，内部 `na-mode` 选择器通过一次 PUT 切换策略。`rule` 选择 `PASS` 继续匹配业务规则。`global` 跳过进程与自定义规则，有节点时通过 `na-global-only` 使用 `proxy-select`，节点不支持的 UDP 会被拒绝。仅启用聚合时全局走 `dual-direct`。`direct` 直接走 `DIRECT`。
   - 进程识别依赖操作系统查询进程路径权限（管理员 / TUN 模式已满足）；非管理员系统代理模式下若目标进程为高权限/系统服务，或高频短连接在查表前已关闭导致识别失败，规则不命中并静默回落到后续规则 / `MATCH`。
   - `network_proxy=false` 时不生成按进程直连规则和订阅规则，但仍应用门户 IP 直连、`rules.txt`（自动跳过依赖 `proxy-select`/`proxy-auto` 的行）以及末尾 `MATCH`（`link_aggregation=true` 时为 `MATCH,dual-direct`，否则 `MATCH,DIRECT`）。
 

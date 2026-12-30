@@ -21,6 +21,12 @@ public partial class MainWindow : Window
     private readonly SemaphoreSlim _pollLock = new(1, 1);
     private readonly SemaphoreSlim _nodesPollLock = new(1, 1);
 
+    private static bool OwnsProxyPort(int port) =>
+        NativeHost.IsRunning && NativeHost.Port != port && ProxyOwner.IsOurs(port);
+
+    private readonly HotspotController _hotspot = new(new WindowsHotspotPlatform(),
+        new HotspotRelay(OwnsProxyPort), OwnsProxyPort);
+
     private long _stateVersion;
     private int _pollTickCount;
     private int _consecutivePollTimeouts;
@@ -59,6 +65,17 @@ public partial class MainWindow : Window
         OverviewPage.ChangeAutoAuth = SettingsPage.ChangeAutoAuthAsync;
         OverviewPage.OpenAdapters = () => { SelectTab(3); SettingsPage.OpenAdapters(); };
         ProxyPage.Initialize(_api, ForceRefreshStatusAsync, ForceRefreshNodesAsync, MarkUserMutation, _cts.Token);
+        ProxyPage.GatewayRequested += RequestGateway;
+        _gateway.InspectRecovery();
+        ProxyPage.SetGatewayState(_gateway.State);
+        ProxyPage.HotspotRequested += SetHotspotEnabled;
+        ProxyPage.HotspotProxyRequested += useProxy =>
+        {
+            _hotspot.SetUseProxy(useProxy);
+            ProxyPage.SetHotspotState(_hotspot.State);
+            if (_hotspot.State.Enabled) _ = ForceRefreshStatusAsync();
+        };
+        ProxyPage.SetHotspotState(_hotspot.State);
         LogsPage.Initialize(_api, _cts.Token);
         SetHostControlsEnabled(false);
         SettingsPage.Initialize(_api, ForceRefreshStatusAsync, MarkUserMutation, _cts.Token, RequestUpdateRestartExitAsync);
@@ -89,10 +106,27 @@ public partial class MainWindow : Window
         UpdateWindowStateChrome();
     }
 
+    private void SetHotspotEnabled(bool enabled)
+    {
+        enabled = enabled && !_isExiting && !_cts.IsCancellationRequested && !_hostStartFailed &&
+                  !_changingGateway && !GatewayStopping && !_gateway.State.Enabled && !_gateway.State.Pending;
+        _hotspot.SetEnabled(enabled);
+        ProxyPage.SetHotspotState(_hotspot.State);
+        if (enabled) _ = ForceRefreshStatusAsync();
+    }
+
+    private async Task RefreshHotspotAsync(ProxyStatusDto? proxy)
+    {
+        if (!_hotspot.State.Enabled || _isExiting || _cts.IsCancellationRequested) return;
+        await _hotspot.RefreshAsync(proxy);
+        if (!_isExiting && !_cts.IsCancellationRequested) ProxyPage.SetHotspotState(_hotspot.State);
+    }
+
     private void SetHostControlsEnabled(bool available)
     {
         OverviewPage.SetCommandsEnabled(available);
-        ProxyPage.IsEnabled = LogsPage.IsEnabled = available;
+        ProxyPage.SetHostAvailable(available, allowRecovery: _hostStartFailed && !_isExiting && !_shutdownCancelPending);
+        LogsPage.IsEnabled = available;
         SettingsPage.SetHostAvailable(available);
         if (!available) SidebarApiEndpointText.Text = "核心服务不可用";
         else SidebarApiEndpointText.Text = $"127.0.0.1:{_api.CurrentPort}";
@@ -308,7 +342,8 @@ public partial class MainWindow : Window
                     _isApplyingUpdate = false;
                 }
             },
-            onShutdownCancelled: () => UpdateService.CleanupWorkDirectory(prepared.WorkDir));
+            onShutdownCancelled: () => UpdateService.CleanupWorkDirectory(prepared.WorkDir),
+            onGatewayStopFailed: () => applyError = "热点共享尚未确认恢复，已中止更新。请在「热点共享」中确认恢复后重试。");
 
         if (!exited)
         {
@@ -361,18 +396,36 @@ public partial class MainWindow : Window
 
     private async Task<bool> BeginGracefulExitAsync(
         Func<Task<bool>>? onBeforeCompleteShutdownAsync = null,
-        Action? onShutdownCancelled = null)
+        Action? onShutdownCancelled = null,
+        Action? onGatewayStopFailed = null)
     {
         if (_isExiting || (_isStartingCore && onBeforeCompleteShutdownAsync is not null))
             return false;
 
         _isExiting = true;
+        SetHotspotEnabled(false);
         _pollTimer.Stop();
         SetHostControlsEnabled(false);
-
-        if (!CoreServiceLauncher.IsHostRunning && _hostStartFailed)
+        try
         {
-            try
+            if (!await WaitForGatewayStopAsync())
+            {
+                if (onBeforeCompleteShutdownAsync is not null)
+                {
+                    onGatewayStopFailed?.Invoke();
+                    return false;
+                }
+                // A tray exit can arrive without a visible dialog owner.
+                if ((!IsVisible || WindowState == WindowState.Minimized) && Application.Current is App ownerApp)
+                    ownerApp.ShowMainWindow();
+                var reason = GatewayStopping
+                    ? "等待热点共享恢复超时，后台仍在处理。可以取消退出并等待操作完成。"
+                    : "Windows 未确认恢复原共享源。可以取消退出，核对热点后重试恢复。";
+                if (!await Confirm.AskAsync(this, "热点共享尚未恢复",
+                    reason + "现在退出可能导致热点设备暂时无法联网。", "仍然退出")) return false;
+            }
+
+            if (!CoreServiceLauncher.IsHostRunning && _hostStartFailed)
             {
                 if (onBeforeCompleteShutdownAsync is not null)
                 {
@@ -393,15 +446,7 @@ public partial class MainWindow : Window
                     Close();
                 return true;
             }
-            finally
-            {
-                if (!IsExitCompleted)
-                    _isExiting = false;
-            }
-        }
 
-        try
-        {
             var dialog = new ShutdownProgressDialog(async reportProgress =>
             {
                 reportProgress("正在请求核心服务关闭代理/TUN 并注销会话…");
@@ -498,8 +543,15 @@ public partial class MainWindow : Window
             if (!IsExitCompleted)
             {
                 _isExiting = false;
-                if (!_cts.IsCancellationRequested && !_hostStartFailed && !_pollTimer.IsEnabled && CoreServiceLauncher.IsHostRunning)
-                    _pollTimer.Start();
+                // The stop invalidates in-flight UI callbacks. Always replace their busy
+                // state, including cancellation after a successful gateway shutdown.
+                PresentGateway();
+                if (!_cts.IsCancellationRequested)
+                {
+                    var running = !_hostStartFailed && CoreServiceLauncher.IsHostRunning;
+                    SetHostControlsEnabled(running && !_shutdownCancelPending);
+                    if (!_hostStartFailed && !_pollTimer.IsEnabled) _pollTimer.Start();
+                }
             }
         }
     }
@@ -537,7 +589,9 @@ public partial class MainWindow : Window
             return;
 
         _isExiting = true;
+        SetHotspotEnabled(false);
         _pollTimer.Stop();
+        await WaitForGatewayStopAsync();
 
         try
         {
@@ -573,10 +627,13 @@ public partial class MainWindow : Window
         if (Interlocked.Exchange(ref _osCleanupRan, 1) != 0)
             return;
 
+        _isExiting = true;
+        _hotspot.SetEnabled(false);
         _pollTimer.Stop();
 
         try
         {
+            _ = BeginGatewayStop().Wait(TimeSpan.FromSeconds(3));
             using var shutdownCts = new CancellationTokenSource(TimeSpan.FromSeconds(4.2));
             var cleanupTask = Task.Run(async () =>
             {
@@ -646,8 +703,8 @@ public partial class MainWindow : Window
 
         _isStartingCore = true;
         _shutdownCancelPending = false;
-        SetHostControlsEnabled(false);
         _hostStartFailed = false;
+        SetHostControlsEnabled(false);
         _pollTimer.Stop();
         OverviewPage.SetRetryCoreState(visible: false, enabled: false);
         SetConnectionIndicator(null, "连接中…", restart ? "正在重新启动内置核心服务…" : "正在连接核心服务…");
@@ -678,6 +735,7 @@ public partial class MainWindow : Window
                     ? "v—"
                     : $"v{launch.SysStatus.Version}";
                 OverviewPage.UpdateSysStatus(launch.SysStatus);
+                SettingsPage.UpdateApiEndpoint(launch.SysStatus);
                 SetConnectionIndicator(true, "核心服务已连接", "核心服务已连接");
 
                 await PollStatusOnceAsync(force: true);
@@ -718,6 +776,8 @@ public partial class MainWindow : Window
     private void EnterHostStartFailedState(string message)
     {
         _hostStartFailed = true;
+        _ = BeginGatewayStop();
+        SetHotspotEnabled(false);
         SetHostControlsEnabled(false);
         _pollTimer.Stop();
         SetConnectionIndicator(false, "启动失败", message);
@@ -727,6 +787,8 @@ public partial class MainWindow : Window
 
     private void OnWindowClosed(object? sender, EventArgs e)
     {
+        _hotspot.SetEnabled(false);
+        if (!IsExitCompleted) _ = BeginGatewayStop();
         _pollTimer.Stop();
         _cts.Cancel();
     }
@@ -817,13 +879,16 @@ public partial class MainWindow : Window
                 return;
 
             OverviewPage.UpdateLinks(linksTask.Result);
+            SettingsPage.UpdateApiEndpoint(sys);
             SettingsPage.UpdateLinks(linksTask.Result);
             OverviewPage.UpdateProxy(proxyTask.Result);
+            _ = RefreshHotspotAsync(proxyTask.Result);
+            TrackGateway(linksTask.Result, proxyTask.Result);
 
             if (proxyTask.Result is not null)
             {
                 var proxy = proxyTask.Result;
-                var nodesReady = proxy.ApiReady && proxy.Running && proxy.NetworkProxy;
+                var nodesReady = proxy.ApiReady && proxy.Running && proxy.NetworkProxy && !proxy.WaitingForPrimary;
                 var becameReady = !_lastProxyNodesReady && nodesReady;
                 _lastProxyNodesReady = nodesReady;
                 ProxyPage.UpdateProxyStatus(proxy);
@@ -842,6 +907,8 @@ public partial class MainWindow : Window
                 _ = CompleteHostRequestedExitAsync();
                 return;
             }
+            _ = RefreshHotspotAsync(null);
+            TrackGateway(null, null);
             _consecutivePollTimeouts++;
             if (_consecutivePollTimeouts >= PollTimeoutThreshold)
             {
@@ -864,6 +931,8 @@ public partial class MainWindow : Window
                 EnterHostStartFailedState(msg);
                 return;
             }
+            _ = RefreshHotspotAsync(null);
+            TrackGateway(null, null);
             _consecutivePollTimeouts = 0;
             SetConnectionIndicator(false, "连接失败", $"核心服务不可达：{ex.Message}");
         }
@@ -889,7 +958,11 @@ public partial class MainWindow : Window
             var ct = _cts.Token;
             var snapshot = await _api.GetProxyNodesAsync(ct);
             if (!ct.IsCancellationRequested)
+            {
                 ProxyPage.UpdateProxyNodes(snapshot);
+                if (!_gateway.State.Enabled || _gateway.Nodes.Length == 0)
+                    ProxyPage.SetGatewayNodes(snapshot.SelectNodes.Where(s=>s!="proxy-auto" && s!="REJECT").ToArray());
+            }
         }
         catch (OperationCanceledException) when (_cts.IsCancellationRequested)
         {

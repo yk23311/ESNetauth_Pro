@@ -1,0 +1,67 @@
+using System.Net;
+using ESNetauthPro.Gui.Services;
+using Adapter = ESNetauthPro.Gui.Services.WindowsHotspotPlatform.Adapter;
+using Sharing = ESNetauthPro.Gui.Services.WindowsHotspotPlatform.Sharing;
+
+internal static class NetworkCases
+{
+    public static void Run()
+    {
+        var ap = new Adapter(Guid.NewGuid(), "本地连接* 11", "Microsoft Wi-Fi Direct Virtual Adapter #3",
+            false, IPAddress.Parse("192.168.137.1"), 24);
+        var wan = new Adapter(Guid.NewGuid(), "以太网", "Realtek Ethernet", true,
+            IPAddress.Parse("192.168.1.5"), 24);
+        var tun = new Adapter(Guid.NewGuid(), "ESNetauth-TUN", "Wintun", false,
+            IPAddress.Parse("198.18.0.1"), 30);
+        var second = new Adapter(Guid.NewGuid(), "Local Area Connection* 9", "Microsoft Hosted Network Virtual Adapter",
+            false, IPAddress.Parse("172.30.7.65"), 26);
+        var shared = new Sharing([tun.Id], [ap.Id]);
+
+        static HotspotSnapshot Inspect(Adapter[] rows, Sharing? sharing = null)
+            => WindowsHotspotPlatform.Select(rows, sharing);
+        static void Check(bool condition, string message)
+        {
+            if (!condition)
+                throw new InvalidOperationException("模拟热点识别失败：" + message);
+        }
+
+        Check(Inspect([]).Network == null, "无活动网卡");
+        Check(Inspect([wan, tun], shared) is { Network: null, TunReady: true, TunShared: false },
+            "热点已关闭，ICS 记录仍在");
+        Check(Inspect([ap, wan]) is { Network.Name: "本地连接* 11", TunReady: false, TunShared: false },
+            "无 TUN，ICS 读取失败时保留唯一热点");
+        Check(Inspect([ap, tun, wan]) is { Network.Address: "192.168.137.1", TunReady: true, TunShared: false },
+            "有 TUN 网卡不代表 Windows 已配置共享");
+        Check(Inspect([ap, tun, wan], shared).TunShared, "TUN 与热点的 ICS 角色均匹配");
+        Check(!Inspect([ap, tun, wan], new([wan.Id], [ap.Id])).TunShared, "实际共享的是以太网");
+        Check(!Inspect([ap, wan], shared).TunShared, "TUN 已断开");
+        Check(!Inspect([ap, tun, wan], new([wan.Id, tun.Id], [ap.Id])).TunShared, "上行不唯一");
+        Check(!Inspect([ap, tun], new([tun.Id], [])).TunShared, "仅有上行记录");
+        Check(Inspect([ap, tun], new([ap.Id], [tun.Id])).Network == null, "禁止对上行网卡监听");
+        Check(Inspect([ap, tun], new([tun.Id], [wan.Id])).Network == null, "ICS 指向不同下游");
+        Check(Inspect([ap, second]).Network == null, "两个可能的热点");
+        Check(Inspect([ap, second, tun], new([tun.Id], [second.Id])) is
+            { Network.Address: "172.30.7.65", Network.PrefixLength: 26, TunShared: true }, "按 ICS 匹配动态网段");
+        Check(Inspect([ap with { Description = "Microsoft Wi-Fi Direct 虚拟适配器 #2" }]).Network != null,
+            "中文驱动描述");
+        Check(Inspect([ap with { Description = "Microsoft 托管网络虚拟适配器" }]).Network != null, "旧版托管网络");
+        Check(Inspect([ap with { HasGateway = true }]).Network == null, "Wi-Fi Direct 上游");
+        Check(Inspect([ap with { Name = ap.Description, Description = wan.Description }]).Network == null,
+            "不得根据可改的连接名猜测热点");
+        Check(Inspect([ap with { Description = "Hyper-V Virtual Ethernet Adapter" }]).Network == null,
+            "同地址的 Hyper-V 网卡");
+        Check(Inspect([ap, wan with { PrefixLength = 16 }], shared).Network == null, "宽掩码上游网段重叠");
+        Check(Inspect([ap, wan with { Address = IPAddress.Parse("192.168.137.66"), PrefixLength = 28 }])
+            .Network == null, "窄掩码上游网段重叠");
+        Check(Inspect([ap, ap with { Address = IPAddress.Parse("10.0.9.1") }], shared).Network == null,
+            "同一网卡出现多个可用地址");
+
+        foreach (var invalid in new[] { "::1", "127.0.0.1", "169.254.1.1", "100.64.0.1", "172.15.0.1",
+            "172.32.0.1", "192.168.137.0", "192.168.137.255", "192.0.2.1" })
+            Check(Inspect([ap with { Address = IPAddress.Parse(invalid) }]).Network == null, invalid);
+        foreach (var invalid in new[] { 0, 8, 15, 31, 32 })
+            Check(Inspect([ap with { PrefixLength = invalid }]).Network == null, $"不安全前缀 /{invalid}");
+        Check(HotspotNetwork.IsValidHost(IPAddress.Parse("10.111.0.1"), 16), "私有网段 /16");
+        Check(HotspotNetwork.IsValidHost(IPAddress.Parse("172.31.5.2"), 30), "私有网段 /30");
+    }
+}

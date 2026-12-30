@@ -135,13 +135,13 @@ int na_websrv_run(const na_websrv_run_options_t* opts)
         const char* sock_err = na_win32_last_socket_error();
         char errbuf[560];
         if (sock_err != NULL && sock_err[0] != '\0') {
-            snprintf(errbuf, sizeof(errbuf), "%s（若端口被占用，请修改 config.json 中的 web_port）", sock_err);
+            snprintf(errbuf, sizeof(errbuf), "%s", sock_err);
         } else {
             snprintf(errbuf, sizeof(errbuf), "无法启动本机核心服务，请检查配置文件（config.json）与 web_port 设置");
         }
         if (verbose) {
             na_win32_console_path("无法启动本机 Web 服务。配置文件：", config);
-            na_win32_console_line("若端口绑定失败，请修改配置文件（默认 config.json）中的 web_port 后重试。");
+            na_win32_console_line("本机服务初始化失败，请检查 Windows 回环网络和配置文件。");
         }
         if (opts != NULL && opts->on_ready != NULL) opts->on_ready(opts->cb_ctx, false, 0, errbuf);
         goto cleanup;
@@ -158,6 +158,7 @@ int na_websrv_run(const na_websrv_run_options_t* opts)
         }
         token_path = path;
     }
+    if (opts) na_http_server_on_port_changed(app->server, opts->on_port_changed, opts->cb_ctx);
     uint16_t port = na_http_server_port(app->server);
     if (verbose) {
         na_win32_console_line("ESNetauth_Pro v" NA_VERSION);
@@ -188,7 +189,6 @@ int na_websrv_run(const na_websrv_run_options_t* opts)
         }
         if (port != na_http_server_port(app->server)) {
             port = na_http_server_port(app->server);
-            if (opts != NULL && opts->on_port_changed != NULL) opts->on_port_changed(opts->cb_ctx, port);
             if (verbose) print_web_address(port);
         }
         const uint64_t now = na_pf_monotonic_ms();

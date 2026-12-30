@@ -91,7 +91,7 @@ typedef struct {
     uint64_t exit_deadline_ms;
 } na_web_t;
 
-/* With a NULL server, opens a listener on the configured port. The caller closes it. */
+/* With a NULL server, prefers the configured port, falling back to an OS-assigned port on conflict. The caller closes it. */
 bool na_web_init(na_web_t* app, na_http_server_t* server, const char* config_path,
                  const na_flow_t* flow, const na_url_t* probe);
 void na_web_tick(na_web_t* app);

@@ -1,5 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
-project(ESNetauth_Pro VERSION 3.0.2 LANGUAGES C)
+project(ESNetauth_Pro VERSION 3.1.0 LANGUAGES C)
+# Keep the numeric CMake version, expose the same SemVer as the desktop client.
+set(ESN_APP_VERSION "${PROJECT_VERSION}-rc1")
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -78,7 +80,7 @@ if(WIN32)
     )
     target_include_directories(na_web PUBLIC src/apps/websrv)
     target_include_directories(na_web PRIVATE src/port/win32 src/mihomo_dll)
-    target_compile_definitions(na_web PRIVATE NA_VERSION="${PROJECT_VERSION}")
+    target_compile_definitions(na_web PRIVATE NA_VERSION="${ESN_APP_VERSION}")
     target_link_libraries(na_web PUBLIC na_core na_win32 winhttp wininet)
 
     add_library(ESNetauthProHost SHARED
@@ -88,7 +90,7 @@ if(WIN32)
     set_target_properties(ESNetauthProHost PROPERTIES PREFIX "")
     target_include_directories(ESNetauthProHost PUBLIC src/apps/host)
     target_include_directories(ESNetauthProHost PRIVATE src/apps/console src/port/win32)
-    target_compile_definitions(ESNetauthProHost PRIVATE NA_VERSION="${PROJECT_VERSION}" WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
+    target_compile_definitions(ESNetauthProHost PRIVATE NA_VERSION="${ESN_APP_VERSION}" WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
     target_link_libraries(ESNetauthProHost PRIVATE na_web)
     if(MINGW)
         target_link_options(ESNetauthProHost PRIVATE -static)
@@ -121,11 +123,11 @@ if(BUILD_TESTING)
     if(WIN32)
         # Test-only legacy standalone console & web executables (not shipped in product builds).
         add_executable(ESNetauth_Pro src/apps/console/main.c src/apps/console/console_cli.c)
-        target_compile_definitions(ESNetauth_Pro PRIVATE NA_VERSION="${PROJECT_VERSION}" WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
+        target_compile_definitions(ESNetauth_Pro PRIVATE NA_VERSION="${ESN_APP_VERSION}" WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
         target_include_directories(ESNetauth_Pro PRIVATE src/apps/console src/port/win32)
         target_link_libraries(ESNetauth_Pro PRIVATE na_core na_win32)
         add_executable(ESNetauth_Pro_web src/apps/websrv/main.c)
-        target_compile_definitions(ESNetauth_Pro_web PRIVATE NA_VERSION="${PROJECT_VERSION}" WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
+        target_compile_definitions(ESNetauth_Pro_web PRIVATE NA_VERSION="${ESN_APP_VERSION}" WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
         target_include_directories(ESNetauth_Pro_web PRIVATE src/port/win32)
         target_link_libraries(ESNetauth_Pro_web PRIVATE na_web)
         if(MINGW)
@@ -137,7 +139,7 @@ if(BUILD_TESTING)
         target_compile_definitions(test_host_dll PRIVATE WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
         target_link_libraries(test_host_dll PRIVATE ws2_32)
         add_dependencies(test_host_dll ESNetauthProHost)
-        foreach(case_name IN ITEMS lifecycle_restart shutdown_no_exit headless_cli bind_error)
+        foreach(case_name IN ITEMS lifecycle_restart shutdown_no_exit headless_cli port_fallback)
             add_test(NAME host_dll.${case_name} COMMAND test_host_dll ${case_name})
             set_tests_properties(host_dll.${case_name} PROPERTIES TIMEOUT 15)
         endforeach()
@@ -169,6 +171,12 @@ if(BUILD_TESTING)
             add_test(NAME gui.links_and_theme COMMAND "${DOTNET_EXECUTABLE}" run --no-build
                 --project "${CMAKE_CURRENT_SOURCE_DIR}/tests/GuiV3/GuiV3.csproj" -c Release)
             set_tests_properties(gui.links_and_theme PROPERTIES TIMEOUT 30)
+            add_custom_target(build_hotspot_tests ALL
+                COMMAND "${DOTNET_EXECUTABLE}" build "${CMAKE_CURRENT_SOURCE_DIR}/tests/Hotspot/Hotspot.csproj" -c Release --nologo -v q
+                COMMENT "Building offline hotspot and loopback tests (Release)")
+            add_test(NAME gui.hotspot COMMAND "${DOTNET_EXECUTABLE}" run --no-build
+                --project "${CMAKE_CURRENT_SOURCE_DIR}/tests/Hotspot/Hotspot.csproj" -c Release)
+            set_tests_properties(gui.hotspot PROPERTIES TIMEOUT 30)
         endif()
 
         add_test(NAME installer.paths COMMAND powershell.exe -NoProfile -ExecutionPolicy Bypass
@@ -191,7 +199,7 @@ if(BUILD_TESTING)
         add_test(NAME proxy.offline COMMAND test_proxy)
         add_executable(test_cli_timeouts tests/test_cli_timeouts.c)
         target_include_directories(test_cli_timeouts PRIVATE src/apps/console src/port/win32)
-        target_compile_definitions(test_cli_timeouts PRIVATE NA_VERSION="${PROJECT_VERSION}" WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
+        target_compile_definitions(test_cli_timeouts PRIVATE NA_VERSION="${ESN_APP_VERSION}" WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
         target_link_libraries(test_cli_timeouts PRIVATE na_core na_win32)
         add_test(NAME console.timeouts COMMAND test_cli_timeouts)
         add_executable(test_p3_config tests/test_p3_config.c)
@@ -199,7 +207,7 @@ if(BUILD_TESTING)
         add_test(NAME p3.config_migration COMMAND test_p3_config)
         add_executable(test_p3_http tests/test_p3_http.c tests/p3_http_client.c)
         target_link_libraries(test_p3_http PRIVATE na_core na_win32)
-        foreach(case_name IN ITEMS body framing empty)
+        foreach(case_name IN ITEMS body framing empty port_commit)
             add_test(NAME p3.http_${case_name} COMMAND test_p3_http ${case_name})
             set_tests_properties(p3.http_${case_name} PROPERTIES TIMEOUT 10)
         endforeach()
@@ -207,7 +215,7 @@ if(BUILD_TESTING)
         target_compile_definitions(test_p3_api PRIVATE WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
         target_include_directories(test_p3_api PRIVATE src/port/win32)
         target_link_libraries(test_p3_api PRIVATE na_web)
-        foreach(case_name IN ITEMS config_get config_post config_corrupt apply apply_delete_fail auth online probe_classification probe_fallback sys logs commands disabled_command origin_guard e2e root_404 wait_pump force_logout
+        foreach(case_name IN ITEMS config_get config_post config_corrupt apply port_only apply_delete_fail auth online probe_classification probe_fallback sys logs commands disabled_command origin_guard e2e root_404 wait_pump force_logout
                 header_policy request_policy external_guard stale_session force_logout_wait config_snapshot
                 cleanup_connect_unblocked cleanup_expired_24h cleanup_term_14 cleanup_term_timeout
                 force_logout_unvalidatable force_logout_refused_connect
@@ -218,7 +226,7 @@ if(BUILD_TESTING)
         endforeach()
         add_test(NAME p4.empty_credentials COMMAND test_p3_api empty_credentials)
         set_tests_properties(p4.empty_credentials PROPERTIES TIMEOUT 10)
-        foreach(case_name IN ITEMS selfcheck dual_stack bind_failure ipv6_occupied)
+        foreach(case_name IN ITEMS selfcheck dual_stack port_fallback ipv6_occupied)
             add_test(NAME p5.${case_name}
                 COMMAND powershell.exe -NoProfile -ExecutionPolicy Bypass
                         -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_p5_web.ps1"

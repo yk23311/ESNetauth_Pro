@@ -25,6 +25,12 @@ public sealed class SysStatusDto
     [JsonPropertyName("active_revision")]
     public int ActiveRevision { get; set; }
 
+    [JsonPropertyName("preferred_web_port")]
+    public int PreferredWebPort { get; set; }
+
+    [JsonPropertyName("listening_web_port")]
+    public int ListeningWebPort { get; set; }
+
     [JsonPropertyName("ip_changed")]
     public bool IpChanged { get; set; }
 
@@ -90,6 +96,12 @@ public sealed class ProxyStatusDto
 
     [JsonPropertyName("network_proxy")]
     public bool NetworkProxy { get; set; }
+
+    [JsonPropertyName("pin_proxy")]
+    public bool PinProxy { get; set; }
+
+    [JsonPropertyName("waiting_for_primary")]
+    public bool WaitingForPrimary { get; set; }
 
     [JsonPropertyName("enabled")]
     public bool Enabled { get; set; }

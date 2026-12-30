@@ -62,8 +62,10 @@ static bool nonblocking(SOCKET socket_handle)
     return ioctlsocket(socket_handle, FIONBIO, &enable) == 0;
 }
 
-na_socket_t na_socket_listen_loopback(uint16_t* port, bool ipv6)
+na_socket_t na_socket_listen_loopback(uint16_t* port, bool ipv6, bool* conflict)
 {
+    if (conflict) *conflict = false;
+    bool binding = false;
     union {
         struct sockaddr_in v4;
         struct sockaddr_in6 v6;
@@ -91,10 +93,12 @@ na_socket_t na_socket_listen_loopback(uint16_t* port, bool ipv6)
     operation = "setsockopt";
     if (setsockopt(listener, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char*)&enable, sizeof(enable)) != 0 ||
         (ipv6 && setsockopt(listener, IPPROTO_IPV6, IPV6_V6ONLY, (const char*)&enable, sizeof(enable)) != 0)) goto failed;
+    binding = true;
     operation = "bind";
     if (bind(listener, (const struct sockaddr*)&address, length) != 0) goto failed;
     operation = "listen";
     if (listen(listener, SOMAXCONN) != 0) goto failed;
+    binding = false;
     operation = "getsockname";
     if (getsockname(listener, (struct sockaddr*)&address, &length) != 0) goto failed;
     *port = ntohs(ipv6 ? address.v6.sin6_port : address.v4.sin_port);
@@ -103,6 +107,11 @@ na_socket_t na_socket_listen_loopback(uint16_t* port, bool ipv6)
 failed:
     error = WSAGetLastError();
     na_socket_close((na_socket_t)listener);
+    /* Windows can report an exclusive listener or reserved port as WSAEACCES. */
+    if (conflict && binding && *port && (error == WSAEADDRINUSE || error == WSAEACCES)) {
+        *conflict = true;
+        return NA_INVALID_SOCKET;
+    }
     char context[160];
     snprintf(context, sizeof(context), "%s：监听 %s:%u 失败，%s%s",
              ipv6 ? "警告" : "错误", ipv6 ? "[::1]" : "127.0.0.1", (unsigned)*port, operation,

@@ -5,7 +5,7 @@ GUI 从当前进程的宿主 DLL 获取实际回环端口和实例凭据。每�
 ## 通用状态（建议每 2 秒轮询）
 
 ### GET /api/status/sys
-`version`, `active_revision`, `apply_pending`, `ip_changed`, `uptime_ms`, `program_enabled`(bool), `configured`, `config_corrupt`, `account_count`, `portal_live`, `portal_live_port`, `portal_source`, `force_auth_pending`
+`version`, `active_revision`, `preferred_web_port`, `listening_web_port`, `apply_pending`, `ip_changed`, `uptime_ms`, `program_enabled`(bool), `configured`, `config_corrupt`, `account_count`, `portal_live`, `portal_live_port`, `portal_source`, `force_auth_pending`
 
 ### 网卡与认证状态
 
@@ -23,21 +23,38 @@ GUI 从当前进程的宿主 DLL 获取实际回环端口和实例凭据。每�
   - `{cancel: true}`：在未确认退出时复位关闭状态，恢复正常运行。
 - `GET /api/shutdown/status` → `{state:"idle"|"running"|"done", ok, pid, exit_requested, system_proxy_closed, tun_closed, mihomo_stopped, main_logout_ok, secondary_logout_ok, main_logout_error, secondary_logout_error, message}`
 
+## 热点共享
+
+「代理 → 热点共享」提供自动共享和手动代理，互斥且默认均不启动。会话选项不新增 HTTP 接口，不改变电脑的代理或聚合开关。两种模式均不向热点开放后台 API。
+
+### 自动共享
+
+- `GatewayOptions` 控制热点侧 `Aggregate`（默认开）、`UseProxy`（默认关）、`StrictUdp`（默认关）、`Node`（空字符串表示自动选择）。开启后修改需点「应用」。按网卡的 `effective_weight` 分配新连接，未启用聚合时使用主网卡。电脑和热点共用 `pin_proxy` 偏好，但各自选择是否启用节点。
+- 经用户确认后，由同一可执行文件启动独立热点工作进程，使用仅当前用户可访问的随机命名管道，校验父子进程。专用内核的控制器绑定随机回环端口并使用随机密钥。专用配置位于受保护的临时目录，正常停止时清理。热点只复制已导入的节点，不导入订阅内的规则。切换节点、更新订阅或策略变化可能重建热点会话。
+- `ESNetauth-Hotspot` 使用 IPv4 `198.19.254.1/30`，与桌面 `ESNetauth-TUN` 分离。不开启自动路由。仅在存在更优外部出口时创建跃点数 9999、有效期 25 秒的临时默认路由。独立检查出口，依赖父进程轮询续期。路由变动时存在短暂的检测窗口。
+- 仅在热点评估结果、ICS 私网、原公共网卡、专用接口及端口映射检查通过后切换。原连接标识写入 `%LOCALAPPDATA%\ESNetauthPro\hotspot-sharing.v1`。停止时先复核和恢复 ICS，再释放专用网卡。遇到外部变更保留恢复记录。上一进程的记录需要点击「恢复原共享源」处理。
+- 支持进入专用网卡的 IPv4 TCP 和 UDP。开启代理后，节点不支持 UDP 时兼容模式允许直连，严格模式拒绝。DNS、IPv6 和未经过专用网卡的流量不在此保证内。UDP 同源会话可能复用原策略。专用接口计数以切换前为基线，可包含系统流量，不能确认具体手机已使用该出口。
+
+### 手动代理
+
+仅绑定热点 IPv4 地址并接受同子网设备，首选 TCP 7898。支持 HTTP、HTTPS CONNECT、SOCKS5 TCP，不中继 UDP。上游固定为 `127.0.0.1:7899`。来源 `127.0.0.2` 跟随电脑策略，`127.0.0.3` 跳过节点，两者均先执行热点目标过滤。此模式只读 ICS，不能改变 Windows 正在共享 TUN 的流量。退出前释放监听和活动连接。
+
 ## 代理 / 聚合
 
 ### GET /api/proxy/status
-`available`, `running`, `api_ready`, `pid`, `mode`("rule"|"global"|"direct"), `system_proxy`, `system_proxy_now`, `tun`, `elevated`(bool 管理员), `link_aggregation`, `network_proxy`, `enabled`, `main_nic`("ethernet"|"wifi"), `proxy_port`(7899), `api_port`(9099), `subscription_configured`, `subscription_host`, `updated_at`, `node_count`, `upload`, `download`, `total`, `expire`(unix 秒), `import_name`(空=订阅节点来源), `bypass_processes`(string[] 不走代理的进程列表), `last_error`
+`available`, `running`, `api_ready`, `pid`, `mode`("rule"|"global"|"direct"), `system_proxy`, `system_proxy_now`, `tun`, `elevated`(bool 管理员), `link_aggregation`, `network_proxy`, `pin_proxy`, `waiting_for_primary`, `enabled`, `main_nic`("ethernet"|"wifi"), `proxy_port`(7899), `api_port`(9099), `subscription_configured`, `subscription_host`, `updated_at`, `node_count`, `upload`, `download`, `total`, `expire`(unix 秒), `import_name`(空=订阅节点来源), `bypass_processes`(string[] 不走代理的进程列表), `last_error`
 
 完整订阅地址不再回传，兼容字段 `subscription_url` 保留为空字符串。`mode`、`system_proxy` 和 `tun` 表示设置值，实际生效状态分别查看 `mode_now`、`system_proxy_now` 和 `tun_now`。内核未就绪时 `mode_now` 为空字符串。`rules_warning` 提供规则加载警告。
 
 `stop_unconfirmed=true` 表示尚未确认内核停止，服务将继续检查。再次提交全关请求也会复核。若设置已应用但无法保存，接口返回 500 并给出当前运行状态，调用方应重新读取状态。
 
 ### POST /api/proxy/settings
-`{link_aggregation?: bool, network_proxy?: bool, mode?: "rule"|"global"|"direct", bypass_processes?: string[]}` （可任意组合）
-- 两个开关独立，无 `proxy.json` 时**默认均关闭（`link_aggregation=false`、`network_proxy=false`）**，需要手动开启：全关→内核停；仅链路聚合→直连双路；仅网络代理→节点(单腿)；都开→节点+直连都双路。
+`{link_aggregation?: bool, network_proxy?: bool, pin_proxy?: bool, mode?: "rule"|"global"|"direct", bypass_processes?: string[]}` （可任意组合）
+- `pin_proxy` 为可选布尔值，默认关闭，持久化到 `proxy.json`。开启后，节点拨号、健康检查及节点测速只绑定主网卡，停用分网卡测速。`waiting_for_primary=true` 表示电脑节点等待主网卡，直连聚合可继续运行。订阅下载不受此选项控制。
+- 电脑的链路聚合与网络代理独立，无 `proxy.json` 时**默认均关闭（`link_aggregation=false`、`network_proxy=false`）**，需要手动开启：全关→内核停；仅链路聚合时直连分配到参与聚合的线路，仅网络代理时使用单路节点。两者均开启时，节点可用聚合或固定在主网卡。
 - `bypass_processes`（独立持久化于配置目录 `bypass_processes.txt`，UTF-8，一行一个进程名，允许空行与 `#` 注释行）：不走代理的进程名列表。代码中无硬编码默认名单，文件缺失时为空列表（仓库 `packaging/bypass_processes.txt` 提供网心云 PCDN 模板）；若 `bypass_processes.txt` 不存在而旧 `proxy.json` 含 `bypass_processes` 字段，启动时自动一次性迁移至 `bypass_processes.txt`，此后不再读写 `proxy.json` 中的该字段。校验：最多 64 项、每项最长 128 字符，自动去首尾空白/去空/大小写不敏感去重，禁止 `,`、`/`、`\`、控制字符、以 `#` 开头与纯通配项（如 `*`、`?*`），非法输入返回 `400`。
-- 自定义分流规则（独立文件 `rules.txt`，位于配置目录、与 `proxy.json` 同级，UTF-8）：mihomo rule 语法，一行一条（`TYPE,PAYLOAD,TARGET[,no-resolve|src]` 或 `MATCH,TARGET`），支持空行与 `#` 注释行；可用目标包括 `DIRECT` / `REJECT` / `REJECT-DROP` / `PASS` / `proxy-select` / `proxy-auto` / `dual-direct` / `eth-direct` / `wifi-direct`（格式不合法或当前模式下目标不可用的行记录 `WARN` 日志并跳过，输出采用 YAML 单引号转义）。代码中不再硬编码私网兜底规则和 TUN `100.64.0.0/10` 规则，随包模板见 `packaging/rules.txt`；文件缺失时仅保留配置派生的门户 IP 直连与末尾自动 `MATCH` 兜底。代理页提供「编辑分流规则 (rules.txt)」快捷按钮打开文件（保存后重新开关代理或刷新订阅生效）。
-- 规则生成顺序与生效边界：生成的 `proxy-mihomo.yaml` 显式写入 `find-process-mode: strict`，`rules:` 按 **1) `bypass_processes.txt` 进程直连规则（仅 `network_proxy=true`）→ 2) 门户直连（域名 `DOMAIN`，IPv4 `/32`，IPv6 `/128`） → 3) `rules.txt` 自定义分流规则 → 4) 订阅 `rules:`（仅 `network_proxy=true` 且有订阅规则，目标自动改写：`DIRECT`→`dual-direct`/`DIRECT`、`REJECT`/`REJECT-DROP`/`PASS` 保留、其余→`proxy-select`）→ 5) 末尾自动兜底 `MATCH`** 顺序生成。`mode="global"` 下 mihomo 跳过全部 `rules:`，按进程直连与自定义分流规则均不生效。进程识别依赖系统权限（管理员 / TUN 模式已满足），非管理员系统代理模式下若目标为高权限/服务进程或短连接查询失败，将静默回落到后续规则。
+- 自定义分流规则（独立文件 `rules.txt`，位于配置目录、与 `proxy.json` 同级，UTF-8）：mihomo rule 语法，一行一条（`TYPE,PAYLOAD,TARGET[,no-resolve|src]` 或 `MATCH,TARGET`），支持空行与 `#` 注释行；可用目标包括 `DIRECT` / `REJECT` / `REJECT-DROP` / `PASS` / `proxy-select` / `proxy-auto` / `dual-direct` / `eth-direct` / `wifi-direct`（格式不合法或当前模式下目标不可用的行记录 `WARN` 日志并跳过，输出采用 YAML 单引号转义）。桌面流量的私网直连和 TUN `100.64.0.0/10` 规则由模板提供，随包模板见 `packaging/rules.txt`；文件缺失时仅保留配置派生的门户 IP 直连与末尾自动 `MATCH` 兜底。代理页提供「编辑分流规则 (rules.txt)」快捷按钮打开文件（保存后重新开关代理或刷新订阅生效）。
+- 规则生成顺序与生效边界：生成的 `proxy-mihomo.yaml` 显式写入 `find-process-mode: strict`，先执行热点目标过滤、热点直连选择及模式选择。规则模式下再按 **1) `bypass_processes.txt` 进程直连规则（仅 `network_proxy=true`）→ 2) 门户直连（域名 `DOMAIN`，IPv4 `/32`，IPv6 `/128`） → 3) `rules.txt` 自定义分流规则 → 4) 订阅 `rules:`（仅 `network_proxy=true` 且有订阅规则，目标自动改写：`DIRECT`→`dual-direct`/`DIRECT`、`REJECT`/`REJECT-DROP`/`PASS` 保留、其余→`proxy-select`）→ 5) 末尾自动兜底 `MATCH`** 顺序生成。`mode="global"` 保留前置热点策略，按进程直连与自定义分流规则均不生效。进程识别依赖系统权限（管理员 / TUN 模式已满足），非管理员系统代理模式下若目标为高权限/服务进程或短连接查询失败，将静默回落到后续规则。
 - 切换开关或在 `network_proxy=true` 运行态修改 `bypass_processes` 会重新生成配置并重启 mihomo，`api_ready` 短暂 false（约 1–2s），之后自动恢复。
 
 ### 其它 POST
@@ -81,6 +98,7 @@ GUI 从当前进程的宿主 DLL 获取实际回环端口和实例凭据。每�
 ## 核心服务托管与退出保护
 - 单 exe 架构：`ESNetauth_Pro.exe`（Avalonia GUI）在同进程内通过 P/Invoke 加载 `ESNetauthProHost.dll`。
 - 启动顺序：定位 `config.json` 并切换工作目录 → 调用 `esnetauth_host_start(configPath, null)` 在后台线程拉起本地回环 HTTP API（默认 `127.0.0.1:8888`）→ 轮询 `GET /api/status/sys` 建立连接。
+- 「设置 → 通用 → 本地 API 端口」保存首选值，冲突时自动选择空闲端口。GUI 根据实际宿主端口发送请求，按已生效修订和首选值确认保存结果。只改端口时提交 `set.web_port`，保留账号和会话。
 - 隐藏到任务栏托盘：不停止进程内核心服务、不注销认证。
 - 正常退出（X 选退出 / 托盘退出 / Windows 关机注销 / 外部触发 `POST /api/shutdown {"exit":true}`）：先通过 `POST /api/shutdown` 执行关闭保护（关系统代理 → 关 TUN → 停 mihomo → 注销所有网卡会话，结果汇总在 main_logout_ok 和 main_logout_error）；确认退出后发送 `POST /api/shutdown {"exit":true}`（内嵌模式不调用 `ExitProcess`，仅标记 `exit_requested` 并退出后台线程），GUI（含托盘隐藏态）在主动退出或轮询检测到 `exit_requested` 后调用 `esnetauth_host_stop_timeout()` 有界等待清理完成，最后执行 `Application.Shutdown()`。
 - GUI 本地偏好（`close_behavior`、`start_minimized_to_tray`）保存于 `gui-settings.json`；开机自启动写入 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\ESNetauth_Pro`（开启/关闭时自动清理旧 `ESNetauth_Pro_Gui` 键值；若旧键仍指向旧 GUI 路径则视为未启用）。

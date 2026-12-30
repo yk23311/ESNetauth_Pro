@@ -1,0 +1,34 @@
+$ErrorActionPreference = 'Stop'
+# Load only the pure release metadata function. Never invoke the compiler or installer.
+$root = Split-Path -Parent $PSScriptRoot
+$scriptFile = Join-Path $root 'installer\build_installer.ps1'
+$project = Join-Path $root 'gui\ESNetauthPro.Gui\ESNetauthPro.Gui.csproj'
+$errors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($scriptFile, [ref]$null, [ref]$errors)
+if ($errors.Count) { throw ($errors | Out-String) }
+$function = $ast.Find({
+    param($node)
+    $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+        $node.Name -eq 'Get-EsnPackageInfo'
+}, $false)
+if (!$function) { throw 'Missing Get-EsnPackageInfo' }
+$getInfo = $function.Body.GetScriptBlock()
+$default = & $getInfo $project
+if ($default.Version -cne ([xml][IO.File]::ReadAllText($project)).Project.PropertyGroup.Version) {
+    throw 'Default version must come from the GUI project'
+}
+foreach ($version in @('3.1.0', '3.1.0-rc1', '3.1.0-beta.2', '3.1.0-rc.2+local')) {
+    $package = & $getInfo $project $version
+    $zip = "ESNetauth_Pro-v$version-win-x64.zip"
+    if ($package.Version -cne $version -or $package.AssemblyVersion -cne '3.1.0.0' -or
+        $package.ZipName -cne $zip -or
+        $package.RemoteUrl -cne "https://github.com/yk23311/ESNetauth_Pro/releases/download/v$version/$zip") {
+        throw "Incorrect release metadata for $version"
+    }
+}
+if ((& $getInfo $project '3.1.0.4-rc1').AssemblyVersion -cne '3.1.0.4') { throw 'Lost fourth component' }
+foreach ($version in @('3.1.0-', '3.1.0-rc..1', '3.1.0.99999', '3.1.0/../beta')) {
+    try { $null = & $getInfo $project $version } catch { continue }
+    throw "Invalid release version accepted: $version"
+}
+Write-Host "PASS Release metadata, GUI default $($default.Version), local names, versioned GitHub links and numeric fields."

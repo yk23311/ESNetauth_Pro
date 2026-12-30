@@ -94,6 +94,7 @@ struct na_proxy {
     char bound_interface[sizeof ((na_adapter_t*)0)->name];
     unsigned bound_type;
     bool waiting_for_links;
+    bool waiting_for_primary;
     bool pause_pending;
     char journal_path[1100];
     uint32_t provider_generation;
@@ -108,8 +109,9 @@ struct na_proxy {
     char mode[16];
     bool want_system_proxy;
     bool want_tun;
-    bool link_aggregation; /* 直连和节点出站共用可用线路 */
+    bool link_aggregation; /* 直连按可用线路加权分配 */
     bool network_proxy;    /* 网络代理：使用订阅节点 */
+    bool pin_proxy;        /* 订阅节点、健康检查和测速只走主网卡 */
     struct bypass_list bypass;
     char updated_at[40];
     unsigned long long upload, download, total;
@@ -288,6 +290,11 @@ static bool detect_mihomo(struct na_proxy* p);
 static bool proxy_core_needed(const struct na_proxy* p)
 {
     return p->link_aggregation || p->network_proxy;
+}
+
+static bool proxy_pinned(const struct na_proxy* p)
+{
+    return p->network_proxy && p->pin_proxy;
 }
 
 typedef struct { char* data; size_t len, cap; bool failed; } abuf;
@@ -805,6 +812,7 @@ static void settings_defaults(struct na_proxy* p)
     p->want_tun = false;
     p->link_aggregation = false;
     p->network_proxy = false;
+    p->pin_proxy = false;
     memset(&p->bypass, 0, sizeof(p->bypass));
 }
 
@@ -844,6 +852,7 @@ static bool settings_save(struct na_proxy* p)
     na_json_write(&w, ",\n\"system_proxy\":%s,\n\"tun\":%s,\n\"link_aggregation\":%s,\n\"network_proxy\":%s,\n\"enabled\":%s",
                   jb(p->want_system_proxy), jb(p->want_tun), jb(p->link_aggregation), jb(p->network_proxy),
                   jb(proxy_core_needed(p)));
+    na_json_write(&w, ",\n\"pin_proxy\":%s", jb(p->pin_proxy));
     na_json_write(&w, ",\n\"updated_at\":");
     na_json_write_string(&w, p->updated_at);
     na_json_write(&w, ",\n\"upload\":%llu,\n\"download\":%llu,\n\"total\":%llu,\n\"expire\":%lld",
@@ -910,6 +919,7 @@ static void settings_load(struct na_proxy* p)
         set_text(p->mode, sizeof p->mode, s);
     p->want_system_proxy = na_json_bool(na_json_get(j, "system_proxy"), false);
     p->want_tun = na_json_bool(na_json_get(j, "tun"), false);
+    p->pin_proxy = na_json_bool(na_json_get(j, "pin_proxy"), false);
     const na_json_t* la_node = na_json_get(j, "link_aggregation");
     const na_json_t* np_node = na_json_get(j, "network_proxy");
     if (la_node != NULL || np_node != NULL) {
@@ -1395,7 +1405,7 @@ static const char* rule_type_reject_reason(const char* type)
         return "不支持 RULE-SET 规则（未配置 rule-providers）";
     }
     if (strcmp(type, "SUB-RULE") == 0) {
-        return "不支持 SUB-RULE 规则（未配置 sub-rules）";
+        return "不支持自定义 SUB-RULE 规则（子规则仅供内置策略使用）";
     }
     static const char* const allowed[] = {
         "DOMAIN",
@@ -1836,7 +1846,7 @@ static bool emit_rules(abuf* out, const char* sub, const char* direct_target, co
         memcpy(type, ts, tlen);
         type[tlen] = '\0';
 
-        /* The generated profile has neither rule-providers nor sub-rules.
+        /* The profile does not import external rule providers or sub-rules.
          * Dropping one can silently change an explicit reject/direct into a proxy route. */
         if (strcmp(type, "RULE-SET") == 0 || strcmp(type, "SUB-RULE") == 0) {
             free(rbuf.data);
@@ -2065,17 +2075,48 @@ static void emit_portal(void* ctx, const char* portal)
     }
 }
 
+/* Native direct/global skip all rules. Keep the guard ahead of a selector
+ * in rule mode. PASS resumes normal per-process, portal and user routing.
+ * The relay uses 127.0.0.2 for normal routing or .3 for the direct uplink. */
+static const char* mode_target(const struct na_proxy* p, const char* mode)
+{
+    if (strcmp(mode, "global") == 0)
+        return p->network_proxy ? "na-global" : (p->link_aggregation ? "dual-direct" : "DIRECT");
+    return strcmp(mode, "direct") == 0 ? "DIRECT" : "PASS";
+}
+
+static void emit_hotspot_guard(abuf* b)
+{
+    abuf_adds(b, "\nsub-rules:\n  na-hotspot:\n"
+                 "    - DOMAIN-SUFFIX,localhost,REJECT\n"
+                 "    - DOMAIN-SUFFIX,local,REJECT\n"
+                 "    - DST-PORT,7899/9099/8888,REJECT\n"
+                 "    - IP-CIDR,0.0.0.0/8,REJECT\n"
+                 "    - IP-CIDR,127.0.0.0/8,REJECT\n"
+                 "    - IP-CIDR,10.0.0.0/8,REJECT\n"
+                 "    - IP-CIDR,100.64.0.0/10,REJECT\n"
+                 "    - IP-CIDR,169.254.0.0/16,REJECT\n"
+                 "    - IP-CIDR,172.16.0.0/12,REJECT\n"
+                 "    - IP-CIDR,192.168.0.0/16,REJECT\n"
+                 "    - IP-CIDR,198.18.0.0/15,REJECT\n"
+                 "    - IP-CIDR,224.0.0.0/3,REJECT\n"
+                 "    - IP-CIDR6,::/0,REJECT\n");
+}
+
 static char* build_config_with_nics(struct na_proxy* p, const struct nics* n, const char* sub,
                                     char* err, size_t errcap)
 {
     const bool la = p->link_aggregation;
     const bool dynamic = la && n->dynamic;
     const bool np = p->network_proxy;
+    const bool pin = proxy_pinned(p);
     const bool primary = !la && n->primary[0];
     const bool main_is_wifi = primary ? n->primary_type == NA_IF_TYPE_WIFI : p->app->main_nic == NA_NIC_WIFI;
     const bool need_eth = la || (primary ? n->primary_type == NA_IF_TYPE_ETHERNET : !main_is_wifi);
     const bool need_wifi = la || main_is_wifi;
     const char* main_direct = need_wifi ? "wifi-direct" : need_eth ? "eth-direct" : "main-direct";
+    const char* pin_name = dynamic || n->primary[0] ? n->primary : (main_is_wifi ? n->wifi : n->eth);
+    const bool wait_primary = pin && !pin_name[0];
     if (!dynamic && !primary && ((need_eth && n->eth[0] == '\0') || (need_wifi && n->wifi[0] == '\0'))) {
         snprintf(err, errcap, "%s",
                  la ? "需要已连接的以太网和 Wi-Fi 网卡"
@@ -2083,12 +2124,15 @@ static char* build_config_with_nics(struct na_proxy* p, const struct nics* n, co
         return NULL;
     }
     abuf b = {0};
-    abuf_printf(&b, "mixed-port: %d\nallow-lan: false\nbind-address: 127.0.0.1\nmode: %s\nlog-level: info\n"
+    abuf_printf(&b, "mixed-port: %d\nallow-lan: false\nbind-address: 127.0.0.1\nmode: rule\nlog-level: info\n"
                     "find-process-mode: strict\n"
                     "ipv6: false\nexternal-controller: 127.0.0.1:%d\nsecret: %s\nprofile:\n  store-selected: true\n"
                     "geo-auto-update: false\n\n",
-                PROXY_PORT, p->mode, PROXY_API_PORT, p->secret);
-    if (!dynamic) abuf_adds(&b, "proxies:");
+                PROXY_PORT, PROXY_API_PORT, p->secret);
+    if (!dynamic || np) abuf_adds(&b, "proxies:");
+    /* A node without UDP support must not fall through to the user's
+     * DIRECT rules in global mode. Rematch into a closed two-rule list. */
+    if (np) abuf_adds(&b, "\n  - name: na-global\n    type: rematch\n    target-sub-rule: na-global-only");
     if (primary) {
         abuf_printf(&b, "\n  - name: %s\n    type: direct\n    interface-name: ", main_direct);
         abuf_yaml_dq(&b, n->primary);
@@ -2100,32 +2144,56 @@ static char* build_config_with_nics(struct na_proxy* p, const struct nics* n, co
         abuf_adds(&b, "\n  - name: wifi-direct\n    type: direct\n    interface-name: ");
         abuf_yaml_dq(&b, n->wifi);
     }
+    if (pin && la && !wait_primary) {
+        /* The primary may be outside na-links, or one of several equal-type
+         * cards. Never use a type selector or a round-robin slot to bind it. */
+        abuf_adds(&b, "\n  - name: na-primary-direct\n    type: direct\n    interface-name: ");
+        abuf_yaml_dq(&b, pin_name);
+    }
     if (np || dynamic) abuf_adds(&b, "\n\nproxy-providers:\n");
     if (dynamic) {
         abuf_adds(&b, "  na-links:\n    type: file\n    path: ./" PROXY_ROUTES_FILE
                       "\n    health-check:\n      enable: false\n");
     }
-    if (np) {
-        abuf_adds(&b, "  sub:\n    type: file\n    path: ./" PROXY_NODES_FILE "\n    health-check:\n      enable: true\n"
+    if (wait_primary) {
+        /* Keep the rules and the working aggregate. With the whole sub
+         * provider absent, no node can be dialled even by a background check. */
+        abuf_adds(&b, "\nproxy-groups:\n"
+                      "  - name: proxy-select\n    type: select\n    proxies: [REJECT]\n"
+                      "  - name: proxy-auto\n    type: select\n    proxies: [REJECT]\n");
+    } else if (np) {
+        abuf_adds(&b, "  sub:\n    type: file\n    path: ./" PROXY_NODES_FILE "\n");
+        /* These internal adapters re-enter the rule engine or DNS relay
+         * without using the provider's outbound dialer. */
+        if (pin) abuf_adds(&b, "    exclude-type: 'rematch|dns'\n");
+        abuf_adds(&b, "    health-check:\n      enable: true\n"
                       "      url: " PROXY_HEALTH_URL "\n      interval: 600\n    override:\n      dialer-proxy: ");
-        abuf_adds(&b, la ? "dual-direct" : main_direct);
+        abuf_adds(&b, la ? (pin ? "na-primary-direct" : "dual-direct") : main_direct);
+        if (pin) {
+            /* Some node types (e.g. direct) consume interface-name directly. */
+            abuf_adds(&b, "\n      interface-name: ");
+            abuf_yaml_dq(&b, pin_name);
+        }
         abuf_adds(&b, "\n");
-        if (need_eth) {
+        if (need_eth && !pin) {
             abuf_adds(&b, "  sub-delay-eth:\n    type: file\n    path: ./" PROXY_NODES_FILE "\n    health-check:\n"
                           "      enable: false\n    override:\n      additional-prefix: \"[E] \"\n      dialer-proxy: eth-direct\n");
         }
-        if (need_wifi) {
+        if (need_wifi && !pin) {
             abuf_adds(&b, "  sub-delay-wifi:\n    type: file\n    path: ./" PROXY_NODES_FILE "\n    health-check:\n"
                           "      enable: false\n    override:\n      additional-prefix: \"[W] \"\n      dialer-proxy: wifi-direct\n");
         }
         abuf_adds(&b, "\nproxy-groups:\n"
                       "  - name: proxy-select\n    type: select\n    use: [sub]\n    proxies: [proxy-auto]\n"
-                      "  - name: proxy-auto\n    type: url-test\n    use: [sub]\n    url: " PROXY_HEALTH_URL "\n    interval: 600\n    tolerance: 50\n");
+                      "  - name: proxy-auto\n    type: url-test\n    use: [sub]\n");
+        /* Without an explicit URL the group inherits sub's health check. */
+        abuf_adds(&b, pin ? "    empty-fallback: REJECT\n    tolerance: 50\n"
+                          : "    url: " PROXY_HEALTH_URL "\n    interval: 600\n    tolerance: 50\n");
         const char* checks = dynamic ? "" : "    url: " PROXY_HEALTH_URL "\n    interval: 86400\n";
-        if (need_eth)
+        if (need_eth && !pin)
             abuf_printf(&b, "  - name: delay-eth\n    type: url-test\n    use: [sub-delay-eth]\n%s"
                             "    lazy: true\n    hidden: true\n", checks);
-        if (need_wifi)
+        if (need_wifi && !pin)
             abuf_printf(&b, "  - name: delay-wifi\n    type: url-test\n    use: [sub-delay-wifi]\n%s"
                             "    lazy: true\n    hidden: true\n", checks);
     } else if (la) {
@@ -2144,13 +2212,31 @@ static char* build_config_with_nics(struct na_proxy* p, const struct nics* n, co
         abuf_adds(&b, "  - name: dual-direct\n    type: load-balance\n    strategy: round-robin\n    proxies: [eth-direct, wifi-direct]\n"
                       "    url: http://connect.rom.miui.com/generate_204\n    interval: 20\n    lazy: false\n");
     }
+    if (np || la) {
+        const char* global = mode_target(p, "global");
+        const char* first = mode_target(p, p->mode);
+        abuf_printf(&b, "  - name: na-mode\n    type: select\n    hidden: true\n    proxies: [%s, %s, %s]\n",
+                    first, strcmp(first, "PASS") == 0 ? "DIRECT" : "PASS",
+                    strcmp(first, global) == 0 ? "DIRECT" : global);
+    }
     if (p->want_tun) {
-        abuf_adds(&b, "\ntun:\n  enable: true\n  stack: system\n  auto-route: true\n  auto-detect-interface: true\n"
+        /* Keep the local hotspot subnet reachable via its on-link route.
+         * No strict-route firewall or DNS changes to Windows ICS. */
+        abuf_adds(&b, "\ntun:\n  enable: true\n  device: ESNetauth-TUN\n  stack: system\n"
+                      "  auto-route: true\n  auto-detect-interface: true\n  strict-route: false\n"
                       "  dns-hijack:\n    - any:53\n"
                       "dns:\n  enable: true\n  ipv6: false\n  enhanced-mode: fake-ip\n  fake-ip-range: 198.18.0.1/16\n"
                       "  default-nameserver: [223.5.5.5, 119.29.29.29]\n  nameserver: [223.5.5.5, 119.29.29.29]\n");
     }
+    if (np || la) emit_hotspot_guard(&b);
+    if (np) abuf_adds(&b, "  na-global-only:\n    - MATCH,proxy-select\n    - MATCH,REJECT\n");
     abuf_adds(&b, "\nrules:\n");
+    if (np || la) {
+        abuf_printf(&b, "  - SUB-RULE,(SRC-IP-CIDR,127.0.0.2/31),na-hotspot\n"
+                        "  - SRC-IP-CIDR,127.0.0.3/32,%s\n"
+                        "  - NETWORK,tcp,na-mode\n"
+                        "  - NETWORK,udp,na-mode\n", la ? "dual-direct" : main_direct);
+    }
     bypass_reload_for_config(p);
     if (np) {
         for (size_t i = 0; i < p->bypass.count; ++i) {
@@ -2204,8 +2290,10 @@ static char* build_config_with_nics(struct na_proxy* p, const struct nics* n, co
 static char* build_config(struct na_proxy* p, bool dynamic, const char* sub, char* err, size_t errcap)
 {
     struct nics n = {.dynamic = dynamic};
-    if (dynamic) return build_config_with_nics(p, &n, sub, err, errcap);
-    if (!p->link_aggregation && p->app->links &&
+    const bool pin = proxy_pinned(p);
+    p->waiting_for_primary = false;
+    if (dynamic && !pin) return build_config_with_nics(p, &n, sub, err, errcap);
+    if ((!p->link_aggregation || pin) && p->app->links &&
         na_links_primary(p->app, n.primary, sizeof n.primary, &n.primary_type)) {
         if (!n.primary[0] || rule_part_has_ctrl(n.primary)) {
             snprintf(err, errcap, "主网卡名称无效");
@@ -2213,6 +2301,14 @@ static char* build_config(struct na_proxy* p, bool dynamic, const char* sub, cha
         }
         set_text(p->bound_interface, sizeof p->bound_interface, n.primary);
         p->bound_type = n.primary_type;
+    } else if (pin && p->app->links) {
+        p->waiting_for_primary = true;
+        p->bound_interface[0] = '\0';
+        p->bound_type = 0;
+        if (!dynamic) {
+            snprintf(err, errcap, "主网卡不可用，恢复后将自动启动网络代理");
+            return NULL;
+        }
     } else {
         (void)na_win32_visit_adapters(visit_nic, &n);
         const bool wifi = p->app->main_nic == NA_NIC_WIFI;
@@ -2423,6 +2519,7 @@ static void pause_routes(struct na_proxy* p)
 static void wait_for_links(struct na_proxy* p, uint64_t generation)
 {
     p->waiting_for_links = true;
+    p->waiting_for_primary = false;
     set_routes(p, (struct route_config){.generation = generation});
     set_text(p->last_error, sizeof p->last_error, "暂无可用于聚合的线路，线路恢复后将自动启动代理");
     pause_routes(p);
@@ -2444,6 +2541,7 @@ static bool proxy_start(struct na_proxy* p, char* err, size_t errcap)
     }
     if (p->running) return true;
     p->waiting_for_links = false;
+    p->waiting_for_primary = false;
     p->routes_due = 0;
     if (p->mihomo_path[0] == '\0' || !file_exists(p->mihomo_path)) {
         (void)detect_mihomo(p);
@@ -2512,7 +2610,14 @@ static bool proxy_start(struct na_proxy* p, char* err, size_t errcap)
     free(list.items);
     char* cfg = build_config(p, dynamic, sub, err, errcap);
     free(sub);
-    if (!cfg) { free(routes.yaml); return false; }
+    if (!cfg) {
+        free(routes.yaml);
+        if (dynamic || !p->waiting_for_primary) return false;
+        set_text(p->last_error, sizeof p->last_error, err);
+        set_routes(p, (struct route_config){0});
+        pause_routes(p);
+        return true;
+    }
     if (!na_pf_file_replace_private(p->yaml_path, cfg, strlen(cfg))) {
         snprintf(err, errcap, "无法写入代理配置");
         free(cfg);
@@ -2576,6 +2681,7 @@ static bool proxy_start(struct na_proxy* p, char* err, size_t errcap)
 
 static bool proxy_terminate(struct na_proxy* p)
 {
+    if (p->job && !p->job->url[0]) job_detach(p, "代理内核已切换，测速已取消");
     bool stopped = true;
     bool core_stopped = true;
     if (mihomo_dll_loaded() && g_mihomo.stop != NULL) {
@@ -2625,20 +2731,9 @@ static bool proxy_stop_for_restart(struct na_proxy* p, char* err, size_t errcap)
 static bool change_mode(struct na_proxy* p, const char* mode)
 {
     hresp r = {0};
-    /* Set the selector before changing mode so a rejected selector does not
-     * expose the previous global target. */
-    if (strcmp(mode, "global") == 0) {
-        const char* pick = p->network_proxy ? "proxy-select" : (p->link_aggregation ? "dual-direct" : "DIRECT");
-        char selection[64];
-        snprintf(selection, sizeof selection, "{\"name\":\"%s\"}", pick);
-        const bool selected = api_request(p, L"PUT", L"/proxies/GLOBAL", selection, strlen(selection), &r)
-                           && (r.status == 200 || r.status == 204);
-        hresp_free(&r);
-        if (!selected) return false;
-    }
     char payload[64];
-    snprintf(payload, sizeof payload, "{\"mode\":\"%s\"}", mode);
-    const bool ok = api_request(p, L"PATCH", L"/configs", payload, strlen(payload), &r)
+    snprintf(payload, sizeof payload, "{\"name\":\"%s\"}", mode_target(p, mode));
+    const bool ok = api_request(p, L"PUT", L"/proxies/na-mode", payload, strlen(payload), &r)
                  && (r.status == 200 || r.status == 204);
     hresp_free(&r);
     return ok;
@@ -2715,6 +2810,16 @@ static bool refresh_routes(struct na_proxy* p, uint64_t now)
     return false;
 }
 
+/* Primary eligibility is independent of aggregate membership and weights. */
+static bool primary_changed(const struct na_proxy* p)
+{
+    char name[sizeof p->bound_interface];
+    unsigned type;
+    if (!na_links_primary(p->app, name, sizeof name, &type))
+        return proxy_pinned(p) && !p->waiting_for_primary;
+    return p->waiting_for_primary || type != p->bound_type || strcmp(name, p->bound_interface);
+}
+
 void na_proxy_tick(na_web_t* app)
 {
     struct na_proxy* p = app->proxy;
@@ -2752,21 +2857,15 @@ void na_proxy_tick(na_web_t* app)
                 p->want_tun = false;
                 settings_save(p);
             }
-        } else if (p->routes.yaml && !refresh_routes(p, now)) {
-            return;
-        } else if (!p->link_aggregation && app->links && now >= p->next_primary_check) {
-            /* Network-proxy-only mode may have used the legacy interface
-             * before the selected card's first online probe completed. */
+        } else if (app->links && (proxy_pinned(p) || (!p->link_aggregation && now >= p->next_primary_check))) {
             p->next_primary_check = now + 1000;
-            char name[sizeof p->bound_interface];
-            unsigned type;
-            if (na_links_primary(app, name, sizeof name, &type) &&
-                (strcmp(name, p->bound_interface) || type != p->bound_type)) {
+            if (primary_changed(p)) {
                 char err[320] = {0};
                 if (!na_proxy_on_main_nic_changed(app, err, sizeof err)) na_web_log(app, NA_LOG_WARN, err);
                 return;
             }
         }
+        if (p->running && p->routes.yaml && !refresh_routes(p, now)) return;
         if (p->running && !p->api_ready && now >= p->next_api_probe) {
             p->next_api_probe = now + 400;
             if (api_version_ok(p)) {
@@ -2778,6 +2877,8 @@ void na_proxy_tick(na_web_t* app)
             if (na_links_generation(app) == p->routes.generation) return;
             if (!p->routes_due) p->routes_due = now + PROXY_ROUTES_DEBOUNCE_MS;
             if (now < p->routes_due) return;
+        } else if (p->waiting_for_primary && !p->link_aggregation && proxy_pinned(p)) {
+            if (!primary_changed(p)) return;
         } else if (now < p->next_retry) return;
         char err[256] = {0};
         (void)start_or_restore(p, err, sizeof err);
@@ -2902,7 +3003,7 @@ static bool restart_after_change(na_web_t* app, char* err, size_t errcap)
 
 bool na_proxy_on_main_nic_changed(na_web_t* app, char* err, size_t errcap)
 {
-    if (app->proxy && app->proxy->link_aggregation && app->proxy->routes.yaml) {
+    if (app->proxy && app->proxy->link_aggregation && app->proxy->routes.yaml && !proxy_pinned(app->proxy)) {
         if (err && errcap) err[0] = '\0';
         return true;
     }
@@ -2939,6 +3040,8 @@ static char* status_json(struct na_proxy* p)
     na_json_write(&w, "\"link_aggregation\":%s,\"network_proxy\":%s,\"enabled\":%s,\"main_nic\":\"%s\",",
                   jb(p->link_aggregation), jb(p->network_proxy), jb(proxy_core_needed(p)),
                   na_web_nic_name(p->app->main_nic));
+    na_json_write(&w, "\"pin_proxy\":%s,\"waiting_for_primary\":%s,",
+                  jb(p->pin_proxy), jb(proxy_pinned(p) && p->waiting_for_primary));
     na_json_write(&w, "\"proxy_port\":%d,\"api_port\":%d,", PROXY_PORT, PROXY_API_PORT);
     na_json_write(&w, "\"stop_unconfirmed\":%s,", jb(p->stop_unconfirmed));
     na_json_write(&w, "\"waiting_for_links\":%s,\"aggregation_count\":%zu,",
@@ -3322,10 +3425,12 @@ void na_proxy_api_settings(const na_http_request_in_t* req, na_http_reply_t* res
     }
     const na_json_t* la_node = na_json_get(body, "link_aggregation");
     const na_json_t* np_node = na_json_get(body, "network_proxy");
+    const na_json_t* pin_node = na_json_get(body, "pin_proxy");
     const na_json_t* bp_node = na_json_get(body, "bypass_processes");
-    if ((la_node != NULL && !na_json_is_bool(la_node)) || (np_node != NULL && !na_json_is_bool(np_node))) {
+    if ((la_node && !na_json_is_bool(la_node)) || (np_node && !na_json_is_bool(np_node)) ||
+        (pin_node && !na_json_is_bool(pin_node))) {
         na_json_free(body);
-        na_web_error_detail(res, 400, "link_aggregation / network_proxy 必须是布尔值");
+        na_web_error_detail(res, 400, "link_aggregation / network_proxy / pin_proxy 必须是布尔值");
         return;
     }
     struct bypass_list new_bypass = p->bypass;
@@ -3344,15 +3449,18 @@ void na_proxy_api_settings(const na_http_request_in_t* req, na_http_reply_t* res
     if (mode != NULL) set_text(new_mode, sizeof new_mode, mode);
     const bool new_la = la_node != NULL ? na_json_bool(la_node, false) : p->link_aggregation;
     const bool new_np = np_node != NULL ? na_json_bool(np_node, false) : p->network_proxy;
+    const bool new_pin = pin_node ? na_json_bool(pin_node, false) : p->pin_proxy;
     na_json_free(body);
 
     char old_mode[16];
     set_text(old_mode, sizeof old_mode, p->mode);
-    const bool old_la = p->link_aggregation, old_np = p->network_proxy;
+    const bool old_la = p->link_aggregation, old_np = p->network_proxy, old_pin = p->pin_proxy;
+    const bool old_system = p->want_system_proxy, old_tun = p->want_tun;
     const struct bypass_list old_bypass = p->bypass;
 
     const bool retry_close = !new_la && !new_np && (p->stop_unconfirmed || p->prev_saved);
-    const bool flags_changed = new_la != old_la || new_np != old_np || retry_close;
+    const bool pin_changed = new_pin != old_pin;
+    const bool flags_changed = new_la != old_la || new_np != old_np || retry_close || (pin_changed && new_np);
     const bool mode_changed = new_mode[0] != '\0' && strcmp(new_mode, p->mode) != 0;
     if (mode_changed && p->running && !p->api_ready) {
         na_web_error_detail(res, 409, "代理内核尚未就绪，请稍后切换模式");
@@ -3381,97 +3489,58 @@ void na_proxy_api_settings(const na_http_request_in_t* req, na_http_reply_t* res
         }
     }
 
-    /* mode 先行设置：proxy_start 会用它生成 YAML；失败时连同 bypass 文件一并回滚。 */
+    /* Persist a pin change before touching a live core. In particular, a
+     * failed save must not briefly start unpinned background health checks. */
+    char err[256] = {0};
+    unsigned error_status = 0;
+    bool restore_disk = false;
+    bool restart_failed = false;
     if (new_mode[0] != '\0') set_text(p->mode, sizeof p->mode, new_mode);
-    if (flags_changed) {
-        const bool need = new_la || new_np;
-        p->link_aggregation = new_la;
-        p->network_proxy = new_np;
-        if (need) {
-            char err[256] = {0};
-            bool ok_restart = true;
-            if (p->running) {
-                ok_restart = proxy_stop_for_restart(p, err, sizeof err);
-            }
-            if (!ok_restart || !proxy_start(p, err, sizeof err)) {
-                p->link_aggregation = old_la;
-                p->network_proxy = old_np;
-                set_text(p->mode, sizeof p->mode, old_mode);
-                p->bypass = old_bypass;
-                if (wrote_bypass) {
-                    if (prev_bp_existed && prev_bp_raw != NULL) {
-                        (void)na_pf_file_replace(p->bypass_path, prev_bp_raw, prev_bp_len);
-                    } else if (!prev_bp_existed) {
-                        (void)na_pf_file_delete(p->bypass_path);
-                    }
-                }
-                free(prev_bp_raw);
-                settings_save(p);
-                snprintf(p->last_error, sizeof p->last_error, "%s", err);
-                if ((old_la || old_np) && !p->running) {
-                    char e2[256] = {0};
-                    (void)start_or_restore(p, e2, sizeof e2);
-                }
-                na_web_error_detail(res, 400, err);
-                return;
-            }
-        } else {
-            p->want_system_proxy = false;
-            p->want_tun = false;
-            if (p->waiting_for_links) p->last_error[0] = '\0';
-            p->waiting_for_links = false;
-            const bool restored = restore_system_proxy(p);
-            if (restored) p->pause_pending = false;
-            if (!proxy_terminate(p) || !restored) {
-                free(prev_bp_raw);
-                (void)settings_save(p);
-                na_web_error_detail(res, 500, "关闭代理未完成，请查看日志并重试");
-                return;
-            }
-            na_web_log(app, NA_LOG_INFO, "链路聚合/网络代理已全部关闭，内核已停止");
+    p->link_aggregation = new_la;
+    p->network_proxy = new_np;
+    p->pin_proxy = new_pin;
+    if (flags_changed && !proxy_core_needed(p)) {
+        p->want_system_proxy = false;
+        p->want_tun = false;
+    }
+    if (pin_changed) {
+        if (!settings_save(p)) {
+            p->want_system_proxy = old_system;
+            p->want_tun = old_tun;
+            error_status = 500;
+            snprintf(err, sizeof err, "代理设置未保存到磁盘，已保留原设置");
+            goto rollback_settings;
         }
-    } else if (bypass_changed) {
-        if (p->running && p->network_proxy) {
-            char err[256] = {0};
-            if (!proxy_stop_for_restart(p, err, sizeof err) || !proxy_start(p, err, sizeof err)) {
-                set_text(p->mode, sizeof p->mode, old_mode);
-                p->bypass = old_bypass;
-                if (wrote_bypass) {
-                    if (prev_bp_existed && prev_bp_raw != NULL) {
-                        (void)na_pf_file_replace(p->bypass_path, prev_bp_raw, prev_bp_len);
-                    } else if (!prev_bp_existed) {
-                        (void)na_pf_file_delete(p->bypass_path);
-                    }
-                }
-                free(prev_bp_raw);
-                if (mode_changed) settings_save(p);
-                snprintf(p->last_error, sizeof p->last_error, "%s", err);
-                if (!p->running) {
-                    char e2[256] = {0};
-                    (void)start_or_restore(p, e2, sizeof e2);
-                }
-                na_web_error_detail(res, 400, err);
-                return;
-            }
-        } else if (mode_changed && p->api_ready && !change_mode(p, p->mode)) {
-            set_text(p->mode, sizeof p->mode, old_mode);
-            p->bypass = old_bypass;
-            if (wrote_bypass && prev_bp_raw) (void)na_pf_file_replace(p->bypass_path, prev_bp_raw, prev_bp_len);
-            else if (wrote_bypass && !prev_bp_existed) (void)na_pf_file_delete(p->bypass_path);
+        restore_disk = true;
+    }
+    if (flags_changed && !proxy_core_needed(p)) {
+        if (p->waiting_for_links || p->waiting_for_primary) p->last_error[0] = '\0';
+        p->waiting_for_links = p->waiting_for_primary = false;
+        const bool restored = restore_system_proxy(p);
+        if (restored) p->pause_pending = false;
+        if (!proxy_terminate(p) || !restored) {
+            /* Never re-enable the core to roll back an incomplete shutdown. */
+            p->pin_proxy = old_pin;
             free(prev_bp_raw);
-            na_web_error_detail(res, 502, "代理内核拒绝切换模式");
+            (void)settings_save(p);
+            na_web_error_detail(res, 500, "关闭代理未完成，请查看日志并重试");
             return;
         }
-    } else if (mode_changed) {
-        if (p->api_ready && !change_mode(p, p->mode)) {
-            set_text(p->mode, sizeof p->mode, old_mode);
-            free(prev_bp_raw);
-            na_web_error_detail(res, 502, "代理内核拒绝切换模式");
-            return;
+        na_web_log(app, NA_LOG_INFO, "链路聚合/网络代理已全部关闭，内核已停止");
+    } else if (flags_changed || (bypass_changed && p->running && p->network_proxy)) {
+        if ((p->running && !proxy_stop_for_restart(p, err, sizeof err)) || !proxy_start(p, err, sizeof err)) {
+            error_status = 400;
+            restart_failed = true;
+            restore_disk = flags_changed || mode_changed;
+            goto rollback_settings;
         }
+    } else if (mode_changed && p->api_ready && !change_mode(p, p->mode)) {
+        error_status = 502;
+        snprintf(err, sizeof err, "代理内核拒绝切换模式");
+        goto rollback_settings;
     }
     free(prev_bp_raw);
-    if ((flags_changed || mode_changed) && !settings_save(p)) {
+    if (!pin_changed && (flags_changed || mode_changed) && !settings_save(p)) {
         snprintf(p->last_error, sizeof p->last_error,
                  "设置未保存到磁盘，当前内核%s，链路聚合%s，网络代理%s，生效模式 %s",
                  p->running ? "运行中" : "已停止", p->link_aggregation ? "开" : "关",
@@ -3480,6 +3549,27 @@ void na_proxy_api_settings(const na_http_request_in_t* req, na_http_reply_t* res
         return;
     }
     reply_status(p, res);
+    return;
+
+rollback_settings:
+    p->link_aggregation = old_la;
+    p->network_proxy = old_np;
+    p->pin_proxy = old_pin;
+    set_text(p->mode, sizeof p->mode, old_mode);
+    p->bypass = old_bypass;
+    if (wrote_bypass && prev_bp_raw) (void)na_pf_file_replace(p->bypass_path, prev_bp_raw, prev_bp_len);
+    else if (wrote_bypass && !prev_bp_existed) (void)na_pf_file_delete(p->bypass_path);
+    free(prev_bp_raw);
+    if (restore_disk && !settings_save(p)) {
+        snprintf(err, sizeof err, "代理配置更新失败，原设置未能写回磁盘");
+        error_status = 500;
+    }
+    set_text(p->last_error, sizeof p->last_error, err);
+    if (restart_failed && proxy_core_needed(p) && !p->running) {
+        char retry[256] = {0};
+        (void)start_or_restore(p, retry, sizeof retry);
+    }
+    na_web_error_detail(res, error_status, err);
 }
 
 static bool read_enabled(const na_http_request_in_t* req, na_http_reply_t* res, bool* enabled)
@@ -3561,12 +3651,23 @@ void na_proxy_api_tun(const na_http_request_in_t* req, na_http_reply_t* res, voi
     reply_status(p, res);
 }
 
+static bool node_api_ready(const struct na_proxy* p, na_http_reply_t* res)
+{
+    if (!p) { na_web_error(res, 500); return false; }
+    if (proxy_pinned(p) && (p->waiting_for_primary || (p->app->links && primary_changed(p)))) {
+        na_web_error_detail(res, 409, "主网卡不可用或已切换，网络代理节点暂不可用");
+        return false;
+    }
+    if (!p->api_ready) { na_web_error_detail(res, 409, "代理未运行"); return false; }
+    return true;
+}
+
 void na_proxy_api_nodes(const na_http_request_in_t* req, na_http_reply_t* res, void* ctx)
 {
     na_web_t* app = (na_web_t*)ctx;
     if (!na_web_guard(app, req, res, false)) return;
     struct na_proxy* p = app->proxy;
-    if (!p->api_ready) { na_web_error_detail(res, 409, "代理未运行"); return; }
+    if (!node_api_ready(p, res)) return;
     hresp a, b;
     if (!api_request(p, L"GET", L"/proxies", NULL, 0, &a) || a.status != 200) {
         hresp_free(&a);
@@ -3612,7 +3713,7 @@ void na_proxy_api_select(const na_http_request_in_t* req, na_http_reply_t* res, 
     if (!na_web_guard(app, req, res, true)) return;
     if (!proxy_mutation_allowed(app, res)) return;
     struct na_proxy* p = app->proxy;
-    if (!p->api_ready) { na_web_error_detail(res, 409, "代理未运行"); return; }
+    if (!node_api_ready(p, res)) return;
     na_json_t* body = na_web_parse_body(req);
     const char* group = body_string(body, "group");
     const char* name = body_string(body, "name");
@@ -3809,11 +3910,19 @@ void na_proxy_api_delay(const na_http_request_in_t* req, na_http_reply_t* res, v
     if (!na_web_guard(app, req, res, true)) return;
     if (!proxy_mutation_allowed(app, res)) return;
     struct na_proxy* p = app->proxy;
-    if (!p->api_ready) { na_web_error_detail(res, 409, "代理未运行"); return; }
+    if (!node_api_ready(p, res)) return;
     na_json_t* body = na_web_parse_body(req);
     const char* group = body_string(body, "group");
     char gcopy[64];
-    if (group == NULL || group[0] == '\0' || strcmp(group, "proxy-auto") == 0 || strcmp(group, "main") == 0) {
+    const bool main_group = !group || !*group || !strcmp(group, "proxy-auto") || !strcmp(group, "main");
+    if (proxy_pinned(p)) {
+        if (!main_group) {
+            na_json_free(body);
+            na_web_error_detail(res, 400, "已固定主网卡，请使用主卡测速");
+            return;
+        }
+        set_text(gcopy, sizeof gcopy, "proxy-auto");
+    } else if (main_group) {
         const char* target = app->main_nic == NA_NIC_WIFI ? "delay-wifi" : "delay-eth";
         if (p->routes.yaml) {
             if (!p->routes.eth && !p->routes.wifi) target = "proxy-auto";

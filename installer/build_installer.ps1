@@ -4,7 +4,7 @@
     [string]$StagingDir = '',
     [string]$IsccPath = '',
     [string]$GeoIpPath = '',
-    [string]$Notes = 'v3.0.2 内置 GitHub 更新源，保留自定义地址。支持多网卡、多账号和无需认证的线路并用，统一绿白图标和深浅色窗口。应用更新会短暂中断联网。',
+    [string]$Notes = '',
     [switch]$GitHubRelease,
     [switch]$SyncLooseFiles,
     [switch]$SkipZip,
@@ -17,22 +17,39 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'BuildPaths.ps1')
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
-$cmakeFile = Join-Path $repoRoot 'CMakeLists.txt'
+$csproj = Join-Path $repoRoot 'gui\ESNetauthPro.Gui\ESNetauthPro.Gui.csproj'
 
-if ([string]::IsNullOrWhiteSpace($Version)) {
-    if (Test-Path -LiteralPath $cmakeFile) {
-        $cmakeText = [IO.File]::ReadAllText($cmakeFile)
-        if ($cmakeText -match 'project\s*\(\s*ESNetauth_Pro\s+VERSION\s+([0-9]+\.[0-9]+\.[0-9]+)') {
-            $Version = $Matches[1]
-        }
+# CMake's numeric PROJECT_VERSION omits the GUI's prerelease suffix.
+function Get-EsnPackageInfo {
+    param([string]$ProjectFile, [string]$RequestedVersion)
+    if ([string]::IsNullOrWhiteSpace($RequestedVersion)) {
+        $xml = [xml][IO.File]::ReadAllText($ProjectFile)
+        $RequestedVersion = $xml.Project.PropertyGroup.Version
     }
-    if ([string]::IsNullOrWhiteSpace($Version)) {
-        $Version = '3.0.2'
+    $identifier = '[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*'
+    if ($RequestedVersion -cnotmatch "^(?<core>[0-9]+(?:\.[0-9]+){2,3})(?:-$identifier)?(?:\+$identifier)?\z") {
+        throw "无效的版本号：$RequestedVersion"
+    }
+    $parts = $Matches.core.Split('.')
+    if ($parts.Length -eq 3) { $parts += '0' }
+    foreach ($part in $parts) {
+        if ([int]$part -gt 65534) { throw "程序集版本号超出范围：$RequestedVersion" }
+    }
+    $zip = "ESNetauth_Pro-v$RequestedVersion-win-x64.zip"
+    # Channel pointers may move, but each manifest references its own versioned asset.
+    [pscustomobject]@{
+        Version = $RequestedVersion
+        AssemblyVersion = $parts -join '.'
+        ZipName = $zip
+        RemoteUrl = "https://github.com/yk23311/ESNetauth_Pro/releases/download/v$RequestedVersion/$zip"
     }
 }
 
-if ($Version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(?:\.[0-9]+)?(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$') {
-    throw "无效的版本号：$Version"
+$package = Get-EsnPackageInfo $csproj $Version
+$Version = $package.Version
+$assemblyVersion = $package.AssemblyVersion
+if (!$PSBoundParameters.ContainsKey('Notes')) {
+    $Notes = "v$Version 新增正式版与测试版更新通道，默认使用 GitHub 正式版。新增 Windows 热点自动共享，可独立设置链路聚合、网络代理和 UDP 策略，手机无需手动配置代理。支持独立热点 TUN，保留手动代理。可将代理节点固定在主网卡以减少多公网 IP 计数。自动共享默认关闭，确认后临时切换 ICS，热点可能重连。应用版本更新会短暂中断联网。"
 }
 
 if ([string]::IsNullOrWhiteSpace($OutputDir)) {
@@ -217,16 +234,6 @@ Write-Host "mihomo.dll $($provenance.version) $($provenance.commit) SHA-256 $mih
 Write-Host "geoip.metadb $resolvedGeoIp SHA-256 $geoIpHash"
 $resolvedIscc = if (-not $SkipInstaller) { Resolve-IsccPath -Requested $IsccPath } else { '' }
 
-$csproj = Join-Path $repoRoot 'gui\ESNetauthPro.Gui\ESNetauthPro.Gui.csproj'
-# Compute 4-part numeric AssemblyVersion/FileVersion from SemVer string (supports prerelease like 3.0.2-rc.1)
-$numericCore = ($Version -replace '^[vV]', '') -replace '[-+].*$', ''
-$verParts = $numericCore.Split('.')
-$asmMajor = if ($verParts.Length -ge 1 -and $verParts[0] -match '^\d+$') { $verParts[0] } else { '3' }
-$asmMinor = if ($verParts.Length -ge 2 -and $verParts[1] -match '^\d+$') { $verParts[1] } else { '0' }
-$asmPatch = if ($verParts.Length -ge 3 -and $verParts[2] -match '^\d+$') { $verParts[2] } else { '0' }
-$asmRev   = if ($verParts.Length -ge 4 -and $verParts[3] -match '^\d+$') { $verParts[3] } else { '0' }
-$assemblyVersion = "$asmMajor.$asmMinor.$asmPatch.$asmRev"
-
 $stage = New-EsnBuildStage -Repository $repoRoot -Staging $StagingDir -Output $OutputDir
 try {
     $OutputDir = $stage.Output
@@ -329,7 +336,7 @@ try {
     if (-not $SkipZip) {
         Write-Host "[3/5] 生成绿色版压缩包与 update.json..." -ForegroundColor Yellow
         Add-Type -AssemblyName System.IO.Compression.FileSystem
-        $zipName = "ESNetauth_Pro-v$Version-win-x64.zip"
+        $zipName = $package.ZipName
         $zipPath = Join-Path $OutputDir $zipName
         if (Test-Path -LiteralPath $zipPath) {
             Remove-Item -LiteralPath $zipPath -Force
@@ -357,7 +364,7 @@ try {
                 ($manifestObj | ConvertTo-Json -Depth 4) + "`n",
                 [Text.UTF8Encoding]::new($false)
             )
-            $manifestObj.url = "https://github.com/yk23311/ESNetauth_Pro/releases/download/v$Version/$zipName"
+            $manifestObj.url = $package.RemoteUrl
         }
         $manifestJson = ($manifestObj | ConvertTo-Json -Depth 4) + "`n"
         [IO.File]::WriteAllText(

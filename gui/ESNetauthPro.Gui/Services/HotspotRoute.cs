@@ -1,0 +1,335 @@
+using System.Buffers.Binary;
+using System.Net;
+using System.Runtime.InteropServices;
+using Adapter = ESNetauthPro.Gui.Services.WindowsHotspotPlatform.Adapter;
+
+namespace ESNetauthPro.Gui.Services;
+
+// The gateway worker serializes create, renewal and teardown. Never adopt an
+// existing route, even one that looks exactly like a previous process's lease.
+internal sealed class HotspotRoute : IDisposable
+{
+    private const uint Lifetime = 25, RouteMetric = 9999, NetMgmt = 3;
+    private const ushort Inet = 2;
+    // Route lookups only. No packets leave the host. Sample both halves of IPv4
+    // since a desktop tunnel can install two more-specific /1 routes.
+    private const uint Low = 0x01010101, High = 0x017100CB; // 1.1.1.1, 203.0.113.1 in network order.
+    private static readonly uint Local = BinaryPrimitives.ReadUInt32LittleEndian(IPAddress.Parse(GatewayPlan.Address).GetAddressBytes());
+    private readonly ITable _table;
+    private readonly TimeProvider _clock;
+    private Lease? _lease;
+
+    internal readonly record struct Tunnel(Guid Id, ulong Luid, uint Index);
+    private sealed record Lease(Tunnel Tun, long Written);
+    private readonly record struct Exit(ulong Luid, uint Index, uint Gateway, ulong Cost);
+    private readonly record struct Selection(Exit Default, uint Lower, uint Upper);
+
+    public HotspotRoute() : this(new WindowsTable(), TimeProvider.System) { }
+    internal HotspotRoute(ITable table, TimeProvider clock) => (_table, _clock) = (table, clock);
+
+    public void Acquire()
+    {
+        if (_lease != null) throw new InvalidOperationException("已持有热点路由，不能重复创建。");
+        Write(renew: false);
+    }
+
+    public void Renew()
+    {
+        if (_lease == null) throw new InvalidOperationException("没有可续期的热点路由。");
+        Write(renew: true);
+    }
+
+    public void Recheck()
+    {
+        if (_lease!=null) Write(renew:true,verifyOnly:true);
+    }
+
+    private void Write(bool renew,bool verifyOnly=false)
+    {
+        try
+        {
+            var tun = _table.Target();
+            if (tun.Id == Guid.Empty || tun.Luid == 0 || tun.Index == 0 || (_lease != null && _lease.Tun != tun))
+                throw new InvalidOperationException("热点专用网卡标识已变化。");
+            var before = Inspect(tun, renew);
+            if (verifyOnly || (renew && _lease is { } active && _clock.GetElapsedTime(active.Written).TotalSeconds < 8))
+                return;
+            var row = _table.Initialize();
+            row.Luid = tun.Luid;
+            row.Index = tun.Index;
+            row.Destination = row.NextHop = Address.V4(0);
+            row.PrefixLength = row.SitePrefixLength = 0;
+            row.Valid = row.Preferred = Lifetime;
+            row.Metric = RouteMetric;
+            row.Protocol = NetMgmt;
+            row.Loopback = row.Auto = row.Publish = row.Immortal = 0;
+
+            // NETIO has no conditional update/delete. Re-read the exact key
+            // immediately before a mutation, never retry create as an update.
+            if (renew && !Owned(_table.Find(row)))
+                throw new InvalidOperationException("热点路由已过期或被更改，已停止续期。");
+            long written = _clock.GetTimestamp();
+            if (renew) _table.Set(row);
+            else _table.Create(row);
+            _lease = new(tun, written);
+
+            if (_table.Target() != tun || Inspect(tun, true) != before)
+                throw new InvalidOperationException("电脑出口或专用网卡发生变化，已停止热点路由。");
+        }
+        catch (Exception ex)
+        {
+            try { Dispose(); }
+            catch (Exception cleanup)
+            {
+                throw new InvalidOperationException("热点路由操作失败，无法确认清理结果，已停止续期。",
+                    new AggregateException(ex, cleanup));
+            }
+            if (ex is InvalidOperationException) throw;
+            throw new InvalidOperationException("无法核对 Windows 路由，请检查热点网卡和管理员权限。", ex);
+        }
+    }
+
+    private Selection Inspect(Tunnel tun, bool expectLease)
+    {
+        var target = _table.Interface(tun.Luid);
+        if (!target.Usable(tun.Luid, tun.Index) || target.Metric > uint.MaxValue - RouteMetric)
+            throw new InvalidOperationException("热点网卡不可用或无法确认跃点数。");
+
+        bool found = false;
+        Exit? best = null;
+        foreach (var row in _table.Defaults())
+        {
+            if (!row.IsDefault || row.Index == 0 || row.Luid == 0)
+                throw new InvalidOperationException("Windows 默认路由信息不完整。");
+            if (row.Luid == tun.Luid || row.Index == tun.Index)
+            {
+                if (!expectLease || found || !Owned(row))
+                    throw new InvalidOperationException("热点网卡已有其他默认路由或租约已变化，未覆盖现有设置。");
+                found = true;
+                continue;
+            }
+
+            var nic = _table.Interface(row.Luid);
+            if (!nic.Usable(row.Luid, row.Index) || row.Loopback != 0 ||
+                row.Valid <= Lifetime || row.Preferred <= Lifetime) continue;
+            var cost = (ulong)row.Metric + nic.Metric;
+            // Even if Windows lowers the tunnel interface metric to zero,
+            // the desktop must still have a strictly cheaper default.
+            if (cost < RouteMetric && (best == null || cost < best.Value.Cost))
+                best = new(row.Luid, row.Index, row.NextHop.IP, cost);
+        }
+        if (best == null)
+            throw new InvalidOperationException("没有可确认的更优 IPv4 默认出口，不能启用热点路由。");
+        if (expectLease && !found)
+            throw new InvalidOperationException("热点临时路由已失效。");
+
+        uint lower = _table.BestInterface(Low), upper = _table.BestInterface(High);
+        if (lower == 0 || upper == 0 || lower == tun.Index || upper == tun.Index)
+            throw new InvalidOperationException("不能确认电脑仍使用原有网络出口。");
+        if (expectLease)
+        {
+            var route = _table.BestRoute(tun.Index, Local, High);
+            if (!Matches(route, tun))
+                throw new InvalidOperationException("Windows 无法在专用网卡上选择热点路由。");
+        }
+        return new(best.Value, lower, upper);
+    }
+
+    private static bool Matches(Row row, Tunnel tun) =>
+        row.Luid == tun.Luid && row.Index == tun.Index && row.IsDefault && row.NextHop.IP == 0 &&
+        row.Metric == RouteMetric && row.Protocol == NetMgmt && row.Origin == 0 && row.SitePrefixLength == 0 &&
+        row.Loopback == 0 && row.Auto == 0 && row.Publish == 0 && row.Immortal == 0;
+
+    private bool Owned(Row? candidate)
+    {
+        if (_lease is not { } lease || candidate is not { } row || !Matches(row, lease.Tun) ||
+            row.Valid is 0 or > Lifetime || row.Preferred != row.Valid) return false;
+        // A suspended worker must never pick up a replacement after its lease
+        // expired. Allow for Windows rounding the remaining time to seconds.
+        double elapsed = _clock.GetElapsedTime(lease.Written).TotalSeconds;
+        return elapsed >= 0 && elapsed < Lifetime && Math.Abs(Lifetime - elapsed - row.Valid) <= 2;
+    }
+
+    public void Dispose()
+    {
+        if (_lease is not { } lease) return;
+        try
+        {
+            var key = new Row { Luid = lease.Tun.Luid, Index = lease.Tun.Index,
+                Destination = Address.V4(0), NextHop = Address.V4(0) };
+            if (_clock.GetElapsedTime(lease.Written).TotalSeconds < Lifetime &&
+                _table.Find(key) is { } current && Owned(current) && _table.Target() == lease.Tun &&
+                _table.Find(key) is { } verified && Owned(verified))
+                _table.Delete(verified);
+            _lease = null;
+        }
+        catch (Exception ex)
+        {
+            throw new InvalidOperationException("无法清理热点临时路由，已停止续期，请等待租约失效。", ex);
+        }
+    }
+
+    internal interface ITable
+    {
+        Tunnel Target();
+        InterfaceRow Interface(ulong luid);
+        Row[] Defaults();
+        uint BestInterface(uint destination);
+        Row BestRoute(uint index, uint source, uint destination);
+        Row Initialize();
+        Row? Find(Row key);
+        void Create(Row row);
+        void Set(Row row);
+        void Delete(Row row);
+    }
+
+    // Windows SDK 10.0.26100 shared/netioapi.h and shared/ws2ipdef.h.
+    // SOCKADDR_INET includes its larger IPv6 union member even on IPv4 calls.
+    [StructLayout(LayoutKind.Explicit, Size = 28)]
+    internal struct Address
+    {
+        [FieldOffset(0)] public ushort Family;
+        [FieldOffset(2)] public ushort Port;
+        [FieldOffset(4)] public uint IP;
+        public static Address V4(uint ip) => new() { Family = Inet, IP = ip };
+    }
+
+    // MIB_IPFORWARD_ROW2. IP_ADDRESS_PREFIX is a 28-byte address, a byte
+    // prefix length, then three bytes of padding. BOOLEAN is one byte.
+    [StructLayout(LayoutKind.Explicit, Size = 104)]
+    internal struct Row
+    {
+        [FieldOffset(0)] public ulong Luid;
+        [FieldOffset(8)] public uint Index;
+        [FieldOffset(12)] public Address Destination;
+        [FieldOffset(40)] public byte PrefixLength;
+        [FieldOffset(44)] public Address NextHop;
+        [FieldOffset(72)] public byte SitePrefixLength;
+        [FieldOffset(76)] public uint Valid;
+        [FieldOffset(80)] public uint Preferred;
+        [FieldOffset(84)] public uint Metric;
+        [FieldOffset(88)] public uint Protocol;
+        [FieldOffset(92)] public byte Loopback;
+        [FieldOffset(93)] public byte Auto;
+        [FieldOffset(94)] public byte Publish;
+        [FieldOffset(95)] public byte Immortal;
+        [FieldOffset(96)] public uint Age;
+        [FieldOffset(100)] public uint Origin;
+        public readonly bool IsDefault => PrefixLength == 0 && Destination.Family == Inet &&
+            Destination.IP == 0 && Destination.Port == 0 && NextHop.Family == Inet && NextHop.Port == 0;
+    }
+
+    // MIB_IPINTERFACE_ROW, read-only projection including ZoneIndices[16] padding.
+    [StructLayout(LayoutKind.Explicit, Size = 168)]
+    internal struct InterfaceRow
+    {
+        [FieldOffset(0)] public ushort Family;
+        [FieldOffset(8)] public ulong Luid;
+        [FieldOffset(16)] public uint Index;
+        [FieldOffset(148)] public uint Metric;
+        [FieldOffset(156)] public byte Connected;
+        [FieldOffset(166)] public byte DisableDefaultRoutes;
+        public readonly bool Usable(ulong luid, uint index) => Family == Inet && Luid == luid && Index == index &&
+            Connected == 1 && DisableDefaultRoutes == 0 && Metric != uint.MaxValue;
+    }
+
+    internal static Guid Identify(IEnumerable<Adapter> adapters)
+    {
+        var matches = adapters.Where(a => a.Name.Equals(GatewayPlan.Device, StringComparison.OrdinalIgnoreCase) ||
+            a.Address.Equals(IPAddress.Parse(GatewayPlan.Address))).ToArray();
+        if (matches is not [var tun] || tun.Id == Guid.Empty || tun.HasGateway || tun.PrefixLength != 30 ||
+            !tun.Name.Equals(GatewayPlan.Device, StringComparison.OrdinalIgnoreCase) ||
+            !tun.Address.Equals(IPAddress.Parse(GatewayPlan.Address)) ||
+            !new[] { "Wintun", "sing-tun", "mihomo", "Clash", "Meta Tunnel" }
+                .Any(s => tun.Description.Contains(s, StringComparison.OrdinalIgnoreCase)))
+            throw new InvalidOperationException("无法唯一确认热点专用 TUN 网卡及其 IPv4 地址。");
+        return tun.Id;
+    }
+
+    private sealed class WindowsTable : ITable
+    {
+        public Tunnel Target()
+        {
+            if (!OperatingSystem.IsWindows()) throw new InvalidOperationException("热点路由仅支持 Windows。");
+            var id = Identify(WindowsHotspotPlatform.ReadActiveAddresses());
+            Check(ConvertInterfaceGuidToLuid(in id, out var luid));
+            return new(id, luid, Interface(luid).Index);
+        }
+
+        public InterfaceRow Interface(ulong luid)
+        {
+            var row = new InterfaceRow { Family = Inet, Luid = luid };
+            Check(GetIpInterfaceEntry(ref row));
+            return row;
+        }
+
+        public Row[] Defaults()
+        {
+            Check(GetIpForwardTable2(Inet, out var table));
+            if (table == 0) throw new InvalidOperationException("无法读取 Windows 路由表。");
+            try
+            {
+                int count = Marshal.ReadInt32(table);
+                if (count is < 0 or > 1_000_000) throw new InvalidOperationException("Windows 路由表大小异常。");
+                var rows = new List<Row>();
+                // MIB_IPFORWARD_TABLE2 starts with ULONG NumEntries followed by
+                // four bytes of alignment padding before the first NET_LUID.
+                int size = Marshal.SizeOf<Row>();
+                for (int i = 0; i < count; i++)
+                {
+                    var row = Marshal.PtrToStructure<Row>(table + 8 + i * size);
+                    if (row.PrefixLength == 0) rows.Add(row);
+                }
+                return rows.ToArray();
+            }
+            finally { FreeMibTable(table); }
+        }
+
+        public uint BestInterface(uint destination)
+        {
+            Check(GetBestInterface(destination, out var index));
+            return index;
+        }
+
+        public Row BestRoute(uint index, uint source, uint destination)
+        {
+            var src = Address.V4(source);
+            var dst = Address.V4(destination);
+            Check(GetBestRoute2(0, index, in src, in dst, 0, out var row, out var selected));
+            if (selected.Family != Inet || selected.IP != source)
+                throw new InvalidOperationException("无法确认热点路由的源地址。");
+            return row;
+        }
+
+        public Row Initialize() { InitializeIpForwardEntry(out var row); return row; }
+        public Row? Find(Row key)
+        {
+            uint status = GetIpForwardEntry2(ref key);
+            if (status == 1168) return null; // ERROR_NOT_FOUND
+            Check(status);
+            return key;
+        }
+        public void Create(Row row) => Check(CreateIpForwardEntry2(in row));
+        public void Set(Row row) => Check(SetIpForwardEntry2(in row));
+        public void Delete(Row row) => Check(DeleteIpForwardEntry2(in row));
+
+        private static void Check(uint status)
+        {
+            if (status != 0) throw new InvalidOperationException($"Windows 路由操作失败（错误 {status}），请检查管理员权限与网卡状态。");
+        }
+
+        private const string Api = "iphlpapi.dll";
+        [DllImport(Api)] private static extern uint ConvertInterfaceGuidToLuid(in Guid id, out ulong luid);
+        [DllImport(Api)] private static extern uint GetIpInterfaceEntry(ref InterfaceRow row);
+        [DllImport(Api)] private static extern uint GetIpForwardTable2(ushort family, out nint table);
+        [DllImport(Api)] private static extern void FreeMibTable(nint memory);
+        [DllImport(Api)] private static extern uint GetBestInterface(uint destination, out uint index);
+        [DllImport(Api)] private static extern uint GetBestRoute2(nint luid, uint index, in Address source,
+            in Address destination, uint options, out Row route, out Address bestSource);
+        [DllImport(Api)] private static extern void InitializeIpForwardEntry(out Row row);
+        [DllImport(Api)] private static extern uint GetIpForwardEntry2(ref Row row);
+        [DllImport(Api)] private static extern uint CreateIpForwardEntry2(in Row row);
+        [DllImport(Api)] private static extern uint SetIpForwardEntry2(in Row row);
+        [DllImport(Api)] private static extern uint DeleteIpForwardEntry2(in Row row);
+    }
+}

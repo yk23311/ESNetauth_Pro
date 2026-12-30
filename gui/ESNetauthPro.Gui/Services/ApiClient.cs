@@ -79,11 +79,13 @@ public sealed class ApiClient : IDisposable
         bool? networkProxy = null,
         string? mode = null,
         IReadOnlyList<string>? bypassProcesses = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        bool? pinProxy = null)
     {
         var payload = new Dictionary<string, object>();
         if (linkAggregation.HasValue) payload["link_aggregation"] = linkAggregation.Value;
         if (networkProxy.HasValue) payload["network_proxy"] = networkProxy.Value;
+        if (pinProxy.HasValue) payload["pin_proxy"] = pinProxy.Value;
         if (!string.IsNullOrWhiteSpace(mode)) payload["mode"] = mode;
         if (bypassProcesses is not null) payload["bypass_processes"] = bypassProcesses;
 
@@ -166,6 +168,14 @@ public sealed class ApiClient : IDisposable
         var json = await PostJsonAndReadAsync("/api/v2/config", payload, TimeSpan.FromSeconds(10), ct).ConfigureAwait(false);
         return JsonSerializer.Deserialize<ConfigV2ResponseDto>(json, JsonOptions)
                ?? throw new InvalidOperationException("更新自动认证返回空 JSON");
+    }
+
+    public async Task<ConfigV2ResponseDto> PatchWebPortAsync(int revision, string accountId, int port, CancellationToken ct)
+    {
+        var payload = new { revision, account_id = accountId, set = new { web_port = port }, password_action = "keep" };
+        var json = await PostJsonAndReadAsync("/api/v2/config", payload, TimeSpan.FromSeconds(10), ct).ConfigureAwait(false);
+        return JsonSerializer.Deserialize<ConfigV2ResponseDto>(json, JsonOptions)
+               ?? throw new InvalidOperationException("更新本地 API 端口返回空 JSON");
     }
 
     public async Task<ShutdownStatusDto> PostShutdownAsync(
