@@ -238,12 +238,10 @@ static int run_client(struct na_config* cfg, const na_url_t* url, const wchar_t*
     na_session_t restored;
     uint64_t size, modified;
     if (na_pf_file_info(session_path, &size, &modified)) {
-        na_session_inspect_t info;
-        time_t wall;
-        if (na_session_store_inspect(session_path, &info) && info.has_saved_at &&
-            na_pf_wall_time(&wall) && wall >= 0 && na_session_is_expired(info.saved_at, (uint64_t)wall)) {
-            (void)na_session_store_delete(session_path);
-            run_log(cfg, NA_LOG_INFO, "残留记录已过期，已清理（服务端应已注销）");
+        if (na_session_store_expired(session_path, engine.flow.config)) {
+            ready = na_session_store_delete(session_path);
+            run_log(cfg, ready ? NA_LOG_INFO : NA_LOG_WARN,
+                    ready ? "已清理过期的本地记录，门户状态未知" : "无法清理过期的本地记录");
         } else {
             ready = na_engine_restore_session(&engine, false, &restored) &&
                     na_exchange_term_confirmed(na_engine_force_logout(&engine, &restored)) &&

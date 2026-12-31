@@ -1,4 +1,4 @@
-# 本机 HTTP API 契约 · Windows 3.1.0-rc8
+# 本机 HTTP API 契约 · Windows 3.1.0-rc9
 
 桌面 GUI 客户端调用以下 `/api/*` 接口（旧版 `portal/` WebUI 已移除）。
 
@@ -118,8 +118,11 @@ Windows 保存账号密码时使用当前用户的 DPAPI，首次加载旧配置
 | `probing` / `authenticating` / `stopping` | 正在探测、认证或注销，等待操作收尾 |
 | `open` | 显示“无需认证”，`online=true`、`no_auth=true`，不占账号名额 |
 | `online` | 校园认证会话可用 |
+| `waiting_expiry` | 本卡等待旧会话到期，暂不参与聚合。剩余秒数为 `expiry_remaining`，`expiry_auto_auth` 表示到期后是否允许自动认证，`expiry_paused` 表示是否手动暂停 |
 | `auth_required` / `conflict` | 需要认证或该账号的同一端正在使用中 |
 | `retry` / `error` | 等待重试或需要处理，读取当卡 `error` |
+
+等待期间的 `error` 说明原因。到期由宿主重新检查原记录和当前网卡，不能仅凭客户端倒计时归零判断认证成功。认证、成功 KEEP 都会确定新的 1800 秒期限。STATE 查询、探测和失败的 KEEP 不延长会话。旧版没有保活时间时按原保存时间估算。已受理命令的 HTTP 202 只表示入队。
 
 ## POST /api/links
 
@@ -157,7 +160,7 @@ Windows 保存账号密码时使用当前用户的 DPAPI，首次加载旧配置
 
 ```json
 {
-  "version": "3.1.0-rc8",
+  "version": "3.1.0-rc9",
   "active_revision": 4,
   "preferred_web_port": 8888,
   "listening_web_port": 53177,

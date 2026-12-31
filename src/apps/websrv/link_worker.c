@@ -34,6 +34,10 @@ struct na_link_worker {
     char *path, *rn_host;
     bool paused, claimed, conflict, clearing, logout_failed;
     uint64_t online_probe_due;
+    uint64_t activity_at;
+    unsigned expiry_remaining;
+    bool ip_changed;
+    char waiting_ticket[sizeof(((na_session_t*)0)->ticket)];
 };
 
 static uint64_t now_ms(const na_link_worker_t* w)
@@ -50,6 +54,11 @@ static void publish(na_link_worker_t* w, const char* state, const char* error, b
         .probe_seen = w->engine.probe_seen, .probe = w->engine.last_probe,
         .term = w->engine.term_status, .delete_failed = w->engine.logout_store_delete_failed
     };
+    if (!strcmp(state,"waiting_expiry")) {
+        s.expiry_remaining = w->expiry_remaining;
+        s.expiry_auto_auth = !w->paused && w->config.enabled && w->config.auto_auth &&
+            na_config_has_credentials(&w->config);
+    }
     snprintf(s.state,sizeof s.state,"%s",state);
     if (error) snprintf(s.error,sizeof s.error,"%s",error);
     AcquireSRWLockExclusive(&w->lock);
@@ -80,12 +89,18 @@ static na_http_io_t get_bound(void* ctx, const na_url_t* url, const char* source
     return t->get_bound(t->ctx,url,source,index,timeout,out);
 }
 
+static bool remaining_seconds(const na_link_worker_t* w, unsigned* seconds);
+
 static na_http_io_t post(void* ctx, const na_http_request_t* q, na_http_response_t* out)
 {
     na_link_worker_t* w = ctx;
     const na_transport_t* t = w->options.flow.transport;
     if (!w->claimed || w->options.mode == NA_LINK_DIRECT || !t->post ||
         !permitted(w,q->source_ipv4,q->interface_index)) return NA_HTTP_FAILED;
+    /* A TERM retry or Android module fetch may have crossed the deadline.
+       Preserve the worker's countdown so its next wake can recheck ownership. */
+    unsigned remaining;
+    if (w->clearing && (!remaining_seconds(w,&remaining) || !remaining)) return NA_HTTP_FAILED;
     return t->post(t->ctx,q,out);
 }
 
@@ -153,37 +168,76 @@ static bool allow_login(void* ctx, const na_portal_t* portal)
     return true;
 }
 
-/* A changed address never inherits a ticket. Only a record for this same
-   account, installation, portal and MAC can be discarded after local expiry. */
-static bool clean_session(na_link_worker_t* w, bool force)
+/* For an in-memory ticket use the engine's monotonic AUTH/KEEP clock. A
+   previous process only leaves wall time. Never expire a future timestamp. */
+static bool remaining_seconds(const na_link_worker_t* w, unsigned* seconds)
+{
+    *seconds = 0;
+    if (w->engine.session.ticket[0]) {
+        uint32_t ms = na_engine_expire_remaining_ms(&w->engine);
+        if (ms == UINT32_MAX) return false;
+        *seconds = (ms + 999u) / 1000u;
+    } else {
+        time_t now;
+        bool ok = w->options.wall_time ? w->options.wall_time(w->options.flow.clock_ctx,&now) :
+                                       na_pf_wall_time(&now);
+        if (!ok || now < 0 || !w->activity_at || (uint64_t)now < w->activity_at) return false;
+        if (!na_session_is_expired(w->activity_at,(uint64_t)now))
+            *seconds = NA_SESSION_MAX_AGE_SECONDS - (unsigned)((uint64_t)now - w->activity_at);
+    }
+    return true;
+}
+
+static bool refresh_expiry(na_link_worker_t* w)
+{
+    return remaining_seconds(w,&w->expiry_remaining);
+}
+
+/* A changed address never inherits a ticket. At expiry re-read the record
+   and check ownership again; a passive wake must never send a logout. */
+static bool clean_session(na_link_worker_t* w, bool force, bool local_only)
 {
     na_engine_t* e = &w->engine;
     const na_link_t* link = &w->options.link;
     na_session_record_t disk;
     na_session_t* session = &e->session;
-    if (!session->ticket[0]) {
+    w->expiry_remaining = 0;
+    w->ip_changed = false;
+    if (session->ticket[0]) {
+        if (refresh_expiry(w) && !w->expiry_remaining)
+            return na_engine_expire_local(e);
+    } else {
         if (!stored(w)) return !w->logout_failed;
         if (w->options.mode == NA_LINK_DIRECT || !claim(w) ||
             !na_session_store_read(w->path,&w->config,&disk) ||
-            strlen(link->mac) != 12 || strcmp(disk.session.link.mac,link->mac)) return false;
-        time_t now;
-        if (!na_pf_wall_time(&now) || now < 0 || (uint64_t)now < disk.saved_at) return false;
-        if (na_session_is_expired(disk.saved_at,(uint64_t)now)) {
-            if (!na_session_store_delete(w->path)) return false;
+            strlen(link->mac) != 12 || strcmp(disk.session.link.mac,link->mac) ||
+            (disk.session.module_digest[0] != 0) != w->options.mobile ||
+            (w->waiting_ticket[0] && strcmp(w->waiting_ticket,disk.session.ticket))) return false;
+        session = &disk.session;
+        w->activity_at = na_session_activity_at(&disk);
+        if (!refresh_expiry(w)) return false;
+        if (!w->expiry_remaining) {
+            e->logout_store_delete_failed = !na_session_store_delete_matching(w->path,session,&w->config);
+            if (e->logout_store_delete_failed) return false;
             e->term_status = NA_TERM_LOCAL_EXPIRED;
-            if (e->log) e->log(e->log_ctx,NA_LOG_INFO,"已清理过期的本卡会话记录，门户状态未知");
+            if (e->log) e->log(e->log_ctx,NA_LOG_INFO,"本卡旧会话已满 30 分钟无保活，已清理本地记录");
             return true;
         }
-        session = &disk.session;
-        if (strcmp(session->link.ipv4,link->ipv4) ||
-            (session->module_digest[0] != 0) != w->options.mobile) return false;
+        strcpy(w->waiting_ticket,session->ticket);
+        w->ip_changed = strcmp(session->link.ipv4,link->ipv4) != 0;
+        if (w->ip_changed) return false;
         session->link.interface_index = link->interface_index;
     }
+    if (local_only) return false;
     w->clearing = true;
     bool ok = permitted(w,session->link.ipv4,session->link.interface_index);
     if (ok) {
         if (force) {
             ok = na_exchange_term_confirmed(na_engine_force_logout(e,session));
+            /* The engine may have crossed its deadline before sending TERM.
+               Local expiry clears the slot without a confirmed portal reply. */
+            if (session == &e->session && !session->ticket[0] && e->term_status == NA_TERM_LOCAL_EXPIRED)
+                ok = true;
         } else {
             na_exchange_t reply = na_flow_session_request(&e->flow,session,NA_EP_TERM,e->flow.timeout_ms);
             if (reply.http_status >= 400 && reply.http_status < 500)
@@ -196,10 +250,12 @@ static bool clean_session(na_link_worker_t* w, bool force)
     return ok && !e->logout_store_delete_failed && !stored(w);
 }
 
-static void cleanup(na_link_worker_t* w, bool force)
+static void cleanup(na_link_worker_t* w, bool force, bool local_only)
 {
-    w->logout_failed = !clean_session(w,force);
+    w->logout_failed = !clean_session(w,force,local_only);
     if (!w->logout_failed) {
+        SecureZeroMemory(w->waiting_ticket,sizeof w->waiting_ticket);
+        w->expiry_remaining = 0;
         w->engine.status = NA_ENGINE_IDLE;
         w->engine.pending = NA_COMMAND_NONE;
         w->engine.probe_seen = false;
@@ -207,9 +263,17 @@ static void cleanup(na_link_worker_t* w, bool force)
     }
 }
 
-static void report_cleanup_error(na_link_worker_t* w)
+static uint64_t report_cleanup_error(na_link_worker_t* w)
 {
-    publish(w,"error","无法确认原会话已注销，请使用原网卡和账号重试注销",false);
+    if (w->engine.logout_store_delete_failed) {
+        publish(w,"error","本地会话记录清理失败，请检查文件权限或记录是否已更改",false);
+    } else if (w->expiry_remaining) {
+        publish(w,"waiting_expiry",w->ip_changed ? "网卡 IP 已变化" : "原会话注销未确认",false);
+        return now_ms(w) + 1000;
+    } else {
+        publish(w,"error","无法核对旧会话，请检查原网卡、账号、认证方式和系统时间",false);
+    }
+    return UINT64_MAX;
 }
 
 static uint64_t probe(na_link_worker_t* w, uint32_t timeout)
@@ -277,8 +341,8 @@ static uint64_t tick(na_link_worker_t* w, bool manual)
     if (stored(w) || e->session.ticket[0]) w->logout_failed = true;
     release_if_clear(w);
     if (w->logout_failed) {
-        report_cleanup_error(w);
-        return UINT64_MAX;
+        if (!e->logout_store_delete_failed) cleanup(w,false,true);
+        return w->logout_failed ? report_cleanup_error(w) : now_ms(w);
     }
     if (online) {
         /* A confirmed expiry has no fresh reachability information. Probe
@@ -312,7 +376,7 @@ static unsigned __stdcall run(void* ctx)
         ReleaseSRWLockExclusive(&w->lock);
         if (stop) {
             if (lost) w->logout_failed = w->logout_failed || e->session.ticket[0] || stored(w);
-            else cleanup(w,true);
+            else cleanup(w,true,false);
             if (w->logout_failed) report_cleanup_error(w);
             else publish(w,"idle",NULL,false);
             na_flow_session_release(&e->flow,&e->session);
@@ -336,12 +400,15 @@ static unsigned __stdcall run(void* ctx)
         }
         if (first || disable || (command && (action != NA_LINK_CONNECT || w->logout_failed))) {
             if (e->session.ticket[0] || stored(w)) publish(w,"stopping",NULL,true);
-            cleanup(w,command && action == NA_LINK_FORCE_LOGOUT);
+            cleanup(w,command && action == NA_LINK_FORCE_LOGOUT,false);
             first = false;
+        } else if (w->logout_failed && w->expiry_remaining && !e->logout_store_delete_failed &&
+                   refresh_expiry(w) && !w->expiry_remaining) {
+            cleanup(w,false,true);
+            due = 0;
         }
         if (w->logout_failed) {
-            report_cleanup_error(w);
-            due = UINT64_MAX;
+            due = report_cleanup_error(w);
         } else if (w->paused) {
             publish(w,"idle",NULL,false);
             due = UINT64_MAX;

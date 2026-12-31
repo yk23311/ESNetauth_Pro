@@ -10,7 +10,8 @@
 
 /* Exercise the real manager, worker and engine together. The HTTP handlers
    are invoked in process. No listener, adapter discovery or proxy is started. */
-static bool present, extra_address;
+static bool present, extra_address, changed_ip, expect_paused;
+static long revision;
 static volatile LONG now, auth_count, term_count, term_timeout;
 
 static LONG observed(volatile LONG* value)
@@ -32,6 +33,7 @@ static bool inventory(na_adapter_visitor visit, void* ctx)
         .link={.ipv4="192.0.2.42",.mac="aabbccddeeff",.interface_index=42,.gateway="192.0.2.1"}
     };
     if (present) {
+        if (changed_ip) strcpy(adapter.link.ipv4,"192.0.2.43");
         visit(ctx,&adapter);
         if (extra_address) {
             strcpy(adapter.link.ipv4,"192.0.2.11");
@@ -113,6 +115,14 @@ static void wait_state(na_web_t* app, const char* expected)
         }
         bool done=!strcmp(state,expected) && !na_json_bool(na_json_get(item,"busy"),true);
         if (done) CHECK(na_json_bool(na_json_get(item,"online"),false)==!strcmp(expected,"online"));
+        if (done && !strcmp(expected,"waiting_expiry")) {
+            CHECK(na_json_int(na_json_get(root,"revision"),&revision));
+            long seconds=0;
+            CHECK(na_json_int(na_json_get(item,"expiry_remaining"),&seconds) && seconds>0 && seconds<=1800);
+            CHECK(na_json_bool(na_json_get(item,"expiry_auto_auth"),expect_paused) == !expect_paused);
+            CHECK(na_json_bool(na_json_get(item,"expiry_paused"),!expect_paused) == expect_paused);
+            CHECK(na_json_int(na_json_get(item,"effective_weight"),&seconds) && seconds==0);
+        }
         na_json_free(root);
         if (done) return;
         Sleep(5);
@@ -190,6 +200,39 @@ int main(void)
     wait_state(app,"online");
     CHECK(observed(&auth_count)==2 && observed(&term_count)==1 && saved());
 
+    /* If the old address is gone, the same card must remain out of the
+       aggregate and expose a countdown without sending TERM on the new IP. */
+    extra_address=false;
+    changed_ip=true;
+    InterlockedExchangeAdd(&now,10000);
+    wait_state(app,"waiting_expiry");
+    CHECK(observed(&auth_count)==2 && observed(&term_count)==1 && saved());
+    /* A rejected disable must not discard the original assignment. The
+       user can resume waiting for automatic login on the original identity. */
+    char patch[96];
+    snprintf(patch,sizeof patch,"{\"id\":\"card-42\",\"revision\":%ld,\"enabled\":false}",revision);
+    na_http_request_in_t edit=q;
+    edit.path="/api/links";
+    edit.body=patch;
+    edit.body_len=strlen(patch);
+    r=(na_http_reply_t){0};
+    na_links_post(&edit,&r,app);
+    CHECK(r.status==202);
+    free(r.body);
+    expect_paused=true;
+    wait_state(app,"waiting_expiry");
+    r=(na_http_reply_t){0};
+    na_links_command(&q,&r,app);
+    CHECK(r.status==202);
+    free(r.body);
+    expect_paused=false;
+    wait_state(app,"waiting_expiry");
+    CHECK(observed(&auth_count)==2 && observed(&term_count)==1 && saved());
+    changed_ip=false;
+    InterlockedExchangeAdd(&now,10000);
+    wait_state(app,"online");
+    CHECK(observed(&auth_count)==3 && observed(&term_count)==2 && saved());
+
     char err[256]={0};
     InterlockedExchange(&term_timeout,1);
     CHECK(!na_links_shutdown(app,err,sizeof err) && err[0] && saved());
@@ -199,7 +242,7 @@ int main(void)
     app->shutdown_started=true;
     CHECK(!app->server);
     CHECK(na_links_shutdown(app,err,sizeof err));
-    CHECK(observed(&term_count)>attempts && observed(&auth_count)==2 && !saved());
+    CHECK(observed(&term_count)>attempts && observed(&auth_count)==3 && !saved());
     app->shutdown_started=false;
     na_links_destroy(app);
     free(app);

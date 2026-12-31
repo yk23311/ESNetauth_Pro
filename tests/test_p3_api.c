@@ -608,7 +608,7 @@ static void stale_session(void)
     CHECK(na_pf_file_read(f.app->session_path, 32768, &raw, &len));
     free(raw);
 
-    /* A record older than 24 h is discarded locally by cleanup without any portal request. */
+    /* A record at least 30 minutes old is discarded locally by cleanup without any portal request. */
     CHECK(na_session_store_write(f.app->session_path, &session, &f.app->active));
     CHECK(na_pf_file_read(f.app->session_path, 32768, &raw, &len));
     char* saved_at = strstr(raw, "\"saved_at\":");
@@ -1419,7 +1419,9 @@ static void write_leftover_record(const char* config_path, const char* cfg_json,
         char* saved_at = strstr(raw, "\"saved_at\":");
         CHECK(saved_at != NULL);
         saved_at += strlen("\"saved_at\":");
-        strcpy(saved_at, "1}\n");
+        time_t now;
+        CHECK(na_pf_wall_time(&now) && now > 1800);
+        sprintf(saved_at, "%lld}\n", (long long)now - 1800);
         CHECK(na_pf_file_replace_private(store_path, raw, strlen(raw)));
         free(raw);
     }
@@ -1483,23 +1485,23 @@ static void cleanup_connect_unblocked(void)
     (void)dir;
 }
 
-/* 2. Record older than 24 h => deleted at startup with no transport call and expected log. */
-static void cleanup_expired_24h(void)
+/* 2. Record at least 30 minutes old => deleted at startup with no transport call and expected log. */
+static void cleanup_expired_30m(void)
 {
-    const char* cfg_path = "p3-api-cleanup_expired_24h/config.json";
-    const char* store_path = "p3-api-cleanup_expired_24h/session.json";
-    const char* log_path = "p3-api-cleanup_expired_24h/netauth.log";
-    CHECK(CreateDirectoryW(L"p3-api-cleanup_expired_24h", NULL) || GetLastError() == ERROR_ALREADY_EXISTS);
+    const char* cfg_path = "p3-api-cleanup_expired_30m/config.json";
+    const char* store_path = "p3-api-cleanup_expired_30m/session.json";
+    const char* log_path = "p3-api-cleanup_expired_30m/netauth.log";
+    CHECK(CreateDirectoryW(L"p3-api-cleanup_expired_30m", NULL) || GetLastError() == ERROR_ALREADY_EXISTS);
     CHECK(na_pf_file_delete(store_path));
     remove(log_path);
     const char* cfg_json =
         "{\"revision\":1,\"client_id\":\"cid-expired\",\"enabled\":false,\"log_lv\":4,"
-        "\"log_dir\":\"p3-api-cleanup_expired_24h\",\"username\":\"fixture-user\","
+        "\"log_dir\":\"p3-api-cleanup_expired_30m\",\"username\":\"fixture-user\","
         "\"password\":\"fixture-pass\",\"portal\":\"" LOCAL "\",\"portal_port\":1234}";
     write_leftover_record(cfg_path, cfg_json, store_path, true);
 
     struct fixture f = {.fake.resolved_index = 84};
-    start(&f, "cleanup_expired_24h/config", 0, NULL);
+    start(&f, "cleanup_expired_30m/config", 0, NULL);
     struct cleanup_fake m = {.term_io = NA_HTTP_RECEIVED, .term_status = 200, .term_code_valid = true, .term_code = 0};
     na_transport_t tr;
     bind_cleanup_mock(&f, &m, &tr);
@@ -1520,7 +1522,7 @@ static void cleanup_expired_24h(void)
     free(raw);
     finish(&f);
     remove(log_path);
-    CHECK(RemoveDirectoryW(L"p3-api-cleanup_expired_24h"));
+    CHECK(RemoveDirectoryW(L"p3-api-cleanup_expired_30m"));
 }
 
 /* 3. Cleanup TERM returns Error-Code 14 => file deleted, engine not forced to MANUAL. */
@@ -1642,9 +1644,18 @@ static void force_logout_unvalidatable(void)
     CHECK(!f.app->shutdown_main_logout_ok && !f.app->shutdown_ok && m.term_calls == 0);
     p3_post(f.server, "/api/shutdown", "{\"cancel\":true}", &r);
 
-    /* Manual cleanup of an old ticket still requires the original adapter and confirmation. */
+    /* Expired records are handled locally, even with the old adapter present. */
     f.fake.resolved_index = 84;
     write_leftover_record(cfg_path, cfg_json, store_path, true);
+    p3_post(f.server, FORCE_LOGOUT, "{}", &r);
+    CHECK(r.status == 202 && f.app->force_logout_pending);
+    na_web_tick(f.app);
+    CHECK(!m.term_calls && !f.app->force_logout_ok && !f.app->force_logout_pending);
+    CHECK(f.app->engine.term_status == NA_TERM_LOCAL_EXPIRED);
+    CHECK(!na_pf_file_read(store_path, 32768, &raw, &len));
+
+    /* A non-expired ticket still needs the original adapter and a confirmed TERM. */
+    write_leftover_record(cfg_path, cfg_json, store_path, false);
     p3_post(f.server, FORCE_LOGOUT, "{}", &r);
     CHECK(r.status == 202 && f.app->force_logout_pending);
     na_web_tick(f.app);
@@ -3382,8 +3393,8 @@ int main(int argc, char** argv)
         cleanup_connect_unblocked();
         return EXIT_SUCCESS;
     }
-    if (strcmp(name, "cleanup_expired_24h") == 0) {
-        cleanup_expired_24h();
+    if (strcmp(name, "cleanup_expired_30m") == 0) {
+        cleanup_expired_30m();
         return EXIT_SUCCESS;
     }
     if (strcmp(name, "cleanup_term_14") == 0) {

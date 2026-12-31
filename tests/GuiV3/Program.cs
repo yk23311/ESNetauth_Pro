@@ -59,6 +59,22 @@ Check(LinkPresentation.Occupant(new() { Links = [first with { State = "open", No
     "auto open network does not reserve");
 Check(LinkPresentation.Occupant(new() { Links = [first with { State = "stopping", Online = false }] }, config, next) is not null,
     "unconfirmed logout");
+var waiting = JsonSerializer.Deserialize<LinkDto>("""
+{"id":"w","name":"WLAN","physical":true,"present":true,"up":true,"enabled":true,"auth":"mobile","account_id":"one",
+ "state":"waiting_expiry","expiry_remaining":1800,"expiry_auto_auth":true,"error":"网卡 IP 已变化"}
+""")!;
+var waitingRow = LinkRow.From(waiting, config, "a");
+Check(waiting.StateText == "等待到期" && !waitingRow.Good && !waitingRow.Problem && !waitingRow.HasError, "expiry is pending, not error");
+Check(waitingRow.CanRun && waitingRow.Primary == "暂停", "can pause pending recovery");
+Check(LinkRow.From(waiting with { ExpiryAutoAuth = false, ExpiryPaused = true }, config, "a").Primary == "解除暂停", "can unpause");
+Check(!LinkRow.From(waiting with { ExpiryAutoAuth = false }, config, "a").CanRun, "manual connect must wait for expiry");
+Check(waiting.ExpiryMessage(0).Contains("30:00") && waiting.ExpiryMessage(1).Contains("29:59") &&
+      waiting.ExpiryMessage(1799).Contains("00:01") && waiting.ExpiryMessage(1800).Contains("核对"), "bounded expiry countdown");
+Check(!waiting.IsActive && !(waiting with { Online = true }).IsActive, "waiting must not count as active");
+Check(LinkPresentation.Summary(new() { Links = [first, waiting] }, true) == "校园网已连接", "only Ethernet online");
+Check(LinkPresentation.Summary(new() { Links = [waiting] }, true) == "等待旧会话到期", "no active link and pending expiry");
+Check(LinkPresentation.Occupant(new() { Links = [waiting] }, config, next with { Auth = "mobile" }) == waiting, "unexpired mobile slot retained");
+Check(LinkPresentation.Occupant(new() { Links = [waiting] }, config, next) is null, "unexpired mobile slot separate from desktop");
 Check(LinkPresentation.ValidWeight("1", out _) && LinkPresentation.ValidWeight("100", out _), "weight inclusive");
 Check(!LinkPresentation.ValidWeight("0", out _) && !LinkPresentation.ValidWeight("101", out _) &&
       !LinkPresentation.ValidWeight("1.5", out _), "weight rejection");

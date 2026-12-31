@@ -85,8 +85,8 @@ bool na_engine_restore_session(na_engine_t* e, bool manual, na_session_t* sessio
     time_t now;
     const char* path = e->flow.session_path;
     if (na_session_store_read(path, e->flow.config, &disk) &&
-        (manual || (na_pf_wall_time(&now) && now >= 0 && (uint64_t)now >= disk.saved_at &&
-                    !na_session_is_expired(disk.saved_at, (uint64_t)now))) &&
+        na_pf_wall_time(&now) && now >= 0 && (uint64_t)now >= na_session_activity_at(&disk) &&
+        !na_session_is_expired(na_session_activity_at(&disk), (uint64_t)now) &&
         strlen(disk.session.link.mac) == 12 &&
         strspn(disk.session.link.mac, "0123456789abcdef") == 12 &&
         e->flow.resolve_interface != NULL) {
@@ -100,7 +100,9 @@ bool na_engine_restore_session(na_engine_t* e, bool manual, na_session_t* sessio
     uint64_t size, modified;
     if (!e->restore_skip_reported && na_pf_file_info(path, &size, &modified)) {
         e->restore_skip_reported = true;
-        log_line(e, NA_LOG_WARN, "残留会话无法自动注销：记录过期、门户或账号不匹配，或无法确认原网卡；可在客户端点击“强制注销”");
+        log_line(e, NA_LOG_WARN, manual
+            ? "无法手动恢复原会话，请检查记录时效、账号、门户和原网卡"
+            : "残留会话无法自动注销，请检查记录时效、账号、门户和原网卡");
     }
     return false;
 }
@@ -123,11 +125,30 @@ static void report_logout(const na_engine_t* e, na_exchange_t reply, bool confir
     log_reply(e, confirmed ? NA_LOG_INFO : NA_LOG_WARN, confirmed ? "注销成功" : "注销未确认", reply);
 }
 
+/* In-process deadlines use the monotonic clock, including time asleep.
+   STATE responses and connectivity probes never renew a portal session. */
+static uint32_t remaining_ms(const na_engine_t* e, uint64_t now)
+{
+    if (!e->session.ticket[0] || (!e->login_ok_seen && !e->keep_ok_seen)) return UINT32_MAX;
+    const uint64_t at = e->keep_ok_seen ? e->last_keep_ok_ms : e->session_started_ms;
+    if (now < at) return UINT32_MAX;
+    const uint64_t age = now - at;
+    const uint32_t limit = NA_SESSION_MAX_AGE_SECONDS * 1000u;
+    return age < limit ? limit - (uint32_t)age : 0;
+}
+
+uint32_t na_engine_expire_remaining_ms(const na_engine_t* e)
+{
+    if (!e || !e->flow.clock) return UINT32_MAX;
+    return remaining_ms(e, e->flow.clock(e->flow.clock_ctx));
+}
+
 /* One immediate retry: the portal sometimes rejects a race with a 4xx. */
 static na_exchange_t term_with_retry(na_engine_t* e, const na_session_t* session, bool force)
 {
     na_exchange_t reply = na_flow_session_request(&e->flow, session, NA_EP_TERM, e->flow.timeout_ms);
-    if (!na_exchange_term_confirmed(reply) && (force || (reply.http_status >= 400 && reply.http_status < 500))) {
+    if (!na_exchange_term_confirmed(reply) && (force || (reply.http_status >= 400 && reply.http_status < 500)) &&
+        (session != &e->session || na_engine_expire_remaining_ms(e) != 0)) {
         reply = na_flow_session_request(&e->flow, session, NA_EP_TERM, e->flow.timeout_ms);
     }
     return reply;
@@ -149,6 +170,31 @@ static void reset_session_liveness(na_engine_t* e)
     e->keep_ok_seen = false;
     e->state_ok_seen = false;
     e->login_ok_seen = false;
+    e->keep_store_failed = false;
+}
+
+bool na_engine_expire_local(na_engine_t* e)
+{
+    if (na_engine_expire_remaining_ms(e) != 0) return false;
+    e->facts.online = false;
+    e->probe_seen = false;
+    e->probe_after_ip_change = false;
+    e->recovering = false;
+    e->term_status = NA_TERM_LOCAL_EXPIRED;
+    const char* path = e->flow.session_path;
+    if (path && !na_session_store_delete_matching(path, &e->session, e->flow.config)) {
+        if (!e->logout_store_delete_failed)
+            log_line(e, NA_LOG_WARN, "会话已过期，无法确认或清理本卡记录，请检查后重试");
+        e->logout_store_delete_failed = true;
+        e->status = NA_ENGINE_MANUAL;
+        return false;
+    }
+    e->logout_store_delete_failed = false;
+    na_flow_session_release(&e->flow, &e->session);
+    reset_session_liveness(e);
+    e->status = NA_ENGINE_IDLE;
+    log_line(e, NA_LOG_INFO, "连续 30 分钟无成功保活，已清理本卡过期会话");
+    return true;
 }
 
 void na_engine_finish_force_logout(na_engine_t* e, const na_session_t* session, na_exchange_t reply)
@@ -167,6 +213,11 @@ void na_engine_finish_force_logout(na_engine_t* e, const na_session_t* session, 
 
 na_exchange_t na_engine_force_logout(na_engine_t* e, const na_session_t* session)
 {
+    if (session == &e->session && na_engine_expire_remaining_ms(e) == 0) {
+        (void)na_engine_expire_local(e);
+        /* Local expiry is not a confirmed portal reply. */
+        return (na_exchange_t){.io = NA_HTTP_FAILED, .code = NA_CODE_MISSING};
+    }
     const na_exchange_t reply = term_with_retry(e, session, true);
     na_engine_finish_force_logout(e, session, reply);
     return reply;
@@ -174,6 +225,7 @@ na_exchange_t na_engine_force_logout(na_engine_t* e, const na_session_t* session
 
 static bool end_session(na_engine_t* e, bool expired, bool stopping)
 {
+    if (na_engine_expire_remaining_ms(e) == 0) return na_engine_expire_local(e);
     na_session_t restored;
     const na_session_t* session = &e->session;
     if (session->ticket[0] == '\0') {
@@ -237,6 +289,7 @@ static void handle_command(na_engine_t* e, bool waiting_for_credentials)
         case NA_COMMAND_REAUTH:
             if (waiting_for_credentials || !e->flow.config || !e->flow.config->enabled) break;
             e->ip_changed = false;
+            if (na_engine_expire_remaining_ms(e) == 0 && !na_engine_expire_local(e)) break;
             if (cmd == NA_COMMAND_CONNECT && e->status == NA_ENGINE_ONLINE) break;
             e->recovering = false;
             if (e->session.ticket[0] != '\0') {
@@ -281,6 +334,7 @@ bool na_engine_session_live(const na_engine_t* e)
 {
     if (e == NULL || e->status != NA_ENGINE_ONLINE || e->flow.clock == NULL) return false;
     const uint64_t now = e->flow.clock(e->flow.clock_ctx);
+    if (remaining_ms(e, now) == 0) return false;
     const bool keep_recorded = e->keep_ok_seen || e->last_keep_ok_ms != 0;
     if (keep_recorded && now >= e->last_keep_ok_ms && now - e->last_keep_ok_ms < 2u * NA_KEEP_INTERVAL_MS) {
         return true;
@@ -614,8 +668,24 @@ static void poll_state(na_engine_t* e, uint64_t now)
     }
 }
 
+static uint64_t expire_online(na_engine_t* e, uint64_t now)
+{
+    if (!na_engine_expire_local(e)) return UINT64_MAX;
+    if (!auto_auth_enabled(e) || !na_config_has_credentials(e->flow.config)) {
+        e->status = NA_ENGINE_MANUAL;
+        return UINT64_MAX;
+    }
+    /* The adapter may have acquired a different address while suspended. */
+    if (e->flow.link) e->probe_link = *e->flow.link;
+    e->probe_link_known = e->flow.link != NULL;
+    e->recovering = true;
+    start_probe(e, now);
+    return now;
+}
+
 static uint64_t online_step(na_engine_t* e, uint64_t now)
 {
+    if (!remaining_ms(e, now)) return expire_online(e, now);
     if (online_action(e, now) == NA_ACTION_HEARTBEAT) {
         if (invalidate_if_ip_changed(e, now)) return now;
         const na_exchange_t reply = na_flow_session_request(&e->flow, &e->session, NA_EP_KEEP, e->flow.timeout_ms);
@@ -626,7 +696,14 @@ static uint64_t online_step(na_engine_t* e, uint64_t now)
         if (!failed) {
             e->last_keep_ok_ms = now;
             e->keep_ok_seen = true;
+            if (e->flow.session_path) {
+                bool saved = na_session_store_keep(e->flow.session_path, &e->session, e->flow.config);
+                if (!saved && !e->keep_store_failed)
+                    log_line(e, NA_LOG_WARN, "保活成功，但无法保存本卡保活时间，下次成功保活时将重试");
+                e->keep_store_failed = !saved;
+            }
         }
+        if (!remaining_ms(e, now)) return expire_online(e, now);
         if (failed && !e->heartbeat_failed) log_reply(e, NA_LOG_WARN, "心跳失败", reply);
         e->heartbeat_failed = failed;
     }
@@ -634,6 +711,7 @@ static uint64_t online_step(na_engine_t* e, uint64_t now)
         if (invalidate_if_ip_changed(e, now)) return now;
         poll_state(e, now);
         now = e->flow.clock(e->flow.clock_ctx);
+        if (!remaining_ms(e, now)) return expire_online(e, now);
     }
     if (online_action(e, now) == NA_ACTION_REAUTH) {
         if (!auto_auth_enabled(e)) {
@@ -656,7 +734,7 @@ static uint64_t online_step(na_engine_t* e, uint64_t now)
         e->facts.previous_state_code == NA_TERM_ALREADY_LOGGED_OUT && now < e->facts.cooldown_until_ms) {
         next = sooner(next, e->facts.cooldown_until_ms);
     }
-    return next;
+    return sooner(next, after(now, remaining_ms(e, now)));
 }
 
 static uint64_t step(na_engine_t* e, uint64_t now, bool waiting_for_credentials)

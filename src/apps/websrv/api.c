@@ -309,6 +309,7 @@ static bool logout_main_best_effort(na_web_t* app, char* err, size_t errcap)
 {
     if (err != NULL && errcap > 0) err[0] = '\0';
     na_engine_t* e = &app->engine;
+    if (na_engine_expire_remaining_ms(e) == 0 && na_engine_expire_local(e)) return true;
     if (e->session.ticket[0] != '\0') {
         const na_exchange_t reply = na_engine_force_logout(e, &e->session);
         const bool ok = na_exchange_term_confirmed(reply) && !e->logout_store_delete_failed;
@@ -321,6 +322,7 @@ static bool logout_main_best_effort(na_web_t* app, char* err, size_t errcap)
         return ok;
     }
     if (session_file_exists(app)) {
+        if (discard_expired_session(app)) return true;
         na_session_t restored;
         if (na_engine_restore_session(e, true, &restored)) {
             const na_exchange_t reply = na_engine_force_logout(e, &restored);
@@ -973,7 +975,8 @@ static void force_logout(const na_http_request_in_t* req, na_http_reply_t* res, 
     app->cleanup_pending = false;
     if (app->engine.session.ticket[0] == '\0') {
         na_session_t restored;
-        if (!na_engine_restore_session(&app->engine, true, &restored)) {
+        if (!na_session_store_expired(app->session_path, app->engine.flow.config) &&
+            !na_engine_restore_session(&app->engine, true, &restored)) {
             app->force_logout_ok = false;
             app->force_logout_store_delete_failed = false;
             app->engine.term_status = NA_TERM_UNVERIFIED;
@@ -998,6 +1001,13 @@ static void force_logout_step(na_web_t* app)
     na_engine_t* e = &app->engine;
     na_session_t restored;
     const na_session_t* session = &e->session;
+    if (na_engine_expire_remaining_ms(e) == 0 || (!session->ticket[0] && discard_expired_session(app))) {
+        if (session->ticket[0]) (void)na_engine_expire_local(e);
+        app->force_logout_pending = false;
+        app->force_logout_ok = false;
+        app->force_logout_store_delete_failed = e->logout_store_delete_failed;
+        return;
+    }
     if (session->ticket[0] == '\0') {
         if (!na_engine_restore_session(e, true, &restored)) {
             app->force_logout_pending = false;
@@ -1080,14 +1090,9 @@ static uint32_t bounded_cleanup_timeout(const na_web_t* app)
 static bool discard_expired_session(na_web_t* app)
 {
     if (app->session_path == NULL || !session_file_exists(app)) return false;
-    na_session_inspect_t info;
-    time_t now;
-    if (!na_session_store_inspect(app->session_path, &info) || !info.has_saved_at ||
-        !na_pf_wall_time(&now) || now < 0 ||
-        !na_session_is_expired(info.saved_at, (uint64_t)now)) {
-        return false;
-    }
+    if (!na_session_store_expired(app->session_path, app->engine.flow.config)) return false;
     if (!na_session_store_delete(app->session_path)) return false;
+    app->engine.logout_store_delete_failed = false;
     app->engine.term_status = NA_TERM_LOCAL_EXPIRED;
     na_web_log(app, NA_LOG_INFO, "已清理过期的本地记录，门户状态未知");
     return true;

@@ -1,9 +1,9 @@
 ﻿; ESNetauth_Pro Windows x64 Inno Setup script
 ; Build with installer\build_installer.ps1 or:
-;   ISCC.exe /DAppVersion=3.1.0-rc8 /DAppNumericVersion=3.1.0.0 /DStagingDir=staging /DOutputDir=out installer\ESNetauth_Pro.iss
+;   ISCC.exe /DAppVersion=3.1.0-rc9 /DAppNumericVersion=3.1.0.0 /DStagingDir=staging /DOutputDir=out installer\ESNetauth_Pro.iss
 
 #ifndef AppVersion
-  #define AppVersion "3.1.0-rc8"
+  #define AppVersion "3.1.0-rc9"
 #endif
 
 #ifndef AppNumericVersion

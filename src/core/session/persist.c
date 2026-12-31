@@ -54,12 +54,12 @@ static void write_url(na_json_writer_t* w, const char* key, const na_url_t* url)
     na_json_write(w, "}");
 }
 
-bool na_session_store_write(const char* path, const na_session_t* session, const struct na_config* config)
+static bool store(const char* path, const na_session_t* session, const struct na_config* config,
+                  uint64_t saved_at, uint64_t keep_at, const char* before, size_t len)
 {
-    time_t now;
     if (path == NULL || session == NULL || config == NULL || config->revision < 0 ||
         !valid_session(session) || !trusted_urls(session, config) ||
-        !na_pf_wall_time(&now) || now < 0) return false;
+        !saved_at || (keep_at && keep_at < saved_at)) return false;
 
     char binding[33];
     account_binding(config, binding);
@@ -91,11 +91,20 @@ bool na_session_store_write(const char* path, const na_session_t* session, const
     write_url(&w, "term", &session->term);
     write_url(&w, "keep", &session->keep);
     write_url(&w, "state", &session->state);
-    na_json_write(&w, ",\"revision\":%" PRId32 ",\"saved_at\":%" PRIu64 "}\n", config->revision, (uint64_t)now);
+    na_json_write(&w, ",\"revision\":%" PRId32 ",\"saved_at\":%" PRIu64 ",\"last_keep_at\":%" PRIu64 "}\n",
+                  config->revision, saved_at, keep_at);
     char* json = na_json_finish(&w);
-    const bool ok = json != NULL && na_pf_file_replace_private(path, json, strlen(json));
+    const bool ok = json != NULL && (before
+        ? na_pf_file_replace_if(path, json, strlen(json), before, len) == NA_PF_REPLACED
+        : na_pf_file_replace_private(path, json, strlen(json)));
     free(json);
     return ok;
+}
+
+bool na_session_store_write(const char* path, const na_session_t* session, const struct na_config* config)
+{
+    time_t now;
+    return na_pf_wall_time(&now) && now > 0 && store(path, session, config, (uint64_t)now, 0, NULL, 0);
 }
 
 static bool read_string(const na_json_t* obj, const char* key, char* out, size_t cap)
@@ -143,7 +152,16 @@ static bool read_url(const na_json_t* obj, na_url_t* url, bool allow_empty)
     return true;
 }
 
-bool na_session_store_read(const char* path, const struct na_config* config, na_session_record_t* out)
+static bool read_activity(const na_json_t* root, uint64_t* saved_at, uint64_t* keep_at)
+{
+    const na_json_t* keep = na_json_get(root, "last_keep_at");
+    *keep_at = 0;
+    return na_json_uint64(na_json_get(root, "saved_at"), saved_at) && *saved_at > 0 &&
+           (!keep || (na_json_uint64(keep, keep_at) && (!*keep_at || *keep_at >= *saved_at)));
+}
+
+static bool load(const char* path, const struct na_config* config, na_session_record_t* out,
+                 char** before, size_t* before_len)
 {
     uint64_t size, modified;
     char* json;
@@ -168,20 +186,78 @@ bool na_session_store_read(const char* path, const struct na_config* config, na_
         read_url(na_json_get(root, "state"), &record.session.state, false) &&
         trusted_urls(&record.session, config) &&
         na_json_int(na_json_get(root, "revision"), &revision) && revision >= 0 && revision <= INT32_MAX &&
-        na_json_uint64(na_json_get(root, "saved_at"), &record.saved_at);
+        read_activity(root, &record.saved_at, &record.last_keep_at);
     if (ok) {
         record.session.provisional = na_json_bool(provisional, false);
         record.revision = (int32_t)revision;
         *out = record;
+        if (before) {
+            *before = json;
+            *before_len = len;
+            json = NULL;
+        }
     }
     na_json_free(root);
     free(json);
     return ok;
 }
 
-bool na_session_is_expired(uint64_t saved_at, uint64_t now_seconds)
+bool na_session_store_read(const char* path, const struct na_config* config, na_session_record_t* out)
 {
-    return now_seconds >= saved_at && now_seconds - saved_at > NA_SESSION_MAX_AGE_SECONDS;
+    return load(path, config, out, NULL, NULL);
+}
+
+uint64_t na_session_activity_at(const na_session_record_t* record)
+{
+    return record->last_keep_at ? record->last_keep_at : record->saved_at;
+}
+
+bool na_session_is_expired(uint64_t activity_at, uint64_t now_seconds)
+{
+    return activity_at && now_seconds >= activity_at &&
+           now_seconds - activity_at >= NA_SESSION_MAX_AGE_SECONDS;
+}
+
+bool na_session_store_expired(const char* path, const struct na_config* config)
+{
+    na_session_record_t record;
+    time_t now;
+    return na_session_store_read(path, config, &record) &&
+           na_pf_wall_time(&now) && now > 0 &&
+           na_session_is_expired(na_session_activity_at(&record), (uint64_t)now);
+}
+
+static bool same_session(const na_session_t* disk, const na_session_t* active)
+{
+    return active && !strcmp(disk->ticket, active->ticket) &&
+           !strcmp(disk->link.mac, active->link.mac) && !strcmp(disk->link.ipv4, active->link.ipv4) &&
+           !strcmp(disk->module_digest, active->module_digest);
+}
+
+bool na_session_store_keep(const char* path, const na_session_t* session, const struct na_config* config)
+{
+    na_session_record_t disk;
+    char* before;
+    size_t len;
+    time_t now;
+    if (!session || session->provisional || !na_pf_wall_time(&now) || now <= 0 ||
+        !load(path, config, &disk, &before, &len)) return false;
+    /* A delayed KEEP must never recreate a removed record or overwrite a
+       replacement ticket. The conditional replace also keeps private ACLs. */
+    const bool ok = !disk.session.provisional && same_session(&disk.session, session) &&
+        (uint64_t)now >= na_session_activity_at(&disk) &&
+        store(path, session, config, disk.saved_at, (uint64_t)now, before, len);
+    free(before);
+    return ok;
+}
+
+bool na_session_store_delete_matching(const char* path, const na_session_t* session, const struct na_config* config)
+{
+    uint64_t size, modified;
+    if (!path || !na_pf_file_info(path, &size, &modified)) return true;
+    na_session_record_t disk;
+    return na_session_store_read(path, config, &disk) && same_session(&disk.session, session) &&
+           na_session_store_delete(path);
 }
 
 bool na_session_store_inspect(const char* path, na_session_inspect_t* out)
@@ -195,7 +271,7 @@ bool na_session_store_inspect(const char* path, na_session_inspect_t* out)
         !na_pf_file_read(path, SESSION_FILE_LIMIT, &json, &len)) return false;
     na_json_t* root = memchr(json, '\0', len) == NULL ? na_json_parse(json, NULL, 0) : NULL;
     if (root != NULL) {
-        out->has_saved_at = na_json_uint64(na_json_get(root, "saved_at"), &out->saved_at);
+        out->has_saved_at = read_activity(root, &out->saved_at, &out->last_keep_at);
         char ticket[33];
         na_url_t term = {0};
         if (na_json_get(root, "module_digest") == NULL && na_json_get(root, "module_query") == NULL &&

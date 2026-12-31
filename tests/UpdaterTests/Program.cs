@@ -210,6 +210,9 @@ await RunTest("semver_compare", () =>
     Assert(UpdateService.IsNewerVersion("3.1.0-rc8","3.1.0-rc7"), "upgrade rc7 to rc8");
     Assert(!UpdateService.IsNewerVersion("3.1.0-rc7","3.1.0-rc8"), "no downgrade to rc7");
     Assert(UpdateService.IsNewerVersion("3.1.0","3.1.0-rc8"), "release supersedes rc8");
+    Assert(UpdateService.IsNewerVersion("3.1.0-rc9","3.1.0-rc8"), "upgrade rc8 to rc9");
+    Assert(!UpdateService.IsNewerVersion("3.1.0-rc8","3.1.0-rc9"), "no downgrade to rc8");
+    Assert(UpdateService.IsNewerVersion("3.1.0","3.1.0-rc9"), "release supersedes rc9");
     Assert(UpdateService.IsNewerVersion("3.1.0-rc6","3.1.0-rc5"), "upgrade rc5 to rc6");
     Assert(!UpdateService.IsNewerVersion("3.1.0-rc5","3.1.0-rc6"), "no downgrade to rc5");
     Assert(UpdateService.IsNewerVersion("3.1.0","3.1.0-rc6"), "release supersedes rc6");
@@ -902,6 +905,11 @@ await RunTest("separate_release_channels_and_prerelease_order", async () =>
     Assert(rc8.UpdateAvailable && rc8.Manifest.Version==beta && seen.Last()==GuiSettings.DefaultBetaUpdateUrl &&
         rc8.Manifest.ResolvedPackageSource.EndsWith("/v3.1.0-rc8/ESNetauth_Pro-v3.1.0-rc8-win-x64.zip"),
         "rc7 can fetch the rc8 package from beta");
+    beta="3.1.0-rc9";
+    var rc9=await Check("beta","3.1.0-rc8");
+    Assert(rc9.UpdateAvailable && rc9.Manifest.Version==beta && seen.Last()==GuiSettings.DefaultBetaUpdateUrl &&
+        rc9.Manifest.ResolvedPackageSource.EndsWith("/v3.1.0-rc9/ESNetauth_Pro-v3.1.0-rc9-win-x64.zip"),
+        "rc8 can fetch the rc9 package from beta");
 });
 
 await RunTest("redirect_manifest_base_and_credentials", async () =>

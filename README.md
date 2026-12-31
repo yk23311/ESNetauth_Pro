@@ -1,6 +1,6 @@
 # ESNetauth_Pro
 
-**湖南电信校园网 Windows 客户端** · v3.1.0-rc8 · Windows 10/11 x64 · MIT
+**湖南电信校园网 Windows 客户端** · v3.1.0-rc9 · Windows 10/11 x64 · MIT
 
 每张网卡独立探测、认证和保持会话。多张以太网卡、Wi-Fi 网卡和无需认证的普通网络可以同时使用。内置 mihomo 支持按新连接加权分流、订阅节点、进程直连和 TUN。
 
@@ -33,14 +33,14 @@
 
 ## 下载与校验
 
-[GitHub 最新正式版](https://github.com/yk23311/ESNetauth_Pro/releases/latest) · [v3.1.0-rc8 测试版](https://github.com/yk23311/ESNetauth_Pro/releases/tag/v3.1.0-rc8) · 使用本地构建时，安装包、ZIP 和更新清单请取自同一输出目录。
+[GitHub 最新正式版](https://github.com/yk23311/ESNetauth_Pro/releases/latest) · [v3.1.0-rc9 测试版](https://github.com/yk23311/ESNetauth_Pro/releases/tag/v3.1.0-rc9) · 使用本地构建时，安装包、ZIP 和更新清单请取自同一输出目录。
 
-当前分支源码为测试版 **3.1.0-rc8**。请使用同一构建中的 GUI、宿主 DLL 和 mihomo DLL。安装包和 ZIP 的实际 SHA-256 见各自随附的 `.sha256` 文件，ZIP 内的 `SHA256SUMS.txt` 列出各文件的校验值。旧版本的校验值不能用于新包。
+当前分支源码为测试版 **3.1.0-rc9**。请使用同一构建中的 GUI、宿主 DLL 和 mihomo DLL。安装包和 ZIP 的实际 SHA-256 见各自随附的 `.sha256` 文件，ZIP 内的 `SHA256SUMS.txt` 列出各文件的校验值。旧版本的校验值不能用于新包。
 
 ## 安装
 
 ### 安装版（推荐）
-1. 双击 `ESNetauth_Pro-Setup-3.1.0-rc8-win-x64.exe` → UAC 选「是」；
+1. 双击 `ESNetauth_Pro-Setup-3.1.0-rc9-win-x64.exe` → UAC 选「是」；
 2. 按向导装到 `Program Files\ESNetauth_Pro`（开始菜单 + 桌面快捷方式）；
 3. 如需热点共享，可在安装时确认下载并安装驱动。跳过后仍可启动程序并使用其他功能。
 4. 卸载：Windows 设置 → 应用，或安装目录的 `unins000.exe`。
@@ -50,13 +50,15 @@
 - 安装到 Program Files 属全局安装，需要管理员。
 
 ### 绿色版
-解压 `ESNetauth_Pro-v3.1.0-rc8-win-x64.zip` 到任意目录，运行 `ESNetauth_Pro.exe`（会弹 UAC）。
+解压 `ESNetauth_Pro-v3.1.0-rc9-win-x64.zip` 到任意目录，运行 `ESNetauth_Pro.exe`（会弹 UAC）。
 
 ### 升级与迁移
 
 升级需要停止当前会话和代理，可能短暂中断联网。请在允许中断时退出后使用新版 Setup 覆盖安装，或在「设置 → 关于 → 软件更新」中更新。计划回退时，请事先把运行目录中的配置安全备份到仅自己能访问的位置。
 
 - 首次使用 v3 时，客户端根据旧版 `sessions.json`、`wifi.json` 和实际网卡建立 `links.jsonl`，尽量沿用原主网卡、认证方式和默认账号分配。请在「设置 → 网卡设置」中核对具体接口，尤其是有多张同类网卡的电脑。
+- 每张网卡独立计算 30 分钟的无保活期限。认证成功后开始计时，只有成功的保活才会重新计时。网卡换 IP、重启或唤醒后，未过期的旧票据不会从新地址发出。原地址可用时先尝试正常注销，否则显示剩余时间。到期后客户端重新核对记录归属，清理本卡旧记录并重新探测。已关闭自动认证或手动暂停时，不会自动登录。
+- 会话文件中的 `saved_at` 是初次保存时间，`last_keep_at` 是最后一次成功保活时间。旧版本没记录心跳，首次升级只能用原保存时间估算。仅本地过期不代表收到门户注销回执。请保持系统时间准确。
 - 原主、副会话沿用 `session.json` 和 `session-wifi.json`。已有票据须通过校验并匹配原网卡，新增线路按编号保存到 `session-link-N.json`。请保留旧文件，勿手动将票据复制给其他网卡。
 - 从 2.3.0 之前的版本升级时，首次读取有效配置会将密码、订阅地址和控制密钥迁移至当前 Windows 用户的 DPAPI 保护字段。旧版无法直接读取这些字段。
 
@@ -225,9 +227,9 @@ PROCESS-NAME,somegame.exe,dual-direct
 | 通道 | GitHub 默认清单 | 接收的版本 |
 | --- | --- | --- |
 | 正式版 | [最新正式版](https://github.com/yk23311/ESNetauth_Pro/releases/latest/download/update.json) | 正式发布的版本 |
-| 测试版 | [最新预发布版](https://raw.githubusercontent.com/yk23311/ESNetauth_Pro/beta/updates/beta.json) | 仅预发布版本，例如 `3.1.0-rc8` |
+| 测试版 | [最新预发布版](https://raw.githubusercontent.com/yk23311/ESNetauth_Pro/beta/updates/beta.json) | 仅预发布版本，例如 `3.1.0-rc9` |
 
-从旧版本升级会保留原有地址作为正式版源。「恢复默认」仅重置当前通道，保存后生效。切换通道需重新检查更新，不会自动安装或降级。测试版暂未发布时不会转查正式版。版本顺序为 `3.1.0-rc1` → `3.1.0-rc2` → `3.1.0-rc3` → `3.1.0-rc4` → `3.1.0-rc5` → `3.1.0-rc6` → `3.1.0-rc7` → `3.1.0-rc8` → `3.1.0`。RC1 至 RC6 用户可在测试版通道检查 RC7，正式版发布后可切回正式版。
+从旧版本升级会保留原有地址作为正式版源。「恢复默认」仅重置当前通道，保存后生效。切换通道需重新检查更新，不会自动安装或降级。测试版暂未发布时不会转查正式版。版本顺序为 `3.1.0-rc1` → `3.1.0-rc2` → `3.1.0-rc3` → `3.1.0-rc4` → `3.1.0-rc5` → `3.1.0-rc6` → `3.1.0-rc7` → `3.1.0-rc8` → `3.1.0-rc9` → `3.1.0`。RC1 至 RC8 用户可在测试版通道检查 RC9，正式版发布后可切回正式版。
 
 旧版客户端如需接收测试版，可手动填写以下清单地址并保存。如果已使用本地 `3.1.0` 构建，更新器不会降级到 RC。
 
@@ -242,8 +244,8 @@ https://raw.githubusercontent.com/yk23311/ESNetauth_Pro/beta/updates/beta.json
 ### 更新清单 `update.json`
 ```json
 {
-  "version": "3.1.0-rc8",
-  "url": "ESNetauth_Pro-v3.1.0-rc8-win-x64.zip",
+  "version": "3.1.0-rc9",
+  "url": "ESNetauth_Pro-v3.1.0-rc9-win-x64.zip",
   "sha256": "<zip 的 sha256>",
   "notes": "更新说明",
   "date": "2026-12-30"
@@ -318,7 +320,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\installer\build_installer.
 
 发布到 GitHub Releases 时追加 `-GitHubRelease`，随 ZIP 上传带固定版本下载地址的 `update.json` 和保留相对路径的 `update-local.json`。常规构建只生成使用相对路径的 `update.json`。测试版在 GitHub 标为预发布，核对已上传的版本化 ZIP 后，将在线 `update.json` 同步至 `beta` 分支的 `updates/beta.json`。
 
-自动完成：单文件 self-contained 发布（`PublishSingleFile`）→ UAC 清单校验 → 组装 staging → 生成 `ESNetauth_Pro-v3.1.0-rc8-win-x64.zip` / `update.json` → 用 Inno Setup 编译安装包。
+自动完成：单文件 self-contained 发布（`PublishSingleFile`）→ UAC 清单校验 → 组装 staging → 生成 `ESNetauth_Pro-v3.1.0-rc9-win-x64.zip` / `update.json` → 用 Inno Setup 编译安装包。
 
 ### 目录结构
 
@@ -367,7 +369,7 @@ Windows 首次读取有效旧配置时会将账号密码、订阅 URL 和控制�
 
 - **为什么每次启动都弹 UAC？** exe 内嵌 `requireAdministrator`（TUN/系统代理/替换程序文件都需要管理员）。
 - **显示“无需认证”但能上网？** 该卡探测到可以直接联网，无需再次提交校园账号。检查当前网卡的网络类型即可。
-- **显示“认证账号冲突”？** 请检查是否有其他网卡占用了相同用户名的同一端。可以改用另一端或另一账号，也可先断开占用的线路。若仍提示原会话未确认注销，请接回原网卡重试注销并检查「日志」。
+- **显示“认证账号冲突”？** 请检查是否有其他网卡占用了相同用户名的同一端。可以改用另一端或另一账号，也可先断开占用的线路。若显示旧会话倒计时，可等待本卡到期自动处理。若提示无法核实归属，请检查原网卡、账号、认证端及「日志」。
 - **已开启聚合但应用仍只走一张卡？** 检查至少两张卡显示有效聚合权重、应用已使用代理且当前分流规则命中聚合组。单连接下载通常只使用一个出口。
 - **TUN 打不开？** 请确认管理员权限和系统驱动策略。本版内核已内嵌 Wintun 组件。
 - **更新后没有自动重启？** 请查看安装目录的 `update-trace.log`，确认旧进程已退出，再按提示手动启动。保留启动尚未确认的更新备份。

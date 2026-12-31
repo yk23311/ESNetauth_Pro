@@ -159,6 +159,23 @@ static void wifi_setup_engine(struct na_wifi* w)
     w->last_error[0] = '\0';
 }
 
+/* Only the owner with a validated record may retire an expired ticket. */
+static bool wifi_discard_expired(struct na_wifi* w)
+{
+    if (!na_session_store_expired(w->session_path, w->engine.flow.config)) return false;
+    if (!na_session_store_delete(w->session_path)) {
+        w->engine.logout_store_delete_failed = true;
+        snprintf(w->last_error, sizeof w->last_error, "无法清理过期的本地副会话记录");
+        wifi_log(w->app, NA_LOG_WARN, w->last_error);
+        return false;
+    }
+    w->engine.logout_store_delete_failed = false;
+    w->engine.term_status = NA_TERM_LOCAL_EXPIRED;
+    w->last_error[0] = '\0';
+    wifi_log(w->app, NA_LOG_INFO, "已清理过期的本地副会话记录，门户状态未知");
+    return true;
+}
+
 static void wifi_cleanup_step(struct na_wifi* w)
 {
     w->cleanup_pending = false;
@@ -166,24 +183,11 @@ static void wifi_cleanup_step(struct na_wifi* w)
     na_web_t* app = w->app;
     bool ready = true;
     uint64_t size = 0, modified = 0;
-    if (na_pf_file_info(w->session_path, &size, &modified)) {
-        na_session_inspect_t info;
-        time_t wall = 0;
-        if (na_session_store_inspect(w->session_path, &info) && info.has_saved_at &&
-            na_pf_wall_time(&wall) && wall >= 0 && na_session_is_expired(info.saved_at, (uint64_t)wall)) {
-            if (!na_session_store_delete(w->session_path)) {
-                snprintf(w->last_error, sizeof w->last_error, "无法清理过期的本地副会话记录");
-                wifi_log(app, NA_LOG_WARN, w->last_error);
-                return;
-            }
-            w->engine.term_status = NA_TERM_LOCAL_EXPIRED;
-            wifi_log(app, NA_LOG_INFO, "已清理过期的本地副会话记录，门户状态未知");
-        } else {
-            na_session_t restored;
-            ready = na_engine_restore_session(&w->engine, false, &restored) &&
-                    na_exchange_term_confirmed(na_engine_force_logout(&w->engine, &restored)) &&
-                    !w->engine.logout_store_delete_failed;
-        }
+    if (na_pf_file_info(w->session_path, &size, &modified) && !wifi_discard_expired(w)) {
+        na_session_t restored;
+        ready = na_engine_restore_session(&w->engine, false, &restored) &&
+                na_exchange_term_confirmed(na_engine_force_logout(&w->engine, &restored)) &&
+                !w->engine.logout_store_delete_failed;
     }
     if (ready) {
         w->last_error[0] = '\0';
@@ -207,23 +211,9 @@ static void wifi_begin(struct na_wifi* w, bool sync_cleanup)
     }
 
     uint64_t size = 0, modified = 0;
-    if (na_pf_file_info(w->session_path, &size, &modified)) {
-        na_session_inspect_t info;
-        time_t wall = 0;
-        if (na_session_store_inspect(w->session_path, &info) && info.has_saved_at &&
-            na_pf_wall_time(&wall) && wall >= 0 && na_session_is_expired(info.saved_at, (uint64_t)wall)) {
-            if (!na_session_store_delete(w->session_path)) {
-                snprintf(w->last_error, sizeof w->last_error, "无法清理过期的本地副会话记录");
-                wifi_log(app, NA_LOG_WARN, w->last_error);
-                return;
-            }
-            w->engine.term_status = NA_TERM_LOCAL_EXPIRED;
-            wifi_log(app, NA_LOG_INFO, "已清理过期的本地副会话记录，门户状态未知");
-            na_engine_command(&w->engine, NA_COMMAND_CONNECT);
-        } else {
-            w->cleanup_pending = true;
-            if (sync_cleanup) wifi_cleanup_step(w);
-        }
+    if (na_pf_file_info(w->session_path, &size, &modified) && !wifi_discard_expired(w)) {
+        w->cleanup_pending = true;
+        if (sync_cleanup) wifi_cleanup_step(w);
     } else {
         na_engine_command(&w->engine, NA_COMMAND_CONNECT);
     }
@@ -295,6 +285,11 @@ static void wifi_logout_current_best_effort(struct na_wifi* w, bool stop_on_fail
     }
 
     na_engine_t* e = &w->engine;
+    if (na_engine_expire_remaining_ms(e) == 0 && na_engine_expire_local(e)) {
+        e->status = NA_ENGINE_STOPPED;
+        w->inited = false;
+        return;
+    }
     if (e->session.ticket[0] != '\0') {
         const na_exchange_t reply = na_engine_force_logout(e, &e->session);
         const bool ok = na_exchange_term_confirmed(reply) && !e->logout_store_delete_failed;
@@ -322,7 +317,7 @@ static void wifi_logout_current_best_effort(struct na_wifi* w, bool stop_on_fail
     }
 
     uint64_t size = 0, modified = 0;
-    if (na_pf_file_info(w->session_path, &size, &modified)) {
+    if (na_pf_file_info(w->session_path, &size, &modified) && !wifi_discard_expired(w)) {
         na_session_t restored;
         if (!na_engine_restore_session(e, true, &restored) ||
             !na_exchange_term_confirmed(na_engine_force_logout(e, &restored)) ||
@@ -417,6 +412,10 @@ static void wifi_force_logout_step(struct na_wifi* w)
     na_session_t restored;
     const na_session_t* session = &e->session;
     if (session->ticket[0] == '\0') {
+        if (wifi_discard_expired(w)) {
+            w->force_logout_pending = false;
+            return;
+        }
         if (!na_engine_restore_session(e, true, &restored)) {
             w->force_logout_pending = false;
             snprintf(w->last_error, sizeof w->last_error, "强制注销失败：无法读取残留 %s 会话", secondary_nic_cn(w->app));
@@ -610,7 +609,9 @@ void na_wifi_api_command(const na_http_request_in_t* req, na_http_reply_t* res, 
             wifi_setup_engine(w);
         }
         na_session_t restored;
-        if (w->engine.session.ticket[0] == '\0' && !na_engine_restore_session(&w->engine, true, &restored)) {
+        if (w->engine.session.ticket[0] == '\0' &&
+            !na_session_store_expired(w->session_path, w->engine.flow.config) &&
+            !na_engine_restore_session(&w->engine, true, &restored)) {
             char msg[96];
             snprintf(msg, sizeof msg, "没有可注销的 %s 会话", secondary_nic_cn(app));
             na_web_error_detail(res, 409, msg);

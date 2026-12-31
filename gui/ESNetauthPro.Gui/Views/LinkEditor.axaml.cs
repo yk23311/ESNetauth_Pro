@@ -19,9 +19,6 @@ public partial class LinkEditor : DialogWindow
         _links = links;
         _config = config;
         CardName.Text = card.Label;
-        CardInfo.Text = $"{card.StateText} · {(card.Ipv4.Length > 0 ? card.Ipv4 : "暂无 IPv4")} · " +
-                        (card.SpeedMbps > 0 ? $"{card.SpeedMbps} Mbps" : "速率未知") +
-                        (card.Error.Length > 0 ? $"\n{card.Error}" : "");
         ToolTip.SetTip(CardName, card.Id);
         Enable.IsChecked = card.Enabled;
         Mode.SelectedIndex = card.Mode switch { "campus" => 1, "direct" => 2, _ => 0 };
@@ -46,10 +43,28 @@ public partial class LinkEditor : DialogWindow
             : $"当前权重 {card.EffectiveWeight}，切换为手动分配后可修改。";
         SetPrimary.IsEnabled = card.Id != links.PrimaryId && card.Enabled && card.Present;
         if (card.Id == links.PrimaryId) SetPrimary.Content = "已是主网卡";
-        Reauth.IsEnabled = card.CanAuthenticate && card.Enabled && card.Present && card.Up && !card.Busy;
-        Logout.IsEnabled = card.Mode != "direct" && !card.IsOpen && !card.Busy && card.Enabled && card.Up && card.Present;
         _source = card;
+        UpdateStatus(links);
         UpdateOptions();
+    }
+
+    // Refresh only the live status, leaving unsaved edits intact.
+    public void UpdateStatus(LinksSnapshot? links)
+    {
+        var card = links?.Links.FirstOrDefault(c => c.Id == _source?.Id);
+        ExpiryHint.Link = card;
+        if (card is null)
+        {
+            CardInfo.Text = "暂时无法确认网卡状态";
+            Reauth.IsEnabled = Logout.IsEnabled = false;
+            return;
+        }
+        CardInfo.Text = $"{card.StateText} · {(card.Ipv4.Length > 0 ? card.Ipv4 : "暂无 IPv4")} · " +
+                        (card.SpeedMbps > 0 ? $"{card.SpeedMbps} Mbps" : "速率未知") +
+                        (!card.WaitingExpiry && card.Error.Length > 0 ? $"\n{card.Error}" : "");
+        bool available = card.Enabled && card.Present && card.Up && !card.Busy && !links!.Pending;
+        Reauth.IsEnabled = available && card.CanAuthenticate && !card.WaitingExpiry;
+        Logout.IsEnabled = available && card.Mode != "direct" && !card.IsOpen;
     }
 
     private static string Value(ComboBox combo) => (string?)((ComboBoxItem?)combo.SelectedItem)?.Tag ?? "";
@@ -72,7 +87,9 @@ public partial class LinkEditor : DialogWindow
         var other = LinkPresentation.Occupant(_links, _config, draft);
         AccountHint.Classes.Set("warning", other is not null);
         AccountHint.Text = other is not null
-            ? $"「{other.Label}」正在使用该账号的{draft.Client}。认证前请先断开，或更换账号或认证方式。"
+            ? other.WaitingExpiry
+                ? $"「{other.Label}」仍保留该账号的{draft.Client}会话，请等待到期。"
+                : $"「{other.Label}」正在使用该账号的{draft.Client}。认证前请先断开，或更换账号或认证方式。"
             : draft.Mode == "direct" ? "普通网络无需认证，只检查能否访问互联网。"
             : "同一账号可同时使用一个 Windows 端和一个安卓端。自动识别时，无需认证的网络不占名额。";
     }

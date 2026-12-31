@@ -109,9 +109,10 @@ public partial class OverviewView : UserControl
         _target = target;
         var auth = target?.CanAuthenticate == true;
         QuickConnect.IsEnabled = _enabled && _links?.Pending == false &&
-            target is { Enabled: true, Present: true, Up: true, Busy: false } &&
+            target is { Enabled: true, Present: true, Up: true, Busy: false, WaitingExpiry: false } &&
             (!auth || _sys?.ProgramEnabled == true);
         QuickText.Text = target is null || !target.Enabled ? "网卡设置" :
+            target.WaitingExpiry ? "等待到期" :
             target.IsActive && auth ? "重新认证" : !auth ? "重新探测" : "连接";
         if (_enabled && _links?.Pending == false && (target is null || !target.Enabled)) QuickConnect.IsEnabled = true;
         ToolTip.SetTip(QuickConnect, target?.Label ?? "打开网卡设置");

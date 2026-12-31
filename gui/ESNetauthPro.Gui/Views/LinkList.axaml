@@ -1,5 +1,6 @@
 <UserControl xmlns="https://github.com/avaloniaui"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:views="clr-namespace:ESNetauthPro.Gui.Views"
              xmlns:models="clr-namespace:ESNetauthPro.Gui.Models"
              x:Class="ESNetauthPro.Gui.Views.LinkList">
   <StackPanel Spacing="10">
@@ -34,10 +35,11 @@
                                  TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding Link.Label}"/>
                     </Grid>
                     <TextBlock Text="{Binding Details}" Classes="muted" TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding Details}"/>
+                    <views:ExpiryNotice Link="{Binding Link}" Classes="warning" FontSize="12" TextWrapping="Wrap"/>
                     <TextBlock Text="{Binding Link.Error}" Classes="problem" FontSize="12" IsVisible="{Binding HasError}" TextWrapping="Wrap"/>
                   </StackPanel>
                   <TextBlock Grid.Column="2" Text="{Binding Link.StateText}" Classes="muted" Classes.good="{Binding Good}"
-                             Classes.problem="{Binding Problem}" VerticalAlignment="Center" MinWidth="86"/>
+                             Classes.problem="{Binding Problem}" Classes.warning="{Binding Link.WaitingExpiry}" VerticalAlignment="Center" MinWidth="86"/>
                   <Button Grid.Column="3" Classes="outline" MinWidth="66" VerticalAlignment="Center" Content="{Binding Primary}"
                           Tag="{Binding Link}" IsEnabled="{Binding CanRun}" Click="OnAction"/>
                   <Button Grid.Column="4" Classes="plain" ToolTip.Tip="网卡配置、重新认证与强制注销" Content="•••"

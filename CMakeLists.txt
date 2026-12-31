@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 project(ESNetauth_Pro VERSION 3.1.0 LANGUAGES C)
 # Keep the numeric CMake version, expose the same SemVer as the desktop client.
-set(ESN_APP_VERSION "${PROJECT_VERSION}-rc8")
+set(ESN_APP_VERSION "${PROJECT_VERSION}-rc9")
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -223,7 +223,7 @@ if(BUILD_TESTING)
         target_link_libraries(test_p3_api PRIVATE na_web)
         foreach(case_name IN ITEMS config_get config_post config_corrupt apply port_only apply_delete_fail auth online probe_classification probe_fallback sys logs commands disabled_command origin_guard e2e root_404 wait_pump force_logout
                 header_policy request_policy external_guard stale_session force_logout_wait config_snapshot
-                cleanup_connect_unblocked cleanup_expired_24h cleanup_term_14 cleanup_term_timeout
+                cleanup_connect_unblocked cleanup_expired_30m cleanup_term_14 cleanup_term_timeout
                 force_logout_unvalidatable force_logout_refused_connect
                 sessions_config shutdown_protection proxy_remap_delay auto_auth wifi_gates proxy_defaults
                 proxy_bypass_processes proxy_rules)

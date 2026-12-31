@@ -1,4 +1,4 @@
-# ESNetauth_Pro GUI API 合同（Avalonia，3.1.0-rc8）
+# ESNetauth_Pro GUI API 合同（Avalonia，3.1.0-rc9）
 
 GUI 从当前进程的宿主 DLL 获取实际回环端口和实例凭据。每个 `/api/*` 请求带 `X-ESNetauth-Token`，不使用系统代理，不跟随重定向。宿主未就绪或已停止时禁用相关操作。JSON 使用 UTF-8，非 2xx 响应携带错误信息。
 
@@ -11,6 +11,7 @@ GUI 从当前进程的宿主 DLL 获取实际回环端口和实例凭据。每�
 
 以 `GET /api/links` 为准，按稳定接口 ID 更新列表。只显示 `physical` 或用户已打开 `show_virtual` 的项目，切换显示不改变运行状态。`state=open` 时显示“无需认证”，仅 `state=online` 代表已认证。速率和权重只作网卡信息展示，不汇总为实测带宽。
 
+- `waiting_expiry` 表示旧会话尚在等待。按 `expiry_remaining` 展示剩余时间，结合 `expiry_auto_auth`、`expiry_paused` 区分自动恢复、手动重连和暂停。以服务端下一次状态为准，计时结束不自行提交登录。HTTP 202 只表示命令已受理。
 - `POST /api/links` 携带 `revision` 和修改字段。配置在服务端保存。202 表示等待原网卡注销，须等到 `pending=false` 再核对分配与修订号。
 - `POST /api/links/command` 携带 `id` 及 `command`，支持连接、断开、重新认证、强制注销。可用条件和示例见 [本机 HTTP API 契约](04-WebAPI契约.md)。
 - 账号使用 `GET /api/v2/config` 的投影。跟随默认账号用 `@default`，清空绑定用空串。实际认证名额由宿主管理。设置页修改账号、口令后调用 `POST /api/applyConfigs`，等待 `active_revision` 更新。

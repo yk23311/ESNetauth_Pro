@@ -74,6 +74,7 @@ typedef struct {
     bool login_failure_reported;
     bool fallback_reported;
     bool heartbeat_failed;
+    bool keep_store_failed;
     bool state_was_alive;
     bool recovering;
     /* Optional owner-thread admission check for every login, including retries. */
@@ -85,13 +86,17 @@ typedef struct {
 void na_engine_init(na_engine_t* engine, const na_flow_t* flow, const na_url_t* probe,
                     na_engine_log_fn log, void* log_ctx);
 void na_engine_command(na_engine_t* engine, na_command_t command);
-/* Manual restore may use an older ticket, but also requires an exact current interface. */
+/* Both manual and automatic restore require an unexpired ticket and exact interface. */
 bool na_engine_restore_session(na_engine_t* engine, bool manual, na_session_t* session);
 void na_engine_finish_force_logout(na_engine_t* engine, const na_session_t* session, na_exchange_t reply);
 /* Synchronously tries term at most twice for a session with a ticket. */
 na_exchange_t na_engine_force_logout(na_engine_t* engine, const na_session_t* session);
 na_portal_state_t na_engine_probe(const na_engine_t* engine, uint32_t timeout_ms, na_portal_t* out);
 bool na_engine_session_live(const na_engine_t* engine);
+/* Live ticket only. UINT32_MAX means that there is no active timing baseline. */
+uint32_t na_engine_expire_remaining_ms(const na_engine_t* engine);
+/* No portal request. Returns true only after expiry and successful local cleanup. */
+bool na_engine_expire_local(na_engine_t* engine);
 uint32_t na_engine_probe_retry_delay_ms(const na_engine_t* engine, na_portal_state_t state);
 /* Observes a probe for feedback independently of the scheduler's probe snapshot. */
 void na_engine_report_probe(na_engine_t* engine, na_portal_state_t state, uint64_t now);

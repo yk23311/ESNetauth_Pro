@@ -1,9 +1,64 @@
+using System.Collections.ObjectModel;
+using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Threading;
+using Avalonia.VisualTree;
 using Avalonia.Interactivity;
 using ESNetauthPro.Gui.Models;
 using ESNetauthPro.Gui.Services;
 
 namespace ESNetauthPro.Gui.Views;
+
+// Advance the display between host polls, including when a laptop resumes.
+// This control never sends commands and never changes the connection state.
+public sealed class ExpiryNotice : TextBlock
+{
+    public static readonly StyledProperty<LinkDto?> LinkProperty =
+        AvaloniaProperty.Register<ExpiryNotice, LinkDto?>(nameof(Link));
+    public LinkDto? Link { get => GetValue(LinkProperty); set => SetValue(LinkProperty, value); }
+    protected override Type StyleKeyOverride => typeof(TextBlock);
+
+    private DispatcherTimer? _timer;
+    private long _receivedAt;
+
+    public ExpiryNotice()
+    {
+        IsVisible = false;
+        AttachedToVisualTree += (_, _) => RenderTime();
+        DetachedFromVisualTree += (_, _) => _timer?.Stop();
+    }
+
+    protected override void OnPropertyChanged(AvaloniaPropertyChangedEventArgs change)
+    {
+        base.OnPropertyChanged(change);
+        if (change.Property != LinkProperty) return;
+        _receivedAt = Environment.TickCount64;
+        IsVisible = Link?.WaitingExpiry == true;
+        RenderTime();
+    }
+
+    private void RenderTime()
+    {
+        if (Link is not { WaitingExpiry: true } link || !this.IsAttachedToVisualTree())
+        {
+            _timer?.Stop();
+            return;
+        }
+        long elapsed = (Environment.TickCount64 - _receivedAt) / 1000;
+        Text = link.ExpiryMessage(elapsed);
+        if (elapsed >= link.ExpiryRemaining)
+        {
+            _timer?.Stop();
+            return;
+        }
+        if (_timer == null)
+        {
+            _timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+            _timer.Tick += (_, _) => RenderTime();
+        }
+        _timer.Start();
+    }
+}
 
 public partial class LinkList : UserControl
 {
@@ -16,7 +71,14 @@ public partial class LinkList : UserControl
     private LinksSnapshot? _links;
     private bool _busy;
 
-    public LinkList() => InitializeComponent();
+    private readonly ObservableCollection<LinkRow> _rows = [];
+    private LinkEditor? _editor;
+
+    public LinkList()
+    {
+        InitializeComponent();
+        Items.ItemsSource = _rows;
+    }
 
     public void Initialize(ApiClient api, Func<Task> refresh, Action mutate, CancellationToken ct, Action<string, bool> feedback)
     {
@@ -33,8 +95,14 @@ public partial class LinkList : UserControl
         _config = config;
         var rows = links?.Visible.Select(link => LinkRow.From(link, config, links.PrimaryId)).ToArray() ?? [];
         Items.Classes.Set("compact", rows.Length >= 3);
-        if (Items.ItemsSource is not LinkRow[] previous || !previous.SequenceEqual(rows))
-            Items.ItemsSource = rows;
+        // A changing WLAN countdown must not recreate controls for unrelated cards.
+        while (_rows.Count > rows.Length) _rows.RemoveAt(_rows.Count - 1);
+        for (int i = 0; i < rows.Length; i++)
+        {
+            if (i == _rows.Count) _rows.Add(rows[i]);
+            else if (_rows[i] != rows[i]) _rows[i] = rows[i];
+        }
+        _editor?.UpdateStatus(links);
         Empty.IsVisible = rows.Length == 0;
         Empty.Text = links is null ? "网卡状态暂不可用，正在重试…" : links.Links.Count > 0
             ? "暂无物理网卡，可在网卡设置中显示虚拟网卡。" : "未发现网卡，接入后会自动显示。";
@@ -75,18 +143,30 @@ public partial class LinkList : UserControl
     public async Task CommandAsync(LinkDto card, string command)
     {
         if (_links is null || _links.Pending) return;
+        var current = _links.Links.FirstOrDefault(c => c.Id == card.Id);
+        if (current is null || current.WaitingExpiry != card.WaitingExpiry) return;
+        if (current.WaitingExpiry && (command == "reauth" ||
+            command == "connect" && !current.ExpiryPaused ||
+            command == "disconnect" && !current.ExpiryAutoAuth)) return;
         if (command is "force_logout" or "disconnect")
         {
-            var label = command == "force_logout" ? "强制注销" : "断开连接";
-            if (!await Confirm.AskAsync(this, label, $"「{card.Label}」上的网络连接可能中断。", label)) return;
+            var pause = current.WaitingExpiry && command == "disconnect";
+            var label = pause ? "暂停重连" : command == "force_logout" ? "强制注销" : "断开连接";
+            var detail = pause ? $"旧会话到期后，「{card.Label}」将保持断开。"
+                               : $"「{card.Label}」上的网络连接可能中断。";
+            if (!await Confirm.AskAsync(this, label, detail, label)) return;
+            if (_links?.Links.FirstOrDefault(c => c.Id == card.Id)?.WaitingExpiry != current.WaitingExpiry) return;
         }
-        await RunAsync(api => api.LinkCommandAsync(card.Id, command, _ct), $"「{card.Label}」操作已提交。");
+        // 202 is only a queue acknowledgement. The card shows the real outcome.
+        await RunAsync(api => api.LinkCommandAsync(card.Id, command, _ct), string.Empty);
     }
 
     private async void OnAction(object? sender, RoutedEventArgs e)
     {
         if (sender is not Button { Tag: LinkDto card }) return;
-        if (!card.Enabled || (card.State == "auth_required" && !card.CanAuthenticate))
+        if (card.WaitingExpiry)
+            await CommandAsync(card, card.ExpiryPaused ? "connect" : "disconnect");
+        else if (!card.Enabled || (card.State == "auth_required" && !card.CanAuthenticate))
             await EditAsync(card);
         else await CommandAsync(card, card.IsActive ? "disconnect" : "connect");
     }
@@ -101,8 +181,11 @@ public partial class LinkList : UserControl
         if (TopLevel.GetTopLevel(this) is not Window owner || _links is null) return;
         var dialog = new LinkEditor();
         dialog.LoadCard(_links, card, _config);
-        await dialog.ShowDialog(owner);
+        _editor = dialog;
+        try { await dialog.ShowDialog(owner); }
+        finally { _editor = null; }
         if (dialog.Patch is not null) await SaveAsync(dialog.Patch);
-        else if (dialog.Command is not null) await CommandAsync(card, dialog.Command);
+        else if (dialog.Command is not null && _links?.Links.FirstOrDefault(c => c.Id == card.Id) is { } current)
+            await CommandAsync(current, dialog.Command);
     }
 }

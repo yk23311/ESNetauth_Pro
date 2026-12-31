@@ -159,6 +159,12 @@ static void check_url(const na_url_t* got, const na_url_t* expected)
 
 static void session_persist(void)
 {
+    CHECK(!na_session_is_expired(100, 99));
+    CHECK(!na_session_is_expired(100, 1899));
+    CHECK(na_session_is_expired(100, 1900));
+    CHECK(na_session_is_expired(100, 1901));
+    CHECK(!na_session_is_expired(0, 1901));
+    CHECK(!na_session_is_expired(UINT64_MAX - 2, UINT64_MAX));
     const char* path = "session-roundtrip-\xe6\xb5\x8b\xe8\xaf\x95.json";
     struct na_config config = {.portal = "Portal.Example", .portal_port = 10001, .revision = 18,
                                .selected_account_id = "first", .username = "fixture-user", .client_id = "client"};
@@ -190,7 +196,47 @@ static void session_persist(void)
     check_url(&record.session.keep, &session.keep);
     check_url(&record.session.state, &session.state);
     check_url(&record.session.portal_base, &session.portal_base);
-    CHECK(na_session_store_delete(path));
+    CHECK(record.last_keep_at == 0 && na_session_activity_at(&record) == record.saved_at);
+    char* raw;
+    size_t len;
+    CHECK(na_pf_file_read(path, 32768, &raw, &len));
+    char* stamp = strstr(raw, "\"saved_at\":");
+    CHECK(stamp);
+    strcpy(stamp, "\"saved_at\":1}\n"); /* Pre-RC9, no KEEP timestamp. */
+    CHECK(na_pf_file_replace_private(path, raw, strlen(raw)));
+    CHECK(na_session_store_read(path, &config, &record) && na_session_activity_at(&record) == 1);
+    CHECK(na_session_store_expired(path, &config));
+    CHECK(na_session_store_keep(path, &session, &config));
+    CHECK(!na_session_store_expired(path, &config));
+    CHECK(na_session_store_read(path, &config, &record) && record.saved_at == 1 &&
+          record.last_keep_at > 1 && na_session_activity_at(&record) == record.last_keep_at);
+    CHECK(!na_session_is_expired(na_session_activity_at(&record),record.last_keep_at+1799));
+    CHECK(na_session_is_expired(na_session_activity_at(&record),record.last_keep_at+1800));
+    na_session_t other = session;
+    other.ticket[0] = '0';
+    CHECK(!na_session_store_keep(path,&other,&config));
+    CHECK(!na_session_store_delete_matching(path,&other,&config));
+    other = session;
+    strcpy(other.link.ipv4,"192.0.2.21");
+    CHECK(!na_session_store_keep(path,&other,&config));
+    other = session;
+    other.link.mac[0] = '0';
+    CHECK(!na_session_store_delete_matching(path,&other,&config));
+    strcpy(config.username,"another-user");
+    CHECK(!na_session_store_keep(path,&session,&config));
+    CHECK(!na_session_store_delete_matching(path,&session,&config));
+    strcpy(config.username,"fixture-user");
+    CHECK(na_session_store_read(path,&config,&record));
+    strcpy(stamp, "\"saved_at\":8,\"last_keep_at\":7}\n");
+    CHECK(na_pf_file_replace_private(path, raw, strlen(raw)));
+    CHECK(!na_session_store_read(path, &config, &record));
+    strcpy(stamp, "\"saved_at\":1,\"last_keep_at\":null}\n");
+    CHECK(na_pf_file_replace_private(path, raw, strlen(raw)));
+    CHECK(!na_session_store_read(path, &config, &record));
+    free(raw);
+    CHECK(na_session_store_write(path,&session,&config));
+    CHECK(na_session_store_delete_matching(path,&session,&config));
+    CHECK(!na_session_store_keep(path,&session,&config));
     CHECK(!na_session_store_read(path, &config, &record));
     CHECK(na_session_store_delete(path));
 }

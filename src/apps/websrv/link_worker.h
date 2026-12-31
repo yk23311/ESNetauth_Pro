@@ -20,12 +20,13 @@ typedef struct {
     bool (*claim)(void* owner);
     void (*release)(void* owner);
     void* owner;
+    bool (*wall_time)(void* clock_ctx, time_t* out); /* NULL uses the OS clock. */
     na_engine_log_fn log;             /* optional thread-safe callback, ctx = owner */
 } na_link_options_t;
 
 typedef struct {
     /* idle, probing, open, auth_required, authenticating, online, retry,
-       error, conflict or stopping */
+       waiting_expiry, error, conflict or stopping */
     char state[32];
     char error[256];
     bool online;                     /* usable authenticated OR open link */
@@ -33,6 +34,8 @@ typedef struct {
     bool busy;
     bool paused;
     bool logout_failed;
+    unsigned expiry_remaining;         /* Whole seconds until old-session expiry. */
+    bool expiry_auto_auth;             /* Automatic login allowed when wait ends. */
     bool probe_seen, delete_failed;
     na_portal_state_t probe;
     na_term_status_t term;

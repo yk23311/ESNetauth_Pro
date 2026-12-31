@@ -722,7 +722,9 @@ void na_links_tick(na_web_t* app)
                             c->status.term==NA_TERM_CONFIRMED;
             }
             if (c->status.online) c->ip_changed=false;
-            if (c->blocked && !c->status.logout_failed && !exists(c->path)) {
+            /* A successful retry may have replaced the old session before
+               the manager polls again. The new login is already verified. */
+            if (c->blocked && !c->status.logout_failed && (c->status.online || !exists(c->path))) {
                 c->blocked=false;
                 c->warning[0]=0;
             }
@@ -991,7 +993,7 @@ static const char* state(const card_t* c)
     if (!c->cfg.enabled) return "disabled";
     if (!c->present || !c->adapter.up) return "down";
     if (c->stopping) return "stopping";
-    if (c->blocked) return "error";
+    if (c->blocked && !c->status.expiry_remaining) return "error";
     return c->status.state[0]?c->status.state:"idle";
 }
 
@@ -1014,8 +1016,12 @@ static void snapshot(const na_web_t* app, na_http_reply_t* res, unsigned code)
                       "\"online\":%s,\"no_auth\":%s,\"busy\":%s,\"error\":",
                       c->adapter.speed_mbps,c->effective,state(c),boolean(c->status.online && !c->blocked),
                       boolean(c->status.no_auth),boolean(c->status.busy || c==m->pending));
-        na_json_write_string(&w,c->warning[0]?c->warning:c->status.error);
-        na_json_write(&w,"}");
+        bool waiting = !strcmp(state(c),"waiting_expiry");
+        na_json_write_string(&w,!waiting && c->warning[0]?c->warning:c->status.error);
+        na_json_write(&w,",\"expiry_remaining\":%u,\"expiry_auto_auth\":%s,\"expiry_paused\":%s}",
+                      waiting?c->status.expiry_remaining:0u,
+                      boolean(waiting && c->status.expiry_auto_auth),
+                      boolean(waiting && c->status.paused));
     }
     na_json_write(&w,"]}");
     na_web_json(res,code,na_json_finish(&w));

@@ -49,7 +49,7 @@ $package = Get-EsnPackageInfo $csproj $Version
 $Version = $package.Version
 $assemblyVersion = $package.AssemblyVersion
 if (!$PSBoundParameters.ContainsKey('Notes')) {
-    $Notes = "v$Version 测试版修复首次安装热点驱动后电脑 TUN 状态失真，新增接口与路由检测、限次自动恢复。热点独立代理开关即时生效，切换失败会提示实际出口。保留网卡直收、链路聚合、IPv4 TCP、UDP 和 DNS。安装驱动或恢复代理时连接可能短暂中断。默认更新源仍为 GitHub 正式版。"
+    $Notes = "v$Version 测试版修复网卡换 IP、重启及唤醒后旧会话阻塞认证的问题。逐卡保存最后成功保活时间，满 30 分钟无保活后自动恢复，等待时显示倒计时。尊重手动暂停和自动认证开关。旧版本记录按原保存时间估算。默认更新源仍为 GitHub 正式版。"
 }
 
 if ([string]::IsNullOrWhiteSpace($OutputDir)) {

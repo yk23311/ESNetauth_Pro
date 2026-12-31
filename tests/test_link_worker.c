@@ -33,12 +33,18 @@ typedef struct {
     na_link_options_t opts;
     char path[160];
     HANDLE gate;
-    volatile LONG clock, probe, claims, releases, occupied, blocked, gets, posts, udp;
-    volatile LONG auth, state, keep, term, term_fail, auth_lost, retry, modules;
+    volatile LONG clock, wall, expire_on_read, probe, claims, releases, occupied, blocked, gets, posts, udp;
+    volatile LONG auth, state, keep, term, term_fail, expire_during, auth_lost, retry, modules;
 } fixture_t;
 
 static LONG read_count(volatile LONG *n) { return InterlockedCompareExchange(n,0,0); }
-static uint64_t clock_ms(void* ctx) { return (uint64_t)read_count(&((fixture_t*)ctx)->clock); }
+static uint64_t clock_ms(void* ctx)
+{
+    fixture_t* f=ctx;
+    return InterlockedExchange(&f->expire_on_read,0)
+        ? (uint64_t)InterlockedExchange(&f->clock,1800000)
+        : (uint64_t)read_count(&f->clock);
+}
 static bool claim(void* ctx)
 {
     fixture_t* f = ctx;
@@ -56,7 +62,8 @@ static void release(void* ctx)
 
 static void binding(const char* source, unsigned index)
 {
-    CHECK(source && !strcmp(source,"192.0.2.42") && index == 42);
+    CHECK(source && ((!strcmp(source,"192.0.2.42") && index == 42) ||
+                     (!strcmp(source,"192.0.2.43") && index == 51)));
 }
 
 static na_http_io_t get_bound(void* ctx, const na_url_t* url, const char* source,
@@ -71,6 +78,7 @@ static na_http_io_t get_bound(void* ctx, const na_url_t* url, const char* source
     if (probe == TIMEOUT) return NA_HTTP_TIMEOUT;
     out->status = probe == OPEN ? 204 : 302;
     strcpy(out->location,probe == FOREIGN ? "http://foreign.invalid/index.cgi" :
+          index == 51 ? "http://campus.invalid/index.cgi?wlanuserip=192.0.2.43" :
           probe == WRONG_IP ? "http://campus.invalid/index.cgi?wlanuserip=192.0.2.43" :
                               "http://campus.invalid/index.cgi?wlanuserip=192.0.2.42");
     return NA_HTTP_RECEIVED;
@@ -98,6 +106,7 @@ static na_http_io_t post(void* ctx, const na_http_request_t* q, na_http_response
     r->error_code_valid = true;
     if (q->algo_id && !strcmp(q->algo_id,NA_DYNAMIC_INIT_ID)) {
         InterlockedIncrement(&f->modules);
+        if (InterlockedExchange(&f->expire_during,0)) InterlockedIncrement(&f->wall);
         if (!f->opts.flow.dynamic_ops) return NA_HTTP_FAILED;
         r->body = _strdup("001mock");
         r->body_len = 7;
@@ -117,6 +126,10 @@ static na_http_io_t post(void* ctx, const na_http_request_t* q, na_http_response
     else {
         CHECK(strstr(q->target,"term.cgi"));
         InterlockedIncrement(&f->term);
+        if (InterlockedExchange(&f->expire_during,0)) {
+            InterlockedIncrement(&f->wall);
+            r->status = 409;
+        }
         if (read_count(&f->term_fail)) return NA_HTTP_TIMEOUT;
     }
     if (xml) {
@@ -252,7 +265,7 @@ static void auth(void)
     await_count(&f.state,1);
     InterlockedExchange(&f.term_fail,1);
     CHECK(na_link_worker_command(w,NA_LINK_DISCONNECT));
-    CHECK(wait_state(w,"error").logout_failed);
+    CHECK(wait_state(w,"waiting_expiry").logout_failed);
     CHECK(read_count(&f.occupied) && saved(&f));
     InterlockedExchange(&f.term_fail,0);
     CHECK(na_link_worker_command(w,NA_LINK_FORCE_LOGOUT));
@@ -341,7 +354,12 @@ static void residual(void)
     CHECK(saved(&f) && f.occupied && !f.term);
     strcpy(f.opts.link.ipv4,"192.0.2.43");
     w = start(&f);
-    CHECK(wait_state(w,"error").logout_failed);
+    CHECK(wait_state(w,"waiting_expiry").logout_failed);
+    CHECK(na_link_worker_command(w,NA_LINK_CONNECT));
+    CHECK(wait_state(w,"waiting_expiry").logout_failed);
+    CHECK(na_link_worker_command(w,NA_LINK_FORCE_LOGOUT));
+    CHECK(wait_state(w,"waiting_expiry").paused);
+    CHECK(f.auth==1 && !f.term);
     stop(w,false,true);
     CHECK(saved(&f) && !f.term);
     strcpy(f.opts.link.ipv4,"192.0.2.42");
@@ -354,7 +372,7 @@ static void residual(void)
     setup(&f,NA_LINK_AUTO,CAMPUS);
     f.auth_lost = 1;
     w = start(&f);
-    CHECK(wait_state(w,"error").logout_failed && saved(&f));
+    CHECK(wait_state(w,"waiting_expiry").logout_failed && saved(&f));
     CHECK(read_count(&f.occupied));
     CHECK(na_link_worker_command(w,NA_LINK_FORCE_LOGOUT));
     wait_state(w,"idle");
@@ -387,6 +405,163 @@ static void residual(void)
     CHECK(!saved(&f) && !f.occupied && !f.term);
 }
 
+/* Advance only this worker's wall clock. No system clock or real adapter access. */
+static bool fake_wall(void* ctx, time_t* out)
+{
+    fixture_t* f = ctx;
+    *out = (time_t)read_count(&f->wall);
+    return true;
+}
+
+static void prepare_restart(fixture_t* f, bool mobile, int elapsed)
+{
+    setup(f,NA_LINK_AUTO,CAMPUS);
+    f->opts.mobile = mobile;
+    f->opts.flow.dynamic_ops = mobile ? &mock_ops : NULL;
+    na_link_worker_t* w = start(f);
+    wait_state(w,"online");
+    stop(w,true,true);
+    na_session_record_t disk;
+    CHECK(saved(f) && f->auth == 1 && !f->term && na_session_store_read(f->path,&f->cfg,&disk));
+    f->opts.wall_time = fake_wall;
+    f->wall = (LONG)disk.saved_at + elapsed;
+    strcpy(f->opts.link.ipv4,"192.0.2.43");
+    f->opts.link.interface_index=51;
+}
+
+static void expiry(void)
+{
+    fixture_t f;
+    prepare_restart(&f,true,1799);
+    LONG posts=f.posts;
+    na_link_worker_t* w = start(&f);
+    na_link_status_t status = wait_state(w,"waiting_expiry");
+    CHECK(status.expiry_remaining == 1 && status.expiry_auto_auth && !status.online);
+    CHECK(f.posts == posts && !f.term && f.occupied);
+    /* No command or policy wake. At exactly 30 min the timer must recover. */
+    InterlockedIncrement(&f.wall);
+    CHECK(wait_state(w,"online").online);
+    CHECK(f.auth == 2 && !f.term && f.modules == 2 && saved(&f));
+    stop(w,false,false);
+
+    prepare_restart(&f,false,1800);
+    w=start(&f);
+    CHECK(wait_state(w,"online").online);
+    CHECK(f.auth == 2 && !f.term);
+    stop(w,false,false);
+
+    for (int i=0;i<3;i++) {
+        prepare_restart(&f,true,900);
+        f.opts.paused = i==0;
+        f.cfg.auto_auth = i!=1;
+        f.cfg.enabled = i!=2;
+        w=start(&f);
+        status=wait_state(w,"waiting_expiry");
+        CHECK(status.expiry_remaining == 900 && !status.expiry_auto_auth && f.occupied);
+        InterlockedExchangeAdd(&f.wall,900);
+        na_link_worker_policy(w,f.cfg.enabled,f.cfg.auto_auth,1,1);
+        wait_state(w,i==0?"idle":"auth_required");
+        CHECK(!f.term && f.auth==1 && !saved(&f) && !f.occupied);
+        stop(w,false,false);
+    }
+
+    /* A previous day's login may still have a very recent KEEP. The
+       login time alone must not authorize discarding the active slot. */
+    prepare_restart(&f,true,10);
+    char* data=NULL;
+    size_t len=0;
+    CHECK(na_pf_file_read(f.path,32768,&data,&len));
+    char* stamp=strstr(data,"\"saved_at\":");
+    CHECK(stamp);
+    char suffix[100];
+    int size=snprintf(suffix,sizeof suffix,"\"saved_at\":1,\"last_keep_at\":%ld}\n",f.wall-10);
+    CHECK(size>0 && (size_t)size<=strlen(stamp));
+    strcpy(stamp,suffix);
+    CHECK(na_pf_file_replace_private(f.path,data,strlen(data)));
+    free(data);
+    w=start(&f);
+    CHECK(wait_state(w,"waiting_expiry").expiry_remaining==1790);
+    CHECK(f.auth==1 && !f.term && saved(&f));
+    /* The timer must not delete a ticket replaced while it was waiting. */
+    na_session_record_t replacement;
+    CHECK(na_session_store_read(f.path,&f.cfg,&replacement));
+    replacement.session.ticket[0]='b';
+    CHECK(na_session_store_write(f.path,&replacement.session,&f.cfg));
+    InterlockedExchangeAdd(&f.wall,3600);
+    advance(&f,w,3600000);
+    CHECK(wait_state(w,"error").logout_failed);
+    stop(w,false,true);
+    CHECK(f.auth==1 && !f.term && saved(&f));
+    CHECK(na_session_store_delete(f.path));
+
+    /* A live in-memory ticket with a failed TERM must also expire, without
+       a timer-induced logout storm or overriding an explicit disconnect. */
+    setup(&f,NA_LINK_AUTO,CAMPUS);
+    w=start(&f);
+    wait_state(w,"online");
+    f.term_fail=1;
+    CHECK(na_link_worker_command(w,NA_LINK_DISCONNECT));
+    status=wait_state(w,"waiting_expiry");
+    CHECK(status.expiry_remaining==1800 && status.paused && !status.expiry_auto_auth);
+    CHECK(f.term==1 && saved(&f));
+    advance(&f,w,1800000);
+    wait_state(w,"idle");
+    CHECK(f.term==1 && f.auth==1 && !f.occupied && !saved(&f));
+    stop(w,false,false);
+
+    /* The 30-minute boundary can also fall between the worker's first
+       deadline check and the engine's final preflight of a forced logout. */
+    setup(&f,NA_LINK_AUTO,CAMPUS);
+    w=start(&f);
+    wait_state(w,"online");
+    InterlockedExchange(&f.clock,1799999);
+    InterlockedExchange(&f.expire_on_read,1);
+    CHECK(na_link_worker_command(w,NA_LINK_FORCE_LOGOUT));
+    status=wait_state(w,"idle");
+    CHECK(status.term==NA_TERM_LOCAL_EXPIRED && !f.term && !saved(&f));
+    stop(w,false,false);
+
+    /* A response to TERM (4xx) or Android module loading can arrive exactly
+       at expiry. Neither path may transmit a ticket past the deadline. */
+    for (int mobile=0; mobile<=1; ++mobile) {
+        prepare_restart(&f,mobile!=0,1799);
+        strcpy(f.opts.link.ipv4,"192.0.2.42");
+        f.opts.link.interface_index=42;
+        f.expire_during=1;
+        w=start(&f);
+        wait_state(w,"online");
+        CHECK(f.auth==2 && !f.expire_during && f.term==(mobile ? 0 : 1));
+        stop(w,false,false);
+    }
+
+    /* Same address, but the portal never acknowledges the original logout. */
+    prepare_restart(&f,false,1799);
+    strcpy(f.opts.link.ipv4,"192.0.2.42");
+    f.opts.link.interface_index=42;
+    f.term_fail=1;
+    w=start(&f);
+    status=wait_state(w,"waiting_expiry");
+    CHECK(status.expiry_remaining==1 && f.term==1);
+    InterlockedIncrement(&f.wall);
+    advance(&f,w,1000);
+    wait_state(w,"online");
+    CHECK(f.auth==2 && f.term==1);
+    f.term_fail=0;
+    stop(w,false,false);
+
+    for(int i=0;i<3;i++) {
+        prepare_restart(&f,true, i==0?-1:1801);
+        if(i==1) f.opts.mobile=false;
+        if(i==2) strcpy(f.opts.link.mac,"bbccddee0011");
+        w=start(&f);
+        CHECK(wait_state(w,"error").logout_failed);
+        stop(w,false,true);
+        CHECK(f.auth==1 && !f.term && saved(&f));
+        CHECK(na_session_store_delete(f.path));
+    }
+    puts("PASS 30-minute residuals, mobile readdress, timer wake, pause, failed TERM and owner guards");
+}
+
 static void concurrent(void)
 {
     fixture_t slow, fast;
@@ -413,6 +588,7 @@ int main(void)
     auth();
     policies();
     residual();
+    expiry();
     concurrent();
     return 0;
 }

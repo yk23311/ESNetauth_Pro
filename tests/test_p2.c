@@ -821,6 +821,129 @@ static void session_liveness(void)
     CHECK(e.status == NA_ENGINE_ONLINE && e.last_keep_ok_ms == prev_keep_ok && !na_engine_session_live(&e));
 }
 
+static void keep_persistence(void)
+{
+    static const char path[] = "p2-keep-persist.json";
+    CHECK(na_pf_file_delete(path));
+    struct fake f = {.capture_feedback = true, .state_code = NA_STATE_ALIVE};
+    const na_transport_t transport = {
+        .ctx = &f, .get = fake_get, .post = fake_post, .udp = capture_udp, .get_bound = fake_get_bound
+    };
+    na_flow_t flow = flow_for(&transport, &f);
+    flow.session_path = path;
+    na_engine_t e;
+    na_engine_init(&e, &flow, &probe, capture_log, &f);
+    na_engine_command(&e, NA_COMMAND_CONNECT);
+    step(&e, &f, 0);
+    CHECK(e.status == NA_ENGINE_ONLINE);
+    char* initial;
+    size_t initial_len;
+    CHECK(na_pf_file_read(path, 32768, &initial, &initial_len));
+    step(&e, &f, NA_STATE_INTERVAL_MS);
+    f.keep_code = 14;
+    step(&e, &f, NA_KEEP_INTERVAL_MS);
+    f.keep_io = NA_HTTP_TIMEOUT;
+    step(&e, &f, NA_KEEP_INTERVAL_MS * 2u);
+    char* unchanged;
+    size_t unchanged_len;
+    CHECK(na_pf_file_read(path, 32768, &unchanged, &unchanged_len));
+    CHECK(unchanged_len == initial_len && !memcmp(initial, unchanged, initial_len));
+    free(unchanged);
+    f.keep_code = 0;
+    f.keep_io = NA_HTTP_RECEIVED;
+    step(&e, &f, NA_KEEP_INTERVAL_MS * 3u);
+    char* updated;
+    size_t updated_len;
+    CHECK(na_pf_file_read(path, 32768, &updated, &updated_len));
+    CHECK(updated_len != initial_len || memcmp(initial, updated, initial_len));
+    na_session_record_t renewed;
+    CHECK(na_session_store_read(path, &config, &renewed) && renewed.last_keep_at >= renewed.saved_at &&
+          renewed.saved_at > 0 && na_session_activity_at(&renewed) == renewed.last_keep_at);
+    free(updated);
+    free(initial);
+    CHECK(e.keep_ok_seen && !e.heartbeat_failed);
+
+    /* Never replace/delete a different record. Retry writes on each KEEP
+       but report consecutive disk failures only once. */
+    na_session_t foreign = e.session;
+    strcpy(foreign.ticket, OLD_TICKET);
+    CHECK(na_session_store_write(path, &foreign, &config));
+    unsigned warns = f.warn_count;
+    step(&e, &f, NA_KEEP_INTERVAL_MS * 4u);
+    step(&e, &f, NA_KEEP_INTERVAL_MS * 5u);
+    CHECK(f.warn_count == warns + 1 && !strstr(f.feedback, OLD_TICKET) && !strstr(f.feedback, TICKET));
+    CHECK(e.status == NA_ENGINE_ONLINE && e.last_keep_ok_ms == NA_KEEP_INTERVAL_MS * 5u);
+    size_t before = f.count;
+    step(&e, &f, f.now + 1800000);
+    CHECK(e.logout_store_delete_failed && e.status == NA_ENGINE_MANUAL && f.count == before);
+    na_session_record_t disk;
+    CHECK(na_session_store_read(path, &config, &disk) && !strcmp(disk.session.ticket, OLD_TICKET));
+    CHECK(na_session_store_write(path, &e.session, &config));
+    na_engine_command(&e, NA_COMMAND_CONNECT);
+    step(&e, &f, f.now);
+    CHECK(e.status == NA_ENGINE_ONLINE && e.generation == 2 && !e.logout_store_delete_failed);
+    na_engine_command(&e, NA_COMMAND_DISCONNECT);
+    step(&e, &f, f.now + 1800000);
+    CHECK(e.status == NA_ENGINE_IDLE && !strchr(f.events, 'X'));
+    uint64_t size, modified;
+    CHECK(!na_pf_file_info(path, &size, &modified));
+}
+
+static void inactive_expiry(void)
+{
+    const uint64_t deadline = 1800000;
+    struct fake f = {.keep_io = NA_HTTP_TIMEOUT, .state_code = NA_STATE_ALIVE};
+    const na_transport_t transport = {
+        .ctx = &f, .get = fake_get, .post = fake_post, .udp = capture_udp, .get_bound = fake_get_bound
+    };
+    struct na_config cfg = config;
+    na_flow_t flow = flow_for_config(&transport, &f, &cfg);
+    na_engine_t e;
+    na_engine_init(&e, &flow, &probe, capture_log, &f);
+    na_engine_command(&e, NA_COMMAND_CONNECT);
+    step(&e, &f, 0);
+    /* STATE is fresh, but the lost KEEP cannot extend this lease. */
+    f.now = deadline - 1;
+    const uint64_t next = na_engine_step(&e);
+    CHECK(e.status == NA_ENGINE_ONLINE && na_engine_session_live(&e));
+    CHECK(strcmp(f.events, "PTRAKS") == 0);
+    f.now = deadline;
+    CHECK(!na_engine_session_live(&e));
+    step(&e, &f, deadline);
+    CHECK(next == deadline && e.generation == 2 && !strcmp(f.events, "PTRAKSPTRA"));
+
+    /* A real KEEP moves the deadline. Sleep through multiple state/keep intervals. */
+    f.keep_io = NA_HTTP_RECEIVED;
+    step(&e, &f, deadline + NA_KEEP_INTERVAL_MS);
+    CHECK(e.keep_ok_seen);
+    f.keep_code = 14;
+    step(&e, &f, deadline * 2);
+    CHECK(e.generation == 2);
+    const size_t before = f.count;
+    cfg.auto_auth = false;
+    step(&e, &f, deadline * 2 + NA_KEEP_INTERVAL_MS);
+    CHECK(e.status == NA_ENGINE_MANUAL && !e.session.ticket[0] &&
+          e.term_status == NA_TERM_LOCAL_EXPIRED && f.count == before);
+    na_engine_command(&e, NA_COMMAND_CONNECT);
+    step(&e, &f, f.now);
+    CHECK(e.status == NA_ENGINE_ONLINE && e.generation == 3);
+    na_engine_command(&e, NA_COMMAND_STOP);
+    step(&e, &f, f.now + deadline);
+    CHECK(e.status == NA_ENGINE_STOPPED && e.term_status == NA_TERM_LOCAL_EXPIRED && !strchr(f.events, 'X'));
+
+    /* A timeout can straddle the deadline. Never send a follow-up STATE/TERM. */
+    cfg.auto_auth = true;
+    f = (struct fake){.keep_io = NA_HTTP_TIMEOUT, .elapsed_in_keep = 100};
+    na_engine_init(&e, &flow, &probe, capture_log, &f);
+    na_engine_command(&e, NA_COMMAND_CONNECT);
+    step(&e, &f, 0);
+    step(&e, &f, deadline - 100);
+    CHECK(e.status == NA_ENGINE_ONLINE && !strcmp(f.events, "PTRAKPTRA"));
+    cfg.enabled = false;
+    step(&e, &f, f.now + deadline);
+    CHECK(e.status == NA_ENGINE_MANUAL && !e.session.ticket[0] && !strcmp(f.events, "PTRAKPTRA"));
+}
+
 static void session_ip_guard(uint64_t due, bool changes_during_keep)
 {
     static const char warning[] =
@@ -845,6 +968,8 @@ static void session_ip_guard(uint64_t due, bool changes_during_keep)
     /* The same IPv4 lets both the keep and state requests succeed. */
     step(&e, &f, NA_KEEP_INTERVAL_MS);
     CHECK(strcmp(f.events, "PTRAKS") == 0 && na_engine_session_live(&e));
+    na_session_record_t original;
+    CHECK(na_session_store_read(path, &config, &original));
     char* before;
     size_t before_len;
     CHECK(na_pf_file_read(path, 32768, &before, &before_len));
@@ -873,7 +998,15 @@ static void session_ip_guard(uint64_t due, bool changes_during_keep)
     char* after;
     size_t after_len;
     CHECK(na_pf_file_read(path, 32768, &after, &after_len));
-    CHECK(before_len == after_len && memcmp(before, after, before_len) == 0);
+    if (changes_during_keep) {
+        /* The successful in-flight KEEP may have crossed a Unix second. */
+        na_session_record_t updated;
+        CHECK(na_session_store_read(path, &config, &updated) && updated.saved_at == original.saved_at &&
+              updated.last_keep_at >= original.last_keep_at &&
+              !strcmp(updated.session.ticket, original.session.ticket) &&
+              !strcmp(updated.session.link.ipv4, original.session.link.ipv4) &&
+              !strcmp(updated.session.link.mac, original.session.link.mac));
+    } else CHECK(before_len == after_len && memcmp(before, after, before_len) == 0);
     free(after);
     free(before);
     CHECK(na_session_store_delete(path));
@@ -953,6 +1086,50 @@ static unsigned resolve_saved_link(void* ctx, const char* mac, const char* ipv4)
     (void)ctx;
     CHECK(strcmp(mac, link.mac) == 0 && strcmp(ipv4, link.ipv4) == 0);
     return link.interface_index;
+}
+
+static void restore_activity(void)
+{
+    static const char path[] = "p2-activity-restore.json";
+    CHECK(na_pf_file_delete(path));
+    struct fake f = {0};
+    const na_transport_t transport = {
+        .ctx = &f, .get = fake_get, .post = fake_post, .udp = capture_udp, .get_bound = fake_get_bound
+    };
+    na_flow_t flow = flow_for(&transport, &f);
+    flow.session_path = path;
+    flow.resolve_interface = resolve_saved_link;
+    na_engine_t e;
+    na_engine_init(&e, &flow, &probe, capture_log, &f);
+    na_engine_command(&e, NA_COMMAND_CONNECT);
+    step(&e, &f, 0);
+    step(&e, &f, NA_KEEP_INTERVAL_MS);
+    na_flow_session_release(&flow, &e.session);
+    na_engine_init(&e, &flow, &probe, capture_log, &f);
+
+    /* An old login with a recent KEEP remains usable after restart. */
+    char* raw;
+    size_t len;
+    CHECK(na_pf_file_read(path, 32768, &raw, &len));
+    char* saved_at = strstr(raw, "\"saved_at\":");
+    CHECK(saved_at);
+    saved_at += strlen("\"saved_at\":");
+    char* keep = strstr(saved_at, ",\"last_keep_at\":");
+    CHECK(keep && keep > saved_at);
+    memmove(saved_at + 1, keep, strlen(keep) + 1);
+    *saved_at = '1';
+    CHECK(na_pf_file_replace_private(path, raw, strlen(raw)));
+    na_session_t restored;
+    CHECK(na_engine_restore_session(&e, false, &restored));
+    CHECK(na_engine_restore_session(&e, true, &restored));
+
+    /* Without the KEEP field this same saved_at is an expired legacy ticket. */
+    strcpy(saved_at + 1, "}\n");
+    CHECK(na_pf_file_replace_private(path, raw, strlen(raw)));
+    free(raw);
+    CHECK(!na_engine_restore_session(&e, false, &restored));
+    CHECK(!na_engine_restore_session(&e, true, &restored));
+    CHECK(na_session_store_delete(path));
 }
 
 static void auth_cleanup(const char* name)
@@ -1584,6 +1761,9 @@ int main(int argc, char** argv)
     else if (strcmp(argv[1], "auto_auth_runtime_toggle") == 0) auto_auth_runtime_toggle();
     else if (strcmp(argv[1], "session_liveness") == 0) {
         session_liveness();
+        keep_persistence();
+        inactive_expiry();
+        restore_activity();
         session_ip_guard(NA_STATE_INTERVAL_MS, false);
         session_ip_guard(NA_KEEP_INTERVAL_MS, false);
         session_ip_guard(NA_KEEP_INTERVAL_MS, true);
